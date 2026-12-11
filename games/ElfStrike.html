@@ -682,7 +682,7 @@ const G = {
   opts: { mode: 0, rival: 0, party: 2, chaos: true, quick: false, voices: true },
   players: [], cur: 0, phase: 'idle', pt: 0, santaX: 9, aimAng: 0, aimT: 0, meterOff: 0, meterT: 0, lockAng: 0, lockOff: 0,
   rack: Array(10).fill(true), pins: [], ball: null, info: null, camZ: 0, shake: 0,
-  bubbles: [], jumbo: null, parts: [], splat: null, deer: null, shovel: null, pile: null, sweep: null, shame: null, snowShot: null,
+  said: [], jumbo: null, parts: [], splat: null, deer: null, shovel: null, pile: null, sweep: null, shame: null, snowShot: null,
   santaPose: 'idle', santaPT: 0, askew: false, helmet: -1, result: null, ai: null, overT: 0, newHi: false, lastInput: 'key', touchUsed: false,
   stats: { hi: 0, hiBy: '', games: 0, strikes: 0, turkeys: 0, perfects: 0, bestSolo: 0, bestVs: 0, bestParty: 0, gutters: 0 },
 };
@@ -893,40 +893,7 @@ function drawAimGuide() {
   if (G.phase !== 'position') { const d = n * 24 + 26, x = G.santaX + Math.sin(ang) * d, z = Math.cos(ang) * d, q = P(x, z, 0.5), l = P(x - 3, z - 9, 0.5), r = P(x + 3, z - 9, 0.5); if (q && l && r) { ctx.fillStyle = G.phase === 'power' ? '#facc15' : '#38f0ff'; ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(l.x, l.y); ctx.lineTo(r.x, r.y); ctx.fill(); } }
   ctx.restore();
 }
-// speech bubbles
-function bubbleAnchor(bb) {
-  if (bb.who === 'elf') { const p = G.pins[bb.idx]; if (!p || p.gone) return null; const q = P(p.x, p.z, p.down ? 6 : 21); return q ? { x: q.x, y: q.y } : null; }
-  if (bb.who === 'santa') { const q = P(G.santaX - 6, -22); return q && G.camZ < 140 ? { x: q.x, y: q.y - 150 * q.s / 11 * 0.82 } : { x: W / 2, y: H - 60 }; }
-  if (bb.who === 'deer' && G.deer) { const q = P(G.deer.x, G.deer.z, 30); return q ? { x: q.x, y: q.y } : null; }
-  if (bb.who === 'shovel' && G.shovel) { const q = P(G.shovel.x, G.shovel.z, 21); return q ? { x: q.x, y: q.y } : null; }
-  return bb.at || null;
-}
-function wrapLines(t, max) {
-  const words = t.split(' '), out = []; let cur = '';
-  for (const w of words) { const n = cur ? cur + ' ' + w : w; if (ctx.measureText(n).width > max && cur) { out.push(cur); cur = w; } else cur = n; }
-  if (cur) out.push(cur); return out.slice(0, 3);
-}
-function drawBubbles() {
-  if (!captionsOn()) return; // spoken voices carry the lines; no doubled captions
-  const placed = [];
-  for (const bb of G.bubbles) {
-    const an = bubbleAnchor(bb); if (!an) continue;
-    const k = ease(Math.min(1, bb.t * 6)) * (bb.life - bb.t < 0.2 ? (bb.life - bb.t) / 0.2 : 1);
-    ctx.font = '800 14px ' + FONT; const lines = wrapLines(bb.text, 230); const tw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 22, th = 12 + lines.length * 17;
-    let x = clamp(an.x - tw / 2, 6, W - tw - 6), y = clamp(an.y - th - 18, 100, H - th - 80);
-    if (x < W / 2 + 196 && x + tw > W / 2 - 196 && y < 180) y = 180;
-    for (const p of placed) if (x < p.x + p.w + 4 && x + tw > p.x - 4 && y < p.y + p.h + 4 && y + th > p.y - 4) y = p.y + p.h + 8;
-    placed.push({ x, y, w: tw, h: th });
-    ctx.save(); ctx.globalAlpha = k; ctx.translate(x + tw / 2, y + th / 2); ctx.scale(0.6 + 0.4 * k, 0.6 + 0.4 * k); ctx.translate(-tw / 2, -th / 2);
-    ctx.fillStyle = bb.col || '#fffbea'; ctx.strokeStyle = '#111'; ctx.lineWidth = 2.5;
-    roundRect(ctx, 0, 0, tw, th, 12); ctx.fill(); ctx.stroke();
-    const tx = clamp(an.x - x, 14, tw - 14), ty = th;
-    ctx.beginPath(); ctx.moveTo(tx - 7, ty - 1); ctx.lineTo(tx + clamp((an.x - x - tx) * 0.3, -10, 10), ty + 12); ctx.lineTo(tx + 7, ty - 1); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = bb.col ? bb.col : '#fffbea'; ctx.fillRect(tx - 6, ty - 3, 12, 4);
-    ctx.fillStyle = bb.tc || '#111'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '800 14px ' + FONT;
-    lines.forEach((l, i) => ctx.fillText(l, tw / 2, 6 + 8.5 + i * 17 + 0.5)); ctx.restore();
-  }
-}
+// speech bubbles removed entirely (Eric, 2026-12-11): dialogue is spoken by the voice engine only.
 function drawParticles(dt) {
   for (const p of G.parts) {
     const a = clamp(p.life / p.max, 0, 1); ctx.globalAlpha = a; ctx.fillStyle = p.col;
@@ -1179,8 +1146,8 @@ const STREAK = { 3: ['FRUITCAKE TURKEY!', 'Three in a row! Nobody wanted that fr
 // ---------------- game flow ----------------
 function canPickBall() { const pl = G.players[G.cur]; return G.state === 'play' && pl && pl.kind === 'human' && (G.phase === 'position' || G.phase === 'aim'); }
 function say(who, idx, text, o) {
-  o = o || {}; G.bubbles.push({ who, idx, text, t: 0, life: o.life || 2.2, col: o.col, tc: o.tc, at: o.at });
-  if (G.bubbles.length > 3) G.bubbles.shift();
+  o = o || {}; G.said.push({ who, idx, text, t: 0, life: o.life || 2.2, col: o.col, tc: o.tc, at: o.at });
+  if (G.said.length > 3) G.said.shift();
   // spoken voice (Web Speech). The chirpy Web Audio chatter plays as a little intro, or as the fallback
   // when speech is off, muted-out by the toggle, unavailable or dropped by the priority queue.
   let speaker = who, sidx = idx, pri = o.pri != null ? o.pri : (who === 'elf' && G.phase === 'position' ? 1 : 2);
@@ -1197,7 +1164,7 @@ function newGame() {
   if (o.mode === 0) G.players.push(mk('SANTA', 'human', 'santa', SUITS[0]));
   else if (o.mode === 1) { G.players.push(mk('SANTA', 'human', 'santa', SUITS[0])); const r = RIVALS[o.rival]; G.players.push(mk(r.name, 'ai', r.avatar, r.suit, { rival: o.rival })); }
   else for (let i = 0; i < o.party; i++) G.players.push(mk('SANTA ' + (i + 1), 'human', 'santa', SUITS[i]));
-  G.cur = 0; G.state = 'play'; G.paused = false; G.parts = []; G.bubbles = []; G.splat = null; G.perfectShown = false; G.newHi = false; G.askew = false; G.overT = 0;
+  G.cur = 0; G.state = 'play'; G.paused = false; G.parts = []; G.said = []; G.splat = null; G.perfectShown = false; G.newHi = false; G.askew = false; G.overT = 0;
   saveStats(); beginThrow(true);
 }
 function beginThrow(newBowler) {
@@ -1407,7 +1374,7 @@ function updatePlay(dt) {
   switch (G.phase) {
     case 'position':
       if (pl.kind === 'human') { const ax = inputAxis(); G.santaX = clamp(G.santaX + ax * 34 * dt, -LANE_HW + 3, LANE_HW - 3); }
-      if (G.pt > 4.5 && G.heckles < 1 && !G.bubbles.length && pl.kind === 'human') { G.heckles++; const up = standingIdx(); if (up.length) say('elf', pick(up), pick(HECKLES)); }
+      if (G.pt > 4.5 && G.heckles < 1 && !G.said.length && pl.kind === 'human') { G.heckles++; const up = standingIdx(); if (up.length) say('elf', pick(up), pick(HECKLES)); }
       break;
     case 'aim': G.aimT += dt; G.aimAng = 0.036 * Math.sin(G.aimT * 2.0); break;
     case 'power': { G.meterT += dt; const x = G.meterT * 0.9; G.meterOff = 1 - 4 * Math.abs(((x + 0.5) % 1) - 0.5); G.meterOff = -G.meterOff; break; }
@@ -1436,7 +1403,7 @@ function update(dt) {
   for (const f of FLAKES) { f.y += f.v * dt; if (f.y > H + 4) { f.y = -4; f.x = Math.random() * W; } }
   for (const p of G.parts) { p.life -= dt; p.vy += p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.rot += p.vr * dt; p.vx *= 0.99; }
   G.parts = G.parts.filter(p => p.life > 0);
-  for (const b of G.bubbles) b.t += dt; G.bubbles = G.bubbles.filter(b => b.t < b.life);
+  for (const b of G.said) b.t += dt; G.said = G.said.filter(b => b.t < b.life);
   if (G.jumbo) G.jumbo.t += dt;
   G.shake = Math.max(0, G.shake - dt * 1.8);
   Music.on = G.state === 'title';
@@ -1564,9 +1531,6 @@ function speechText(t) {
   if (s === s.toUpperCase() && /[A-Z]/.test(s)) s = s.toLowerCase();   // avoid letter-by-letter spelling of short caps
   return s.replace(/ho ho ho/gi, 'ho, ho, ho').replace(/hahaha/gi, 'ha ha ha').replace(/^mooo+ve/i, 'mooove');
 }
-// Captions (speech bubbles) are hidden while the lines are actually being spoken, and shown as a
-// fallback when voices are OFF, the game is muted, or the browser has no working speech synthesis.
-function captionsOn() { return !(G.opts.voices && !SFX.muted && VOICE.available()); }
 function toggleVoices() {
   G.opts.voices = !G.opts.voices; saveStats();
   if (!G.opts.voices) VOICE.cancel();
@@ -1713,7 +1677,7 @@ function render() {
   if (G.state === 'title') drawTitle();
   else {
     drawAlley(); drawAimGuide(); drawWorld(); drawSweeper(); drawSantaNow();
-    drawParticles(); drawSnowShot(); drawSplat(); drawBubbles(); if (G.state === 'play') drawHUD();
+    drawParticles(); drawSnowShot(); drawSplat(); if (G.state === 'play') drawHUD();
     if (G.state === 'over') { drawGameOver(); drawParticles(); }
   }
   drawSnow();
@@ -1730,7 +1694,7 @@ function frame(now) {
 loadStats(); if (typeof G.opts.voices !== 'boolean') G.opts.voices = true; VOICE.init();
 requestAnimationFrame(t => { last = t; frame(t); });
 // hooks used by the automated test-suite (harmless in normal play)
-window.__ES = { G, SFX, BALLS, ELVES, RIVALS, PIN_SPOTS, scoreGame, nextThrowInfo, isSplit, splitName, trailingStrikes, cmd, newGame, makeBall, VOICE, voiceProfile, speechText, pickVoice, pickElfVoice, captionsOn, solveAim, P,
+window.__ES = { G, SFX, BALLS, ELVES, RIVALS, PIN_SPOTS, scoreGame, nextThrowInfo, isSplit, splitName, trailingStrikes, cmd, newGame, makeBall, VOICE, voiceProfile, speechText, pickVoice, pickElfVoice, solveAim, P,
   throwAt(x, tx, off, type) { const pl = G.players[G.cur]; if (type != null) pl.ball = type; G.santaX = x; G.phase = 'power'; G.lockAng = solveAim(pl.ball, x, powerFromMeter(off), spinFromMeter(pl.ball, off), tx); G.meterOff = off; lockPower(); },
   step(n) { for (let i = 0; i < n; i++) update(DT); render(); }, frames: () => frames, togglePause,
   until(fn, max) { for (let i = 0; i < (max || 2000); i++) { if (fn()) return true; update(DT); } render(); return !!fn(); } };
