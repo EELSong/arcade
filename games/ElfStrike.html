@@ -1252,7 +1252,7 @@ function planAI() {
 function aiUpdate(dt) {
   const a = G.ai; if (!a) return; a.t += dt;
   if (G.phase === 'position') {
-    if (!a.said && a.t > 0.3) { a.said = true; say('santa', 0, pick(RIVALS[G.players[G.cur].rival].taunts), { life: 2.2, col: '#ffe4e6' }); }
+    if (!a.said && a.t > 0.3) { a.said = true; say('santa', 0, pick(RIVALS[G.players[G.cur].rival].taunts), { life: 2.2, col: '#ffe4e6', pri: 3 }); }
     const dx = a.x - G.santaX; G.santaX += clamp(dx, -36 * dt, 36 * dt);
     if (Math.abs(dx) < 0.3 && a.t > 1.4) { G.phase = 'aim'; G.pt = 0; a.t = 0; SFX.lock(); }
   } else if (G.phase === 'aim') { if (a.t > 0.9) { G.lockAng = a.ang; G.phase = 'power'; G.pt = 0; a.t = 0; SFX.lock(); } }
@@ -1469,7 +1469,15 @@ const VOICE = {
     this.queue.length = 0; this.speaking = null; this.speakingPri = 0;
     try { if (this.syn) this.syn.cancel(); } catch (e) {}
   },
-  busy() { try { return !!(this.syn && (this.syn.speaking || this.syn.pending)); } catch (e) { return false; } },
+  busy() {
+    if (!this.speaking) return false;
+    const now = performance.now();
+    // some browsers (and headless Chrome) never fire onend: treat a line as finished after its estimated length
+    if (now > this.speakingUntil + 400) { this.speaking = null; return false; }
+    let b = false; try { b = !!(this.syn && (this.syn.speaking || this.syn.pending)); } catch (e) { b = false; }
+    if (!b && (this.started || now - this.speakingAt > 1500)) { this.speaking = null; return false; }
+    return true;
+  },
   say(who, idx, text, pri) {
     if (!G.opts.voices || SFX.muted || G.paused || document.hidden || !this.available()) return false;
     const item = { who, idx, text: speechText(text), pri, at: performance.now() };
@@ -1493,7 +1501,8 @@ const VOICE = {
       u.onstart = () => { this.started = true; };
       u.onend = () => { if (this.speaking === item) this.speaking = null; const n = this.queue.shift(); if (n && performance.now() - n.at < 2500) this.speak(n); };
       u.onerror = e => { if (this.speaking === item) this.speaking = null; if (e && (e.error === 'synthesis-failed' || e.error === 'audio-busy')) this.failed = true; };
-      this.speaking = item; this.speakingPri = item.pri; this.speakingAt = performance.now();
+      this.started = false; this.speaking = item; this.speakingPri = item.pri; this.speakingAt = performance.now();
+      this.speakingUntil = this.speakingAt + (350 + item.text.length * 62) / Math.max(0.5, u.rate || 1);
       this.log.push({ text: item.text, who: item.who, idx: item.idx, pitch: u.pitch, rate: u.rate, pri: item.pri, voice: this.voice ? this.voice.name : null });
       if (this.log.length > 200) this.log.shift();
       this.utter = u; // keep a reference (Chrome can garbage-collect utterances mid-speech)
