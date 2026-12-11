@@ -1,0 +1,902 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CIRCUIT RIOT</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;outline:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  CIRCUIT RIOT — a twin-stick arena shooter that plays by the
+//  rules of Williams' 1982 arcade game Robotron: 2084.
+//  Every character, sound and jingle is an original design,
+//  drawn and synthesized in the browser. No ROMs, samples,
+//  images or network assets.
+// ============================================================
+const W = 960, H = 720, TAU = Math.PI * 2;
+const FONT = '"SF Mono", "Menlo", "Monaco", "Consolas", "Courier New", monospace';
+const AX0 = 14, AY0 = 58, AX1 = W - 14, AY1 = H - 14;          // arena (inside border)
+const CXA = (AX0 + AX1) / 2, CYA = (AY0 + AY1) / 2;
+const START_LIVES = 3, EXTRA_EVERY = 25000;                     // "Every 25,000 points ... another chance" (Williams instructions)
+const PSPD = 3, LASER_SPD = 19, LASER_LEN = 26, LASER_COOL = 4, LASER_MAX = 8, PR = 9;
+// Score table: StrategyWiki "Robotron: 2084/Gameplay" (from the Williams instruction card)
+const PTS = { grunt: 100, brain: 500, missile: 25, prog: 100, sphere: 1000, enf: 150, spark: 25, quark: 1000, tank: 200, shell: 50, elec: 0, hulk: 0 };
+const rescueValue = n => Math.min(5, n) * 1000;   // 1st 1000 ... 5th+ 5000; resets each wave and after a life is lost
+// Wave table, waves 1-40: [swarmers, pylons, Juno, Orrin, Pip, crushers, overminds, hives, forges]
+// = arcade [Grunts, Electrodes, Mommies, Daddies, Mikeys, Hulks, Brains, Spheroids, Quarks]
+// decoded from the arcade ROM table at $2E24 by Sean Riddle (seanriddle.com/robowaves.html). After 40 the arcade repeats 21-40.
+const WT = [
+  [15, 5, 1, 1, 0, 0, 0, 0, 0], [17, 15, 1, 1, 1, 5, 0, 1, 0], [22, 25, 2, 2, 2, 6, 0, 3, 0], [34, 25, 2, 2, 2, 7, 0, 4, 0],
+  [20, 20, 15, 0, 1, 0, 15, 1, 0], [32, 25, 3, 3, 3, 7, 0, 4, 0], [0, 0, 4, 4, 4, 12, 0, 0, 10], [35, 25, 3, 3, 3, 8, 0, 5, 0],
+  [60, 0, 3, 3, 3, 4, 0, 5, 0], [25, 20, 0, 22, 0, 0, 20, 1, 0], [35, 25, 3, 3, 3, 8, 0, 5, 0], [0, 0, 3, 3, 3, 13, 0, 0, 12],
+  [35, 25, 3, 3, 3, 8, 0, 5, 0], [27, 5, 5, 5, 5, 20, 0, 2, 0], [25, 20, 0, 0, 22, 2, 20, 1, 0], [35, 25, 3, 3, 3, 3, 0, 5, 0],
+  [0, 0, 3, 3, 3, 14, 0, 0, 12], [35, 25, 3, 3, 3, 8, 0, 5, 0], [70, 0, 3, 3, 3, 3, 0, 5, 0], [25, 20, 8, 8, 8, 2, 20, 2, 0],
+  [35, 25, 3, 3, 3, 8, 0, 5, 0], [0, 0, 3, 3, 3, 15, 0, 0, 12], [35, 25, 3, 3, 3, 8, 0, 5, 0], [0, 0, 3, 3, 3, 13, 0, 6, 7],
+  [25, 20, 25, 0, 1, 1, 21, 1, 0], [35, 25, 3, 3, 3, 8, 0, 5, 0], [0, 0, 3, 3, 3, 16, 0, 0, 12], [35, 25, 3, 3, 3, 8, 0, 5, 1],
+  [75, 0, 3, 3, 3, 4, 0, 5, 1], [25, 20, 0, 25, 0, 1, 22, 1, 1], [35, 25, 3, 3, 3, 8, 0, 5, 1], [0, 0, 3, 3, 3, 16, 0, 0, 13],
+  [35, 25, 3, 3, 3, 8, 0, 5, 1], [30, 0, 3, 3, 3, 25, 0, 2, 2], [27, 15, 0, 0, 25, 2, 23, 1, 2], [35, 25, 3, 3, 3, 8, 0, 5, 2],
+  [0, 0, 3, 3, 3, 16, 0, 0, 14], [35, 25, 3, 3, 3, 8, 0, 5, 2], [80, 0, 3, 3, 3, 6, 0, 5, 1], [30, 15, 10, 10, 10, 2, 25, 1, 1]];
+const waveRow = w => { w = ((w - 1) % 255) + 1; return w <= 40 ? WT[w - 1] : WT[20 + ((w - 41) % 20)]; };
+const WAVE_KEYS = ['grunt', 'elec', 'h0', 'h1', 'h2', 'hulk', 'brain', 'sphere', 'quark'];
+const NAMES = { grunt: 'SWARMER', hulk: 'CRUSHER', brain: 'OVERMIND', prog: 'HUSK', sphere: 'HIVE', enf: 'STINGER', quark: 'FORGE', tank: 'MORTAR', elec: 'PYLON', missile: 'SEEKER', spark: 'SPARK', shell: 'RICOCHET' };
+const HUMAN_NAMES = ['JUNO', 'ORRIN', 'PIP'];
+// difficulty ramp: the arcade's per-wave timing table speeds the robots up wave by wave (Riddle: "the game speeds up the longer you play")
+function diff(w) {
+  const lv = Math.min(((w - 1) % 255) + 1, 50), k = (lv - 1) / 49;
+  return {
+    gruntInt: Math.max(5, Math.round(24 - 16 * Math.sqrt(k))),   // frames between swarmer steps at wave start
+    gruntStep: 6,
+    hulkSpd: 0.75 + 0.5 * k,
+    brainSpd: 0.55 + 0.45 * k,
+    progSpd: 2.2 + 1.2 * k,
+    missileRate: 1 / (170 - 110 * k),
+    enfFire: 1 / (95 - 60 * k),
+    enfSpd: 2.2 + 1.2 * k,
+    sparkSpd: 3.6 + 1.6 * k,
+    tankFire: Math.round(130 - 80 * k),
+    shellSpd: 3.4 + 1.4 * k,
+    spawnEvery: Math.round(26 - 12 * k),
+  };
+}
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * dpr); cv.height = Math.floor(innerHeight * dpr);
+  scale = Math.min(cv.width / W, cv.height / H);
+  offX = (cv.width - W * scale) / 2; offY = (cv.height - H * scale) / 2;
+}
+addEventListener('resize', resize); resize();
+const rand = (a, b) => a + Math.random() * (b - a);
+const irand = (a, b) => Math.floor(rand(a, b + 1));
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const sgn = v => v > 0 ? 1 : v < 0 ? -1 : 0;
+const dist2 = (a, b) => (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
+const DIRS8 = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+function dir8To(ax, ay, bx, by) { const dx = bx - ax, dy = by - ay; return [Math.abs(dx) > 3 ? sgn(dx) : 0, Math.abs(dy) > 3 ? sgn(dy) : 0]; }
+
+// ---------- sound (Web Audio, all synthesized, all original) ----------
+const Snd = {
+  ctx: null, master: null, muted: false, noiseBuf: null, last: {},
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      this.ctx = new AC(); this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.45; this.master.connect(this.ctx.destination);
+      const len = this.ctx.sampleRate * 2, b = this.ctx.createBuffer(1, len, this.ctx.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noiseBuf = b;
+    } catch (e) { this.ctx = null; }
+  },
+  setMuted(m) { this.muted = m; if (this.master) this.master.gain.value = m ? 0 : 0.45; },
+  ok(name, gapMs) { const n = performance.now(); if (this.last[name] && n - this.last[name] < gapMs) return false; this.last[name] = n; return true; },
+  tone(f0, f1, dur, type = 'square', vol = 0.12, delay = 0) {
+    if (!this.ctx || this.muted) return; const c = this.ctx, t = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(f1, 20), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.02);
+  },
+  noise(dur, vol, freq, f1, q = 1, delay = 0) {
+    if (!this.ctx || this.muted) return; const c = this.ctx, t = c.currentTime + delay;
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf; s.loop = true;
+    const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
+    f.frequency.exponentialRampToValueAtTime(Math.max(40, f1 || freq), t + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(this.master); s.start(t, Math.random()); s.stop(t + dur + 0.02);
+  },
+  laser() { if (this.ok('laser', 45)) { this.tone(1900, 520, 0.07, 'sawtooth', 0.05); } },
+  pop(kind) {
+    if (!this.ok('pop' + kind, 30)) return;
+    if (kind === 'grunt') { this.tone(420, 90, 0.09, 'square', 0.08); this.noise(0.08, 0.12, 2200, 600, 2); }
+    else if (kind === 'big') { this.noise(0.4, 0.3, 900, 120, 1); this.tone(300, 40, 0.35, 'sawtooth', 0.1); }
+    else if (kind === 'shot') { this.tone(1200, 300, 0.05, 'triangle', 0.07); }
+    else if (kind === 'elec') { this.tone(160, 60, 0.12, 'square', 0.07); this.noise(0.1, 0.1, 3000, 800, 3); }
+    else { this.noise(0.18, 0.2, 1400, 300, 1.5); this.tone(700, 120, 0.15, 'square', 0.07); }
+  },
+  thud() { if (this.ok('thud', 70)) this.tone(110, 60, 0.07, 'square', 0.08); },
+  rescue(n) { const base = [523, 587, 659, 784, 880][Math.min(4, n - 1)]; [0, 4, 7, 12].forEach((s, i) => this.tone(base * Math.pow(2, s / 12), base * Math.pow(2, s / 12), 0.09, 'triangle', 0.13, i * 0.05)); },
+  humanLost() { this.tone(500, 70, 0.5, 'sawtooth', 0.09); this.tone(510, 72, 0.5, 'square', 0.05); },
+  convert() { if (this.ok('conv', 120)) { for (let i = 0; i < 6; i++) this.tone(300 + i * 120, 900 - i * 80, 0.08, 'sine', 0.08, i * 0.05); } },
+  missile() { if (this.ok('mis', 90)) this.tone(900, 1500, 0.1, 'square', 0.04); },
+  spark() { if (this.ok('spk', 80)) this.tone(2400, 1200, 0.06, 'triangle', 0.05); },
+  shell() { if (this.ok('shl', 90)) this.tone(260, 520, 0.08, 'square', 0.06); },
+  bounce() { if (this.ok('bnc', 60)) this.tone(700, 500, 0.03, 'triangle', 0.035); },
+  spawn() { if (this.ok('spn', 80)) this.tone(200, 1200, 0.15, 'sine', 0.07); },
+  die() { this.noise(1.2, 0.35, 1800, 80, 0.8); for (let i = 0; i < 8; i++) this.tone(900 - i * 90, 200 - i * 15, 0.12, 'square', 0.08, i * 0.09); },
+  extra() { [0, 5, 9, 12, 16, 19, 24].forEach((s, i) => this.tone(659 * Math.pow(2, s / 12), 659 * Math.pow(2, s / 12), 0.08, 'square', 0.08, i * 0.06)); },
+  teleport() { for (let i = 0; i < 10; i++) this.tone(150 + i * 70, 300 + i * 140, 0.09, 'sawtooth', 0.04, i * 0.06); },
+  clear() { for (let i = 0; i < 14; i++) this.tone(1600 - i * 80, 1500 - i * 80, 0.05, 'square', 0.05, i * 0.04); },
+  // original title jingle (minor arpeggio + octave climb)
+  jingle() { const n = [57, 60, 64, 69, 72, 76, 74, 72, 69, 72, 81]; n.forEach((m, i) => { const f = 440 * Math.pow(2, (m - 69) / 12); this.tone(f, f, 0.16, i % 2 ? 'square' : 'triangle', 0.08, i * 0.11); }); },
+};
+
+// ---------- sprite factory: each character is drawn once with glow into an offscreen canvas ----------
+function mk(w, h, frames, fn) {
+  const out = [];
+  for (let f = 0; f < frames; f++) {
+    const pad = 14, c = document.createElement('canvas'); c.width = w + pad * 2; c.height = h + pad * 2;
+    const g = c.getContext('2d'); g.translate(c.width / 2, c.height / 2); g.lineCap = 'round'; g.lineJoin = 'round';
+    fn(g, f); out.push({ c, w: c.width, h: c.height });
+  }
+  return out;
+}
+function gl(g, col, blur = 9) { g.shadowColor = col; g.shadowBlur = blur; }
+function path(g, pts, close = true) { g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); if (close) g.closePath(); }
+const SPR = {};
+function buildSprites() {
+  // ION — the hero: a cyan kite-shaped android with a white star core and twin fins
+  SPR.hero = mk(24, 28, 4, (g, f) => {
+    const leg = [0, 3, 0, -3][f];
+    gl(g, '#00f0ff', 10); g.strokeStyle = '#00f0ff'; g.lineWidth = 2.5;
+    g.beginPath(); g.moveTo(-4, 6); g.lineTo(-6 - leg * 0.5, 13 + leg * 0.3); g.moveTo(4, 6); g.lineTo(6 + leg * 0.5, 13 - leg * 0.3); g.stroke();
+    g.fillStyle = 'rgba(0,240,255,0.25)'; path(g, [[0, -13], [9, -2], [0, 8], [-9, -2]]); g.fill(); g.stroke();
+    g.strokeStyle = '#8af8ff'; g.lineWidth = 2; path(g, [[-9, -2], [-12, -8]], false); g.stroke(); path(g, [[9, -2], [12, -8]], false); g.stroke();
+    gl(g, '#ffffff', 8); g.fillStyle = '#ffffff'; g.beginPath(); for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4, r = i % 2 ? 1.5 : 4; g.lineTo(Math.cos(a) * r, -2 + Math.sin(a) * r); } g.closePath(); g.fill();
+  });
+  // SWARMER — magenta inverted-triangle drone with one amber eye and twitching feelers
+  SPR.grunt = mk(24, 24, 2, (g, f) => {
+    gl(g, '#ff2bd6'); g.strokeStyle = '#ff2bd6'; g.lineWidth = 2.5; g.fillStyle = 'rgba(255,43,214,0.28)';
+    path(g, [[-10, -6], [10, -6], [0, 10]]); g.fill(); g.stroke();
+    g.lineWidth = 2; g.beginPath(); const s = f ? 3 : -2;
+    g.moveTo(-8, -6); g.lineTo(-11, -11 + s); g.moveTo(8, -6); g.lineTo(11, -11 - s); g.moveTo(-5, 3); g.lineTo(-10, 7 - s); g.moveTo(5, 3); g.lineTo(10, 7 + s); g.stroke();
+    gl(g, '#ffd23a', 8); g.fillStyle = '#ffd23a'; g.beginPath(); g.arc(0, -1, 3, 0, TAU); g.fill();
+  });
+  // CRUSHER — hulking lime block on rolling treads with a hot red visor slit
+  SPR.hulk = mk(42, 40, 2, (g, f) => {
+    gl(g, '#39ff6a'); g.strokeStyle = '#39ff6a'; g.lineWidth = 3; g.fillStyle = 'rgba(57,255,106,0.18)';
+    g.beginPath(); g.roundRect(-14, -16, 28, 32, 6); g.fill(); g.stroke();
+    g.lineWidth = 2; g.strokeStyle = '#a6ffbe';
+    for (const sx of [-1, 1]) { g.strokeRect(sx * 19 - 3, -15, 6, 30); for (let y = -13 + (f ? 3 : 0); y < 14; y += 6) { g.beginPath(); g.moveTo(sx * 19 - 3, y); g.lineTo(sx * 19 + 3, y); g.stroke(); } }
+    gl(g, '#ff3040', 10); g.strokeStyle = '#ff3040'; g.lineWidth = 4; g.beginPath(); g.moveTo(-9, -6); g.lineTo(9, -6); g.stroke();
+    g.fillStyle = '#39ff6a'; gl(g, '#39ff6a', 6); for (const [x, y] of [[-8, 6], [0, 6], [8, 6]]) { g.beginPath(); g.arc(x, y, 2, 0, TAU); g.fill(); }
+  });
+  // OVERMIND — violet jelly-dome with glowing folds and three drifting tendrils
+  SPR.brain = mk(30, 32, 4, (g, f) => {
+    gl(g, '#b26bff'); g.strokeStyle = '#b26bff'; g.lineWidth = 2.5; g.fillStyle = 'rgba(178,107,255,0.25)';
+    g.beginPath(); g.arc(0, -2, 12, Math.PI, 0); g.lineTo(12, 2); g.lineTo(-12, 2); g.closePath(); g.fill(); g.stroke();
+    g.strokeStyle = '#ffb0ff'; g.lineWidth = 1.5; for (const r of [4, 8]) { g.beginPath(); g.arc(0, -2, r, Math.PI * 1.1, Math.PI * 1.9); g.stroke(); }
+    g.strokeStyle = '#b26bff'; g.lineWidth = 2;
+    for (let i = -1; i <= 1; i++) { g.beginPath(); g.moveTo(i * 7, 2); for (let y = 2; y <= 15; y += 2) g.lineTo(i * 7 + Math.sin(y * 0.5 + f * Math.PI / 2 + i) * 3, y); g.stroke(); }
+    gl(g, '#ff5af0', 10); g.fillStyle = '#ff5af0'; g.beginPath(); g.arc(0, -6, 2.5, 0, TAU); g.fill();
+  });
+  // HIVE — pulsing orange ring-nest that births Stingers
+  SPR.sphere = mk(30, 30, 4, (g, f) => {
+    const p = [0, 1, 2, 1][f];
+    gl(g, '#ff8a1f', 10); g.lineWidth = 2.5;
+    [['#ff3a1f', 3 + p], ['#ff8a1f', 8 + p], ['#ffd27a', 13 - p * 0.5]].forEach(([c, r]) => { g.strokeStyle = c; g.beginPath(); g.arc(0, 0, r, 0, TAU); g.stroke(); });
+    g.fillStyle = '#fff1c0'; for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2 + f * 0.3; g.beginPath(); g.arc(Math.cos(a) * 13, Math.sin(a) * 13, 1.6, 0, TAU); g.fill(); }
+  });
+  // STINGER — gold diamond hover-drone with orbiting spark nodes
+  SPR.enf = mk(24, 24, 4, (g, f) => {
+    gl(g, '#ffe14a'); g.strokeStyle = '#ffe14a'; g.lineWidth = 2.5; g.fillStyle = 'rgba(255,225,74,0.25)';
+    path(g, [[0, -9], [7, 0], [0, 9], [-7, 0]]); g.fill(); g.stroke();
+    g.fillStyle = '#ffffff'; gl(g, '#ffffff', 6); g.beginPath(); g.arc(0, 0, 2, 0, TAU); g.fill();
+    g.fillStyle = '#ff9a3a'; for (let i = 0; i < 3; i++) { const a = i * TAU / 3 + f * TAU / 12; g.beginPath(); g.arc(Math.cos(a) * 11, Math.sin(a) * 11, 2, 0, TAU); g.fill(); }
+  });
+  // FORGE — spinning blue six-spoke crystal that builds Mortars
+  SPR.quark = mk(28, 28, 6, (g, f) => {
+    gl(g, '#3fa9ff', 10); g.strokeStyle = '#3fa9ff'; g.lineWidth = 2.5;
+    for (let i = 0; i < 6; i++) { const a = i * Math.PI / 3 + f * Math.PI / 18; g.beginPath(); g.moveTo(Math.cos(a) * 4, Math.sin(a) * 4); g.lineTo(Math.cos(a) * 13, Math.sin(a) * 13); g.stroke(); }
+    g.strokeStyle = '#ff4a6a'; g.beginPath(); g.arc(0, 0, 4, 0, TAU); g.stroke();
+    g.fillStyle = '#c8e8ff'; for (let i = 0; i < 6; i++) { const a = i * Math.PI / 3 + f * Math.PI / 18; g.beginPath(); g.arc(Math.cos(a) * 13, Math.sin(a) * 13, 1.8, 0, TAU); g.fill(); }
+  });
+  // MORTAR — aqua crawler with a round turret and rolling track marks
+  SPR.tank = mk(30, 30, 4, (g, f) => {
+    gl(g, '#2ff5d0'); g.strokeStyle = '#2ff5d0'; g.lineWidth = 2.5; g.fillStyle = 'rgba(47,245,208,0.2)';
+    g.beginPath(); g.roundRect(-11, -9, 22, 18, 4); g.fill(); g.stroke();
+    g.lineWidth = 2; for (const sy of [-1, 1]) { g.beginPath(); g.moveTo(-13, sy * 12); g.lineTo(13, sy * 12); g.stroke(); for (let x = -12 + f * 2; x < 13; x += 6) { g.beginPath(); g.moveTo(x, sy * 12 - 2); g.lineTo(x, sy * 12 + 2); g.stroke(); } }
+    g.strokeStyle = '#ff6bd0'; gl(g, '#ff6bd0', 8); g.beginPath(); g.arc(0, 0, 5, 0, TAU); g.stroke();
+  });
+  // the colonists: helmeted figures — JUNO (pink), ORRIN (gold, with a pack) and PIP (mint, small, with an antenna)
+  const human = (col, sc, extra) => (g, f) => {
+    g.scale(sc, sc); const sw = [0, 3, 0, -3][f];
+    gl(g, col, 8); g.strokeStyle = col; g.lineWidth = 2.2;
+    g.beginPath(); g.moveTo(0, -4); g.lineTo(0, 5); g.moveTo(0, 5); g.lineTo(-3 - sw * 0.4, 12); g.moveTo(0, 5); g.lineTo(3 + sw * 0.4, 12);
+    g.moveTo(-6, 0 + sw * 0.5); g.lineTo(0, -2); g.lineTo(6, 0 - sw * 0.5); g.stroke();
+    g.fillStyle = 'rgba(255,255,255,0.15)'; g.beginPath(); g.arc(0, -9, 5, 0, TAU); g.fill(); g.stroke();
+    g.fillStyle = '#ffffff'; g.fillRect(-3, -10, 6, 2);
+    if (extra) extra(g, col);
+  };
+  SPR.h0 = mk(18, 28, 4, human('#ff7ad9', 1, (g, c) => { g.beginPath(); g.moveTo(-4, 1); g.lineTo(4, 1); g.lineTo(0, 6); g.closePath(); g.stroke(); }));
+  SPR.h1 = mk(20, 30, 4, human('#ffc44a', 1.1, (g, c) => { g.strokeRect(-7, -4, 4, 7); }));
+  SPR.h2 = mk(14, 26, 4, human('#7affc4', 0.8, (g, c) => { g.beginPath(); g.moveTo(0, -14); g.lineTo(3, -19); g.stroke(); g.beginPath(); g.arc(3, -19, 1.5, 0, TAU); g.fill(); }));
+  SPR.prog = mk(18, 28, 4, human('#ff3355', 1, (g) => { g.fillStyle = '#ffee00'; g.fillRect(-3, -10, 6, 2); }));
+  // shard icon left where a colonist was lost (an original cracked-helmet glyph)
+  SPR.lost = mk(18, 18, 1, (g) => { gl(g, '#ff5577'); g.strokeStyle = '#ff5577'; g.lineWidth = 2; g.beginPath(); g.arc(0, 0, 7, 0, TAU); g.stroke(); path(g, [[-3, -7], [1, -2], [-2, 1], [2, 7]], false); g.stroke(); });
+  SPR.elec = {};
+}
+// PYLONS change shape and colour every wave
+const ELEC_COLS = ['#ff3b6b', '#ffd23a', '#36ff9a', '#4ab0ff', '#ff7a2a', '#d06bff', '#ffffff'];
+function elecSprite(shape, col) {
+  const key = shape + col; if (SPR.elec[key]) return SPR.elec[key];
+  return SPR.elec[key] = mk(20, 20, 2, (g, f) => {
+    gl(g, col, f ? 12 : 6); g.strokeStyle = col; g.lineWidth = f ? 3 : 2.2; const r = 8;
+    g.fillStyle = f ? 'rgba(255,255,255,0.35)' : 'rgba(255,255,255,0.12)';
+    if (shape === 0) { g.beginPath(); g.moveTo(-r, -r); g.lineTo(r, r); g.moveTo(r, -r); g.lineTo(-r, r); g.stroke(); g.strokeRect(-3, -3, 6, 6); }
+    else if (shape === 1) { g.beginPath(); g.rect(-r, -r, 2 * r, 2 * r); g.fill(); g.stroke(); g.strokeRect(-3, -3, 6, 6); }
+    else if (shape === 2) { path(g, [[0, -r - 1], [r, r - 1], [-r, r - 1]]); g.fill(); g.stroke(); }
+    else if (shape === 3) { path(g, [[0, -r - 1], [r + 1, 0], [0, r + 1], [-r - 1, 0]]); g.fill(); g.stroke(); g.beginPath(); g.moveTo(0, -r); g.lineTo(0, r); g.stroke(); }
+    else if (shape === 4) { g.beginPath(); g.arc(0, 0, r, 0, TAU); g.fill(); g.stroke(); for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2 + Math.PI / 4; g.beginPath(); g.moveTo(Math.cos(a) * 3, Math.sin(a) * 3); g.lineTo(Math.cos(a) * r, Math.sin(a) * r); g.stroke(); } }
+    else { g.beginPath(); for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * 0.45 : r + 1; g.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); } g.closePath(); g.fill(); g.stroke(); }
+  });
+}
+buildSprites();
+
+// ---------- game state ----------
+const HI_KEY = 'circuitRiot.hiScore';
+let HI = 0; try { HI = parseInt(localStorage.getItem(HI_KEY) || '0', 10) || 0; } catch (e) { }
+function saveHi() { try { localStorage.setItem(HI_KEY, String(HI)); } catch (e) { } }
+const G = {
+  state: 'title', paused: false, frame: 0, nplayers: 1, cur: 0, players: [],
+  phase: 'intro', phaseT: 0, t: 0, wave: 1,
+  ents: [], humans: [], shots: [], eshots: [], parts: [], pops: [], marks: [],
+  P: { x: CXA, y: CYA, alive: true, mx: 0, my: 0, fx: 0, fy: 0, aimx: 0, aimy: -1, cool: 0, anim: 0 },
+  rescued: 0, gruntKills: 0, fps: 60, frameMs: 0, god: false, shake: 0, elecShape: 0, elecCol: ELEC_COLS[0], overT: 0, titleT: 0,
+};
+const cur = () => G.players[G.cur];
+function newPlayer(i) { return { id: i, score: 0, lives: START_LIVES, wave: 1, nextExtra: EXTRA_EVERY, saved: null, over: false }; }
+
+function addScore(n) {
+  const p = cur(); if (!p || n <= 0) return;
+  p.score += n;
+  while (p.score >= p.nextExtra) { p.lives++; p.nextExtra += EXTRA_EVERY; Snd.extra(); pop(G.P.x, G.P.y - 26, 'EXTRA ION!', '#00f0ff', 90); }
+  if (p.score > HI) { HI = p.score; }
+}
+function pop(x, y, text, col, life = 60) { G.pops.push({ x, y, text, col, t: 0, life }); }
+function burst(x, y, col, n = 10, spd = 4, life = 26) {
+  if (G.parts.length > 700) n = Math.min(n, 3);
+  for (let i = 0; i < n; i++) { const a = rand(0, TAU), s = rand(0.3, 1) * spd; G.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, t: 0, life: life * rand(0.6, 1.2), col }); }
+}
+// stretch-burst: sliced streaks thrown along the shot direction (original take on a "disintegrate" effect)
+function streaks(x, y, col, dx, dy) {
+  for (let i = -3; i <= 3; i++) G.parts.push({ x: x - dy * i * 3, y: y + dx * i * 3, vx: dx * rand(4, 9), vy: dy * rand(4, 9), t: 0, life: 18, col, streak: 1 });
+}
+
+// ---------- spawning ----------
+const RADIUS = { grunt: 10, hulk: 17, brain: 12, prog: 9, sphere: 12, enf: 9, quark: 11, tank: 12, elec: 9 };
+function freeSpot(minR = 130, r = 12) {
+  for (let k = 0; k < 60; k++) {
+    const x = rand(AX0 + r + 4, AX1 - r - 4), y = rand(AY0 + r + 4, AY1 - r - 4);
+    if (Math.hypot(x - G.P.x, y - G.P.y) < minR) continue;
+    let ok = true; for (const e of G.ents) if (e.t === 'elec' && Math.abs(e.x - x) < 26 && Math.abs(e.y - y) < 26) { ok = false; break; }
+    if (ok) return [x, y];
+  }
+  const a = rand(0, TAU); return [clamp(G.P.x + Math.cos(a) * minR, AX0 + 20, AX1 - 20), clamp(G.P.y + Math.sin(a) * minR, AY0 + 20, AY1 - 20)];
+}
+function mkEnt(t, x, y) {
+  const e = { t, x, y, vx: 0, vy: 0, r: RADIUS[t], tm: irand(0, 30), anim: irand(0, 3), tp: 40 + irand(0, 28), dead: false, age: 0 };
+  if (t === 'hulk') { e.dir = irand(0, 3); e.px = 0; e.py = 0; }
+  if (t === 'sphere' || t === 'quark') { const a = rand(0, TAU); e.vx = Math.cos(a) * 2; e.vy = Math.sin(a) * 2; e.quota = 6; e.spawnT = irand(60, 120); }
+  if (t === 'tank') { e.dir = 0; e.cool = irand(40, 90); e.grow = 0; }
+  if (t === 'enf') { e.grow = 0; e.cool = irand(30, 60); }
+  if (t === 'prog') { e.trail = []; }
+  return e;
+}
+function mkHuman(kind, x, y) { const d = pick(DIRS8); return { kind, x, y, dx: d[0], dy: d[1], tm: irand(40, 140), anim: 0, conv: 0, dead: false, tp: 40 + irand(0, 28), r: 9 }; }
+function buildWave(w) {
+  const row = waveRow(w);
+  G.wave = w; G.ents = []; G.humans = []; G.shots = []; G.eshots = []; G.marks = [];
+  G.P.x = CXA; G.P.y = CYA; G.rescued = 0; G.gruntKills = 0; G.t = 0;
+  G.elecShape = (w - 1) % 6; G.elecCol = ELEC_COLS[(w - 1) % ELEC_COLS.length];
+  // pylons first (static), then the robots around them, keeping a clear ring around the player
+  for (let i = 0; i < row[1]; i++) { const [x, y] = freeSpot(120, 12); G.ents.push(mkEnt('elec', x, y)); }
+  const order = [['grunt', row[0], 150], ['hulk', row[5], 170], ['brain', row[6], 150], ['sphere', row[7], 180], ['quark', row[8], 180]];
+  for (const [t, n, r] of order) for (let i = 0; i < n; i++) { const [x, y] = freeSpot(r, RADIUS[t]); G.ents.push(mkEnt(t, x, y)); }
+  for (let k = 0; k < 3; k++) for (let i = 0; i < row[2 + k]; i++) { const [x, y] = freeSpot(90, 10); G.humans.push(mkHuman(k, x, y)); }
+}
+// after a lost life the wave restarts with the survivors re-teleported to fresh spots (projectiles cleared)
+function rescatter() {
+  G.P.x = CXA; G.P.y = CYA; G.shots = []; G.eshots = []; G.rescued = 0; G.t = 0;
+  const elecs = G.ents.filter(e => e.t === 'elec'), rest = G.ents.filter(e => e.t !== 'elec');
+  G.ents = elecs; for (const e of elecs) { if (Math.hypot(e.x - CXA, e.y - CYA) < 90) { const [x, y] = freeSpot(120); e.x = x; e.y = y; } e.tp = 40 + irand(0, 28); }
+  for (const e of rest) { const [x, y] = freeSpot(e.t === 'grunt' || e.t === 'prog' ? 160 : 150, e.r); e.x = x; e.y = y; e.tp = 40 + irand(0, 28); e.tm = irand(0, 30); if (e.trail) e.trail = []; if (e.grow !== undefined) e.grow = 30; G.ents.push(e); }
+  for (const h of G.humans) { const [x, y] = freeSpot(90, 10); h.x = x; h.y = y; h.tp = 40 + irand(0, 28); h.conv = 0; }
+}
+function startPhase(ph) { G.phase = ph; G.phaseT = 0; }
+const INTRO = 75;
+function startWaveIntro() { startPhase('intro'); Snd.teleport(); }
+
+// ---------- killing ----------
+const KCOL = { grunt: '#ff2bd6', hulk: '#39ff6a', brain: '#b26bff', prog: '#ff3355', sphere: '#ff8a1f', enf: '#ffe14a', quark: '#3fa9ff', tank: '#2ff5d0', elec: '#ffffff' };
+function killEnt(e, dx = 0, dy = -1) {
+  if (e.dead) return; e.dead = true;
+  addScore(PTS[e.t] || 0);
+  const col = e.t === 'elec' ? G.elecCol : KCOL[e.t];
+  if (e.t === 'grunt' || e.t === 'prog' || e.t === 'enf') { streaks(e.x, e.y, col, dx, dy); burst(e.x, e.y, col, 6, 3); Snd.pop('grunt'); }
+  else if (e.t === 'elec') { burst(e.x, e.y, col, 8, 2.5); Snd.pop('elec'); }
+  else { burst(e.x, e.y, col, 26, 5, 36); burst(e.x, e.y, '#ffffff', 8, 3); Snd.pop('big'); pop(e.x, e.y - 18, String(PTS[e.t]), col, 45); }
+  if (e.t === 'grunt') G.gruntKills++;
+}
+function killShot(s) { if (s.dead) return; s.dead = true; addScore(PTS[s.k]); burst(s.x, s.y, s.k === 'shell' ? '#7af8ff' : '#ffffff', 5, 2.5, 16); Snd.pop('shot'); }
+function loseHuman(h, how) {
+  if (h.dead) return; h.dead = true;
+  if (how === 'crush') { G.marks.push({ x: h.x, y: h.y, t: 0 }); burst(h.x, h.y, '#ff5577', 10, 2.5); Snd.humanLost(); }
+}
+function rescue(h) {
+  if (h.dead) return; h.dead = true; G.rescued++;
+  const v = rescueValue(G.rescued); addScore(v); Snd.rescue(G.rescued);
+  pop(h.x, h.y - 20, String(v), ['#ff7ad9', '#ffc44a', '#7affc4'][h.kind], 70);
+  burst(h.x, h.y, '#ffffff', 10, 2.2, 22);
+}
+
+// ---------- input ----------
+const keys = {};
+const PAD = { mx: 0, my: 0, fx: 0, fy: 0, btn: [], prev: [] };
+function quant8(x, y, dz = 0.4) {
+  if (Math.hypot(x, y) < dz) return [0, 0];
+  const a = Math.round(Math.atan2(y, x) / (Math.PI / 4)); const d = DIRS8[((a % 8) + 8) % 8]; return [d[0], d[1]];
+}
+function pollPad() {
+  PAD.mx = PAD.my = PAD.fx = PAD.fy = 0; PAD.prev = PAD.btn; PAD.btn = [];
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  for (const gp of pads) {
+    if (!gp || !gp.connected) continue;
+    const b = i => !!(gp.buttons[i] && gp.buttons[i].pressed);
+    let [mx, my] = quant8(gp.axes[0] || 0, gp.axes[1] || 0);
+    if (b(14)) mx = -1; if (b(15)) mx = 1; if (b(12)) my = -1; if (b(13)) my = 1;
+    let [fx, fy] = quant8(gp.axes[2] || 0, gp.axes[3] || 0, 0.45);
+    // face buttons as a fire "stick" for arcade sticks without a right stick: Y up, A down, X left, B right (combine for diagonals)
+    if (b(3)) fy = -1; if (b(0)) fy = 1; if (b(2)) fx = -1; if (b(1)) fx = 1;
+    PAD.mx = PAD.mx || mx; PAD.my = PAD.my || my; PAD.fx = PAD.fx || fx; PAD.fy = PAD.fy || fy;
+    for (let i = 0; i < gp.buttons.length; i++) PAD.btn[i] = PAD.btn[i] || b(i);
+    break;
+  }
+}
+const padPressed = i => PAD.btn[i] && !PAD.prev[i];
+function readControls() {
+  const k = c => !!keys[c];
+  let mx = (k('KeyD') ? 1 : 0) - (k('KeyA') ? 1 : 0), my = (k('KeyS') ? 1 : 0) - (k('KeyW') ? 1 : 0);
+  let fx = (k('ArrowRight') || k('KeyL') ? 1 : 0) - (k('ArrowLeft') || k('KeyJ') ? 1 : 0), fy = (k('ArrowDown') || k('KeyK') ? 1 : 0) - (k('ArrowUp') || k('KeyI') ? 1 : 0);
+  if (!mx && !my) { mx = PAD.mx; my = PAD.my; }
+  if (!fx && !fy) { fx = PAD.fx; fy = PAD.fy; }
+  return { mx, my, fx, fy };
+}
+
+// ---------- game flow ----------
+function startGame(n) {
+  Snd.init(); G.nplayers = n; G.players = []; for (let i = 0; i < n; i++) G.players.push(newPlayer(i));
+  G.cur = 0; G.state = 'play'; G.paused = false; G.parts = []; G.pops = [];
+  buildWave(1); G.P.alive = true; startWaveIntro(); Snd.jingle();
+}
+function nextWave() {
+  const p = cur(); p.wave++; buildWave(p.wave); startWaveIntro();
+}
+function playerDied() {
+  const P = G.P; if (!P.alive || G.god) return;
+  P.alive = false; Snd.die(); G.shake = 24;
+  burst(P.x, P.y, '#00f0ff', 40, 6, 60); burst(P.x, P.y, '#ffffff', 20, 4, 50);
+  startPhase('dying');
+}
+function afterDeath() {
+  const p = cur(); p.lives--;
+  p.saved = { ents: G.ents, humans: G.humans, wave: G.wave, elecShape: G.elecShape, elecCol: G.elecCol, marks: G.marks };
+  if (p.lives <= 0) { p.over = true; G.overT = 0; startPhase('over'); if (p.score >= HI) { HI = p.score; } saveHi(); return; }
+  switchOrResume();
+}
+function switchOrResume() {
+  const alive = G.players.filter(p => !p.over);
+  if (!alive.length) { G.state = 'gameover'; G.titleT = 0; saveHi(); return; }
+  if (G.nplayers > 1) { let i = G.cur; do { i = (i + 1) % G.nplayers; } while (G.players[i].over); G.cur = i; }
+  resumePlayer();
+}
+function resumePlayer() {
+  const p = cur(); G.P.alive = true; G.parts = []; G.pops = [];
+  if (p.saved) { G.ents = p.saved.ents; G.humans = p.saved.humans; G.wave = p.saved.wave; G.elecShape = p.saved.elecShape; G.elecCol = p.saved.elecCol; G.marks = p.saved.marks; p.saved = null; rescatter(); }
+  else buildWave(p.wave);
+  startWaveIntro();
+}
+
+// ---------- per-frame update (fixed 60 Hz) ----------
+const inArena = (o, r) => { o.x = clamp(o.x, AX0 + r, AX1 - r); o.y = clamp(o.y, AY0 + r, AY1 - r); };
+function nearestHuman(e) { let best = null, bd = 1e12; for (const h of G.humans) { if (h.dead || h.conv) continue; const d = dist2(e, h); if (d < bd) { bd = d; best = h; } } return best; }
+function segHit(x0, y0, x1, y1, cx, cy, r) {
+  const dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy || 1; let t = ((cx - x0) * dx + (cy - y0) * dy) / l2; t = clamp(t, 0, 1);
+  const px = x0 + dx * t - cx, py = y0 + dy * t - cy; return px * px + py * py < r * r;
+}
+let D = diff(1);
+function update() {
+  G.frame++;
+  if (G.state !== 'play') { updateParts(); return; }
+  G.phaseT++;
+  if (G.phase === 'intro') {
+    animate(); updateParts();
+    if (G.phaseT >= INTRO) startPhase('fight');
+    return;
+  }
+  if (G.phase === 'dying') { updateParts(); if (G.phaseT >= 110) afterDeath(); return; }
+  if (G.phase === 'over') { updateParts(); if (G.phaseT >= 160) switchOrResume(); return; }
+  if (G.phase === 'clear') { updateParts(); if (G.phaseT === 1) Snd.clear(); if (G.phaseT >= 70) nextWave(); return; }
+  // fight
+  G.t++; D = diff(G.wave);
+  updatePlayer(); updateShots(); updateEnts(); updateHumans(); updateEShots(); collide(); updateParts();
+  G.ents = G.ents.filter(e => !e.dead); G.humans = G.humans.filter(h => !h.dead);
+  G.shots = G.shots.filter(s => !s.dead); G.eshots = G.eshots.filter(s => !s.dead);
+  if (G.P.alive && !G.ents.some(e => e.t !== 'hulk' && e.t !== 'elec')) { startPhase('clear'); G.shots = []; G.eshots = []; }
+}
+function animate() { for (const e of G.ents) e.anim++; for (const h of G.humans) h.anim++; }
+function updatePlayer() {
+  const P = G.P, c = readControls(); if (!P.alive) return;
+  P.mx = c.mx; P.my = c.my; P.fx = c.fx; P.fy = c.fy;
+  P.x += c.mx * PSPD; P.y += c.my * PSPD; inArena(P, PR + 2);
+  if (c.mx || c.my) P.anim++;
+  if (c.fx || c.fy) { P.aimx = c.fx; P.aimy = c.fy; }
+  if (P.cool > 0) P.cool--;
+  if ((c.fx || c.fy) && P.cool <= 0 && G.shots.length < LASER_MAX) {
+    const l = Math.hypot(c.fx, c.fy), dx = c.fx / l, dy = c.fy / l;
+    G.shots.push({ x: P.x + dx * 10, y: P.y + dy * 10, dx, dy, dead: false, ox: P.x, oy: P.y });
+    P.cool = LASER_COOL; Snd.laser();
+  }
+}
+function updateShots() {
+  for (const s of G.shots) {
+    s.ox = s.x; s.oy = s.y; s.x += s.dx * LASER_SPD; s.y += s.dy * LASER_SPD;
+    if (s.x < AX0 || s.x > AX1 || s.y < AY0 || s.y > AY1) { s.dead = true; continue; }
+    const x0 = s.ox - s.dx * LASER_LEN * 0.5, y0 = s.oy - s.dy * LASER_LEN * 0.5;
+    for (const e of G.ents) {
+      if (e.dead || e.tp > 0) continue;
+      if (Math.abs(e.x - s.x) > 40 || Math.abs(e.y - s.y) > 40) continue;
+      if (!segHit(x0, y0, s.x, s.y, e.x, e.y, e.r + 2)) continue;
+      s.dead = true;
+      if (e.t === 'hulk') { e.px += s.dx * 7; e.py += s.dy * 7; Snd.thud(); burst(s.x, s.y, '#a6ffbe', 2, 2, 8); }  // shots can't kill a Crusher, only shove it back
+      else killEnt(e, s.dx, s.dy);
+      break;
+    }
+    if (s.dead) continue;
+    for (const o of G.eshots) {
+      if (o.dead) continue;
+      if (Math.abs(o.x - s.x) > 30 || Math.abs(o.y - s.y) > 30) continue;
+      if (segHit(x0, y0, s.x, s.y, o.x, o.y, o.r + 3)) { s.dead = true; killShot(o); break; }
+    }
+  }
+}
+function updateEnts() {
+  const P = G.P, n = G.ents.length, cnt = { enf: 0, tank: 0, missile: 0, spark: 0, shell: 0 };
+  for (const e of G.ents) if (cnt[e.t] !== undefined) cnt[e.t]++;
+  for (const s of G.eshots) cnt[s.k]++;
+  // Swarmers pick up speed as the wave drags on (and as their numbers drop), like the arcade's Grunts
+  const tMul = Math.max(0.35, 1 - G.t / 2700) * (G.gruntKills > 36 ? 0.6 : G.gruntKills > 12 ? 0.8 : 1);
+  const newEnts = [];
+  for (let i = 0; i < n; i++) {
+    const e = G.ents[i]; if (e.dead) continue; e.age++; e.anim++;
+    switch (e.t) {
+      case 'grunt': {
+        if (--e.tm <= 0) {
+          e.tm = Math.max(3, Math.round(D.gruntInt * tMul * rand(0.75, 1.3)));
+          const [dx, dy] = dir8To(e.x, e.y, P.x, P.y); e.x += dx * D.gruntStep; e.y += dy * D.gruntStep; inArena(e, e.r); e.step = (e.step || 0) + 1;
+        }
+        break;
+      }
+      case 'hulk': {
+        if (--e.tm <= 0) {
+          e.tm = 16;
+          if (Math.random() < 3 / 32) e.dir = irand(0, 3);
+          else if (Math.random() < 0.3) {        // stalk the nearest colonist (or the player when none are left)
+            const tg = (G.wave % 5 !== 0 && nearestHuman(e)) || P; const dx = tg.x - e.x, dy = tg.y - e.y;
+            e.dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 0 : 1) : (dy > 0 ? 2 : 3);
+          }
+        }
+        const v = [[1, 0], [-1, 0], [0, 1], [0, -1]][e.dir];
+        const stun = Math.hypot(e.px, e.py) > 0.5 ? 0.25 : 1;
+        e.x += v[0] * D.hulkSpd * stun + e.px * 0.35; e.y += v[1] * D.hulkSpd * stun + e.py * 0.35; e.px *= 0.65; e.py *= 0.65;
+        if (e.x <= AX0 + e.r + 1 || e.x >= AX1 - e.r - 1) e.dir = e.x < CXA ? 0 : 1;
+        if (e.y <= AY0 + e.r + 1 || e.y >= AY1 - e.r - 1) e.dir = e.y < CYA ? 2 : 3;
+        inArena(e, e.r);
+        break;
+      }
+      case 'brain': {
+        if (e.hold > 0) { e.hold--; break; }
+        if (--e.tm <= 0) { e.tm = irand(10, 30); const tg = nearestHuman(e) || P; [e.dx, e.dy] = dir8To(e.x, e.y, tg.x, tg.y); if (Math.random() < 0.15) [e.dx, e.dy] = pick(DIRS8); }
+        e.x += (e.dx || 0) * D.brainSpd; e.y += (e.dy || 0) * D.brainSpd; inArena(e, e.r);
+        if (e.age > 60 && cnt.missile < 6 && Math.random() < D.missileRate) {
+          G.eshots.push({ k: 'missile', x: e.x, y: e.y, vx: 0, vy: 0, r: 5, life: 320, tm: 0, dead: false }); cnt.missile++; Snd.missile();
+        }
+        break;
+      }
+      case 'prog': {
+        if (--e.tm <= 0) { e.tm = irand(6, 14); [e.dx, e.dy] = dir8To(e.x, e.y, P.x, P.y); if (Math.random() < 0.2) [e.dx, e.dy] = pick(DIRS8); }
+        e.trail.unshift([e.x, e.y]); if (e.trail.length > 6) e.trail.pop();
+        e.x += (e.dx || 0) * D.progSpd; e.y += (e.dy || 0) * D.progSpd; inArena(e, e.r);
+        break;
+      }
+      case 'sphere': case 'quark': {
+        const sp = e.t === 'sphere' ? 2.2 : 3;
+        if (--e.tm <= 0) { e.tm = irand(12, 30); if (Math.random() < (e.t === 'sphere' ? 0.35 : 0.6)) { const a = rand(0, TAU); e.vx = Math.cos(a) * sp; e.vy = Math.sin(a) * sp; } }
+        e.x += e.vx; e.y += e.vy;
+        if (e.x < AX0 + e.r || e.x > AX1 - e.r) e.vx = -e.vx; if (e.y < AY0 + e.r || e.y > AY1 - e.r) e.vy = -e.vy; inArena(e, e.r);
+        if (--e.spawnT <= 0) {
+          e.spawnT = D.spawnEvery;
+          const kid = e.t === 'sphere' ? 'enf' : 'tank', cap = 12;
+          if (e.quota > 0 && cnt[kid] < cap && Math.random() < 11 / 32) {
+            const k = mkEnt(kid, e.x, e.y); k.tp = 0; newEnts.push(k); cnt[kid]++; e.quota--; Snd.spawn();
+            if (e.quota <= 0) { e.dead = true; burst(e.x, e.y, KCOL[e.t], 14, 3); }   // spent: it dissolves after its last delivery (no score)
+          }
+        }
+        break;
+      }
+      case 'enf': {
+        if (e.grow < 30) { e.grow++; break; }
+        const tx = P.x + Math.sin(e.age * 0.03 + e.anim) * 60, ty = P.y + Math.cos(e.age * 0.027) * 60, dx = tx - e.x, dy = ty - e.y, d = Math.hypot(dx, dy) || 1;
+        e.vx += dx / d * 0.14 + rand(-0.12, 0.12); e.vy += dy / d * 0.14 + rand(-0.12, 0.12);
+        const v = Math.hypot(e.vx, e.vy); if (v > D.enfSpd) { e.vx *= D.enfSpd / v; e.vy *= D.enfSpd / v; }
+        e.x += e.vx; e.y += e.vy; if (e.x < AX0 + e.r || e.x > AX1 - e.r) e.vx *= -0.5; if (e.y < AY0 + e.r || e.y > AY1 - e.r) e.vy *= -0.5; inArena(e, e.r);
+        if (e.cool > 0) e.cool--;
+        else if (cnt.spark < 20 && Math.random() < D.enfFire) {
+          // aim at a random point near the player, with a random curve (Jarvis/DeMar: ten-pixel radius + random acceleration)
+          const ax = P.x + rand(-30, 30) - e.x, ay = P.y + rand(-30, 30) - e.y, l = Math.hypot(ax, ay) || 1;
+          G.eshots.push({ k: 'spark', x: e.x, y: e.y, vx: ax / l * D.sparkSpd, vy: ay / l * D.sparkSpd, ax: rand(-0.05, 0.05), ay: rand(-0.05, 0.05), r: 4, life: 210, dead: false });
+          cnt.spark++; e.cool = 40; Snd.spark();
+        }
+        break;
+      }
+      case 'tank': {
+        if (e.grow < 30) { e.grow++; break; }
+        if (--e.tm <= 0) { e.tm = 16; if (Math.random() < 3 / 32 * 2) e.dir = irand(0, 3); }
+        const v = [[1, 0], [-1, 0], [0, 1], [0, -1]][e.dir]; e.x += v[0] * 0.9; e.y += v[1] * 0.9;
+        if (e.x <= AX0 + e.r + 1 || e.x >= AX1 - e.r - 1 || e.y <= AY0 + e.r + 1 || e.y >= AY1 - e.r - 1) e.dir = [1, 0, 3, 2][e.dir];
+        inArena(e, e.r);
+        if (--e.cool <= 0) {
+          e.cool = Math.round(D.tankFire * rand(0.7, 1.3));
+          if (cnt.shell < 20) {
+            // direct shot, or a bank shot off a wall (aim at the player's mirror image)
+            let tx = P.x, ty = P.y;
+            const bank = Math.random() < 0.5 ? irand(0, 3) : -1;
+            if (bank === 0) tx = 2 * AX0 - P.x; else if (bank === 1) tx = 2 * AX1 - P.x; else if (bank === 2) ty = 2 * AY0 - P.y; else if (bank === 3) ty = 2 * AY1 - P.y;
+            const dx = tx - e.x, dy = ty - e.y, l = Math.hypot(dx, dy) || 1;
+            G.eshots.push({ k: 'shell', x: e.x, y: e.y, vx: dx / l * D.shellSpd, vy: dy / l * D.shellSpd, r: 5, life: 420, bounces: 0, dead: false }); cnt.shell++; Snd.shell();
+          }
+        }
+        break;
+      }
+    }
+  }
+  for (const k of newEnts) G.ents.push(k);
+  // pylons zap Swarmers that blunder into them (both are destroyed)
+  for (const e of G.ents) {
+    if (e.t !== 'grunt' || e.dead) continue;
+    for (const p of G.ents) if (p.t === 'elec' && !p.dead && Math.abs(p.x - e.x) < p.r + e.r - 2 && Math.abs(p.y - e.y) < p.r + e.r - 2) { e.dead = true; p.dead = true; burst(e.x, e.y, KCOL.grunt, 8, 3); burst(p.x, p.y, G.elecCol, 6, 2); Snd.pop('elec'); break; }
+  }
+}
+function updateHumans() {
+  for (const h of G.humans) {
+    if (h.dead) continue;
+    if (h.conv > 0) {   // an Overmind is rewriting this colonist into a Husk
+      if (--h.conv <= 0) { h.dead = true; const pg = mkEnt('prog', h.x, h.y); pg.tp = 0; G.ents.push(pg); Snd.pop('elec'); }
+      continue;
+    }
+    h.anim++;
+    if (--h.tm <= 0) { h.tm = irand(40, 160); const d = pick(DIRS8); h.dx = d[0]; h.dy = d[1]; }
+    const nx = h.x + h.dx * 0.6, ny = h.y + h.dy * 0.6;
+    let blocked = false; for (const e of G.ents) if (e.t === 'elec' && Math.abs(e.x - nx) < 18 && Math.abs(e.y - ny) < 18) { blocked = true; break; }
+    if (blocked) { h.dx = -h.dx; h.dy = -h.dy; } else { h.x = nx; h.y = ny; }
+    if (h.x < AX0 + 10 || h.x > AX1 - 10) h.dx = -h.dx; if (h.y < AY0 + 14 || h.y > AY1 - 14) h.dy = -h.dy; inArena(h, 10);
+  }
+  for (const e of G.ents) {
+    if (e.dead || (e.t !== 'hulk' && e.t !== 'brain')) continue;
+    for (const h of G.humans) {
+      if (h.dead || h.conv) continue;
+      if (Math.abs(h.x - e.x) < e.r + 6 && Math.abs(h.y - e.y) < e.r + 8) {
+        if (e.t === 'hulk') loseHuman(h, 'crush');
+        else { h.conv = 45; e.hold = 40; Snd.convert(); }
+      }
+    }
+  }
+}
+function updateEShots() {
+  const P = G.P;
+  for (const s of G.eshots) {
+    if (s.dead) continue;
+    if (--s.life <= 0) { s.dead = true; continue; }
+    if (s.k === 'missile') {   // Seekers zig-zag toward the player
+      if (--s.tm <= 0) {
+        s.tm = irand(5, 12); let [dx, dy] = dir8To(s.x, s.y, P.x, P.y);
+        if (Math.random() < 0.45) { const i = DIRS8.findIndex(d => d[0] === dx && d[1] === dy); const j = ((i + (Math.random() < 0.5 ? 1 : -1)) + 8) % 8; [dx, dy] = DIRS8[i < 0 ? irand(0, 7) : j]; }
+        s.vx = dx * 3; s.vy = dy * 3;
+      }
+      s.x += s.vx; s.y += s.vy; inArena(s, 4);
+    } else if (s.k === 'spark') {
+      s.vx += s.ax; s.vy += s.ay; s.x += s.vx; s.y += s.vy;
+      // sparks slide along the walls instead of bouncing
+      if (s.x < AX0 + 3 || s.x > AX1 - 3) { s.vx = 0; s.ax = 0; } if (s.y < AY0 + 3 || s.y > AY1 - 3) { s.vy = 0; s.ay = 0; } inArena(s, 3);
+      if (Math.abs(s.vx) + Math.abs(s.vy) < 0.3) s.life = Math.min(s.life, 20);
+    } else {   // Ricochet shells rebound off the walls
+      s.x += s.vx; s.y += s.vy;
+      if (s.x < AX0 + 5 || s.x > AX1 - 5) { s.vx = -s.vx; s.bounces++; Snd.bounce(); } if (s.y < AY0 + 5 || s.y > AY1 - 5) { s.vy = -s.vy; s.bounces++; Snd.bounce(); }
+      inArena(s, 5);
+    }
+  }
+}
+function collide() {
+  const P = G.P; if (!P.alive) return;
+  for (const h of G.humans) if (!h.dead && !h.conv && Math.abs(h.x - P.x) < 15 && Math.abs(h.y - P.y) < 18) rescue(h);
+  if (G.god) return;
+  for (const e of G.ents) {
+    if (e.dead) continue; const r = e.r + PR - 3;
+    if (Math.abs(e.x - P.x) < r && Math.abs(e.y - P.y) < r && dist2(e, P) < r * r * 1.4) { playerDied(); return; }
+  }
+  for (const s of G.eshots) { if (s.dead) continue; const r = s.r + PR - 3; if (dist2(s, P) < r * r) { playerDied(); return; } }
+}
+function updateParts() {
+  for (const p of G.parts) { p.t++; p.x += p.vx; p.y += p.vy; p.vx *= 0.94; p.vy *= 0.94; }
+  G.parts = G.parts.filter(p => p.t < p.life);
+  for (const p of G.pops) { p.t++; p.y -= 0.4; } G.pops = G.pops.filter(p => p.t < p.life);
+  for (const m of G.marks) m.t++; G.marks = G.marks.filter(m => m.t < 150);
+  for (const e of G.ents) if (e.tp > 0) e.tp--;
+  for (const h of G.humans) if (h.tp > 0) h.tp--;
+  if (G.shake > 0) G.shake--;
+}
+
+// ---------- rendering ----------
+function glow(col, blur) { ctx.shadowColor = col; ctx.shadowBlur = blur * scale; }
+function text(s, x, y, size, col, align = 'center', blur = 10, weight = 700) {
+  ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  glow(col, blur); ctx.fillStyle = col; ctx.fillText(s, x, y); ctx.shadowBlur = 0;
+}
+function spr(sp, x, y, a = 1, sc = 1) {
+  if (a < 1) ctx.globalAlpha = a;
+  if (sc === 1) ctx.drawImage(sp.c, x - sp.w / 2, y - sp.h / 2); else ctx.drawImage(sp.c, x - sp.w * sc / 2, y - sp.h * sc / 2, sp.w * sc, sp.h * sc);
+  if (a < 1) ctx.globalAlpha = 1;
+}
+// wave-start "teleport": each robot is assembled from horizontal slices that slide in from both sides
+function sprTele(sp, x, y, p) {
+  if (p >= 1) { spr(sp, x, y); return; }
+  if (p <= 0) return;
+  const n = 6, sh = sp.h / n, off = (1 - p) * (1 - p) * 90;
+  ctx.globalAlpha = 0.35 + 0.65 * p;
+  for (let i = 0; i < n; i++) { const dx = (i % 2 ? off : -off); ctx.drawImage(sp.c, 0, i * sh, sp.w, sh, x - sp.w / 2 + dx, y - sp.h / 2 + i * sh, sp.w, sh); }
+  ctx.globalAlpha = 1;
+}
+let BG = null;
+function buildBG() {
+  BG = document.createElement('canvas'); BG.width = W; BG.height = H; const g = BG.getContext('2d');
+  const gr = g.createRadialGradient(W / 2, H / 2, 50, W / 2, H / 2, 620); gr.addColorStop(0, '#0b0626'); gr.addColorStop(1, '#010008');
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  g.strokeStyle = 'rgba(80,60,200,0.13)'; g.lineWidth = 1;
+  for (let x = AX0; x <= AX1; x += 32) { g.beginPath(); g.moveTo(x + 0.5, AY0); g.lineTo(x + 0.5, AY1); g.stroke(); }
+  for (let y = AY0; y <= AY1; y += 32) { g.beginPath(); g.moveTo(AX0, y + 0.5); g.lineTo(AX1, y + 0.5); g.stroke(); }
+}
+buildBG();
+function drawArena() {
+  ctx.drawImage(BG, 0, 0);
+  const hue = (G.frame * 0.6) % 360, col = `hsl(${hue},100%,60%)`;
+  ctx.lineWidth = 3; glow(col, 14); ctx.strokeStyle = col; ctx.strokeRect(AX0 - 4, AY0 - 4, AX1 - AX0 + 8, AY1 - AY0 + 8); ctx.shadowBlur = 0;
+}
+function entSprite(e) {
+  const f = e.anim >> 3;
+  switch (e.t) {
+    case 'grunt': return SPR.grunt[(e.step || 0) & 1];
+    case 'hulk': return SPR.hulk[(e.anim >> 4) & 1];
+    case 'brain': return SPR.brain[f & 3];
+    case 'prog': return SPR.prog[f & 3];
+    case 'sphere': return SPR.sphere[(e.anim >> 2) & 3];
+    case 'enf': return SPR.enf[(e.anim >> 2) & 3];
+    case 'quark': return SPR.quark[(e.anim >> 1) % 6];
+    case 'tank': return SPR.tank[(e.anim >> 3) & 3];
+    case 'elec': return elecSprite(G.elecShape, G.elecCol)[(e.anim >> 4) & 1];
+  }
+}
+function drawWorld() {
+  const tele = e => 1 - clamp(e.tp / 40, 0, 1);
+  for (const m of G.marks) spr(SPR.lost[0], m.x, m.y, 1 - m.t / 150);
+  for (const e of G.ents) if (e.t === 'elec') sprTele(entSprite(e), e.x, e.y, tele(e));
+  for (const h of G.humans) {
+    if (h.conv > 0) { const k = (h.conv >> 2) & 1; spr(k ? SPR.prog[0] : SPR['h' + h.kind][0], h.x, h.y); ctx.strokeStyle = '#ff5af0'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(h.x, h.y, 8 + (45 - h.conv) * 0.4, 0, TAU); ctx.stroke(); continue; }
+    sprTele(SPR['h' + h.kind][(h.anim >> 3) & 3], h.x, h.y, tele(h));
+  }
+  for (const e of G.ents) {
+    if (e.t === 'elec') continue;
+    if (e.t === 'prog' && e.trail) for (let i = e.trail.length - 1; i >= 1; i -= 2) spr(SPR.prog[0], e.trail[i][0], e.trail[i][1], 0.25 * (1 - i / 7));
+    const sp = entSprite(e);
+    if (e.grow !== undefined && e.grow < 30) { spr(sp, e.x, e.y, 0.6, 0.3 + 0.7 * e.grow / 30); continue; }
+    sprTele(sp, e.x, e.y, tele(e));
+  }
+  // player
+  const P = G.P;
+  if (P.alive && G.state === 'play' && G.phase !== 'over') {
+    const blink = G.phase === 'intro' && (G.phaseT >> 3) % 2;
+    if (!blink) {
+      spr(SPR.hero[(P.anim >> 2) & 3], P.x, P.y);
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.beginPath(); const l = Math.hypot(P.aimx, P.aimy) || 1;
+      ctx.moveTo(P.x + P.aimx / l * 8, P.y - 2 + P.aimy / l * 8); ctx.lineTo(P.x + P.aimx / l * 15, P.y - 2 + P.aimy / l * 15); ctx.stroke();
+      if (G.god) { ctx.strokeStyle = 'rgba(255,255,255,0.3)'; ctx.beginPath(); ctx.arc(P.x, P.y, 16, 0, TAU); ctx.stroke(); }
+    }
+  }
+  // lasers: hot white core with a coloured halo, colour cycling like the arcade's flicker
+  ctx.lineCap = 'round';
+  const lc = `hsl(${(G.frame * 23) % 360},100%,65%)`;
+  for (const s of G.shots) {
+    const x0 = s.x - s.dx * LASER_LEN, y0 = s.y - s.dy * LASER_LEN;
+    ctx.strokeStyle = lc; ctx.globalAlpha = 0.45; ctx.lineWidth = 7; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(s.x, s.y); ctx.stroke();
+    ctx.globalAlpha = 1; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(s.x, s.y); ctx.stroke();
+  }
+  for (const s of G.eshots) {
+    if (s.k === 'missile') {
+      const c = (G.frame >> 2) & 1 ? '#ffe14a' : '#ff3a3a';
+      ctx.fillStyle = c; ctx.globalAlpha = 0.35; ctx.fillRect(s.x - 7, s.y - 7, 14, 14); ctx.globalAlpha = 1; ctx.fillRect(s.x - 4, s.y - 4, 8, 8);
+      ctx.fillStyle = '#fff'; ctx.fillRect(s.x - 1.5, s.y - 1.5, 3, 3);
+    } else if (s.k === 'spark') {
+      const a = G.frame * 0.4; ctx.strokeStyle = '#ffd0ff'; ctx.lineWidth = 2;
+      ctx.beginPath(); for (let i = 0; i < 4; i++) { const b = a + i * Math.PI / 2; ctx.moveTo(s.x, s.y); ctx.lineTo(s.x + Math.cos(b) * 6, s.y + Math.sin(b) * 6); } ctx.stroke();
+      ctx.fillStyle = '#ff5af0'; ctx.globalAlpha = 0.4; ctx.beginPath(); ctx.arc(s.x, s.y, 7, 0, TAU); ctx.fill(); ctx.globalAlpha = 1;
+    } else {
+      ctx.strokeStyle = '#7af8ff'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(s.x, s.y, 5, 0, TAU); ctx.stroke();
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(s.x, s.y, 2, 0, TAU); ctx.fill();
+      ctx.globalAlpha = 0.3; ctx.fillStyle = '#2ff5d0'; ctx.beginPath(); ctx.arc(s.x, s.y, 9, 0, TAU); ctx.fill(); ctx.globalAlpha = 1;
+    }
+  }
+  // particles
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of G.parts) {
+    const a = 1 - p.t / p.life; ctx.globalAlpha = a; ctx.fillStyle = p.col;
+    if (p.streak) { ctx.fillRect(p.x - 6, p.y - 1, 12, 2); } else ctx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  for (const p of G.pops) { ctx.globalAlpha = Math.min(1, (p.life - p.t) / 15); text(p.text, p.x, p.y, 16, p.col, 'center', 8, 800); } ctx.globalAlpha = 1;
+}
+function drawHUD() {
+  const fmt = n => String(n).padStart(6, ' ');
+  for (let i = 0; i < Math.max(1, G.nplayers); i++) {
+    const p = G.players[i]; if (!p && G.state !== 'title') continue;
+    const x = i === 0 ? 24 : W - 24, al = i === 0 ? 'left' : 'right', active = G.state === 'play' && G.cur === i;
+    const col = i === 0 ? '#00f0ff' : '#ff7ad9';
+    text((i === 0 ? '1UP ' : '2UP ') + (p ? fmt(p.score) : '     0'), x, 20, 20, (active && (G.frame >> 4) % 2 === 0) || !active ? col : '#ffffff', al, 8, 800);
+    if (p) { const n = Math.min(p.lives - (active && G.P.alive ? 1 : 0), 8); for (let k = 0; k < n; k++) spr(SPR.hero[0], (i === 0 ? x + 12 + k * 18 : x - 12 - k * 18), 43, 1, 0.55); }
+  }
+  text('HI ' + String(HI).padStart(6, ' '), W / 2, 20, 20, '#ffd23a', 'center', 8, 800);
+  if (G.state === 'play') text('WAVE ' + G.wave, W / 2, 43, 13, '#b26bff', 'center', 6, 700);
+}
+function drawOverlay() {
+  const t = G.phaseT;
+  if (G.phase === 'intro') {
+    const p = cur(), msg = G.nplayers > 1 ? `PLAYER ${p.id + 1}` : '';
+    if (msg) text(msg, CXA, CYA - 90, 26, p.id ? '#ff7ad9' : '#00f0ff', 'center', 14, 800);
+    text('WAVE ' + G.wave, CXA, CYA - 56, 30, '#ffd23a', 'center', 14, 800);
+    if (G.wave % 5 === 0 && waveRow(G.wave)[6]) text('OVERMIND WAVE', CXA, CYA + 60, 16, '#b26bff', 'center', 10, 700);
+    else if (waveRow(G.wave)[8] && !waveRow(G.wave)[0]) text('FORGE WAVE', CXA, CYA + 60, 16, '#3fa9ff', 'center', 10, 700);
+  }
+  if (G.phase === 'clear') {
+    // expanding neon frames from the hero
+    for (let i = 0; i < 10; i++) {
+      const k = (t * 1.6 + i * 9) % 90 / 90; const w = (AX1 - AX0) * k, h = (AY1 - AY0) * k;
+      ctx.strokeStyle = `hsl(${(i * 36 + t * 8) % 360},100%,60%)`; ctx.globalAlpha = 1 - k; ctx.lineWidth = 3;
+      ctx.strokeRect(G.P.x - w / 2, G.P.y - h / 2, w, h);
+    }
+    ctx.globalAlpha = 1;
+    text('WAVE ' + G.wave + ' CLEARED', CXA, CYA - 60, 26, '#36ff9a', 'center', 14, 800);
+    if (G.rescued) text(G.rescued + ' COLONIST' + (G.rescued > 1 ? 'S' : '') + ' SAVED', CXA, CYA + 60, 16, '#ffc44a', 'center', 8, 700);
+  }
+  if (G.phase === 'over') {
+    const p = cur(); text(G.nplayers > 1 ? `PLAYER ${p.id + 1}  GAME OVER` : 'GAME OVER', CXA, CYA, 34, '#ff3b6b', 'center', 16, 800);
+  }
+}
+const CAST = [
+  ['grunt', 'SWARMER', '100', 'swarms you'], ['hulk', 'CRUSHER', '---', 'unstoppable, crushes colonists'], ['brain', 'OVERMIND', '500', 'rewires colonists, fires Seekers'],
+  ['prog', 'HUSK', '100', 'a rewired colonist'], ['sphere', 'HIVE', '1000', 'births Stingers'], ['enf', 'STINGER', '150', 'fires curving Sparks'],
+  ['quark', 'FORGE', '1000', 'builds Mortars'], ['tank', 'MORTAR', '200', 'fires Ricochet shells'], ['elec', 'PYLON', '0', 'touch it and you fry'],
+];
+function drawTitle() {
+  const t = G.frame;
+  ctx.save();
+  ctx.font = `900 84px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const gr = ctx.createLinearGradient(W / 2 - 330, 0, W / 2 + 330, 0);
+  const h0 = (t * 0.8) % 360; gr.addColorStop(0, `hsl(${h0},100%,62%)`); gr.addColorStop(0.5, `hsl(${(h0 + 120) % 360},100%,66%)`); gr.addColorStop(1, `hsl(${(h0 + 240) % 360},100%,62%)`);
+  glow('#ff2bd6', 24); ctx.fillStyle = gr; ctx.fillText('CIRCUIT RIOT', W / 2, 128);
+  ctx.restore(); ctx.shadowBlur = 0;
+  text('SAVE THE LAST COLONISTS FROM THE MACHINE UPRISING', W / 2, 186, 15, '#9fe8ff', 'center', 8, 700);
+  // cast roll
+  const x0 = 150, y0 = 236;
+  CAST.forEach(([k, n, pts, desc], i) => {
+    const col = i % 2, row = i >> 1, x = col ? W / 2 + 70 : x0, y = y0 + (i < 8 ? row : 4) * 48 + (i === 8 ? 0 : 0);
+    const xx = i === 8 ? W / 2 - 140 : x, yy = i === 8 ? y0 + 4 * 48 : y;
+    const e = { t: k, anim: t + i * 7, step: t >> 4 };
+    spr(k === 'elec' ? elecSprite(((t / 120) | 0) % 6, ELEC_COLS[((t / 120) | 0) % ELEC_COLS.length])[(t >> 4) & 1] : entSprite(e), xx, yy, 1, k === 'hulk' ? 0.8 : 1);
+    text(n, xx + 30, yy - 7, 16, KCOL[k] === '#ffffff' ? '#ff3b6b' : KCOL[k], 'left', 6, 800);
+    text(pts + (pts !== '---' ? ' PTS' : '') + '  ' + desc, xx + 30, yy + 11, 11, '#c8c8e8', 'left', 0, 500);
+  });
+  const hy = y0 + 4 * 48 + 56;
+  ['h0', 'h1', 'h2'].forEach((k, i) => spr(SPR[k][(t >> 3) & 3], W / 2 - 200 + i * 34, hy));
+  text('COLONISTS JUNO, ORRIN & PIP: 1000, 2000, 3000, 4000, 5000 EACH WAVE', W / 2 - 108, hy, 13, '#ffc44a', 'left', 6, 700);
+  spr(SPR.hero[(t >> 3) & 3], W / 2 - 200, hy + 40);
+  text('YOU ARE ION.  EXTRA ION EVERY 25,000', W / 2 - 172, hy + 40, 13, '#00f0ff', 'left', 6, 700);
+  const cy = hy + 84;
+  text('MOVE  W A S D  /  LEFT STICK          FIRE  ARROWS  /  RIGHT STICK  /  Y A X B', W / 2, cy, 13, '#e0e0ff', 'center', 0, 600);
+  text('HOLD TWO FIRE KEYS FOR DIAGONALS     P / ESC PAUSE     M MUTE' + (Snd.muted ? ' (MUTED)' : ''), W / 2, cy + 22, 13, '#e0e0ff', 'center', 0, 600);
+  if ((t >> 5) % 2 === 0) text('PRESS 1 OR ENTER: 1 PLAYER      PRESS 2: 2 PLAYERS', W / 2, cy + 58, 19, '#ffd23a', 'center', 12, 800);
+}
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  let sx = 0, sy = 0; if (G.shake > 0) { sx = rand(-1, 1) * G.shake * 0.4; sy = rand(-1, 1) * G.shake * 0.4; }
+  ctx.setTransform(scale, 0, 0, scale, offX + sx * scale, offY + sy * scale);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+  drawArena();
+  if (G.state === 'title') { drawTitle(); }
+  else {
+    drawWorld(); drawOverlay();
+    if (G.state === 'gameover') { text('GAME OVER', CXA, CYA, 40, '#ff3b6b', 'center', 18, 800); if ((G.frame >> 5) % 2 === 0) text('PRESS 1 OR 2 TO PLAY AGAIN', CXA, CYA + 50, 16, '#ffd23a', 'center', 8, 700); }
+  }
+  drawHUD();
+  if (G.paused) {
+    ctx.fillStyle = 'rgba(0,0,10,0.55)'; ctx.fillRect(0, 0, W, H);
+    text('PAUSED', W / 2, H / 2 - 20, 44, '#00f0ff', 'center', 18, 800);
+    text('P, ESC, ENTER, SPACE OR CLICK TO RESUME', W / 2, H / 2 + 30, 15, '#e0e0ff', 'center', 6, 600);
+  }
+  ctx.restore();
+}
+
+// ---------- main loop & events ----------
+function togglePause(on) { if (G.state !== 'play') return; G.paused = on; if (on) for (const k in keys) keys[k] = false; else Snd.init(); }
+addEventListener('keydown', e => {
+  const c = e.code;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(c)) e.preventDefault();
+  Snd.init();
+  if (c === 'KeyM' && !e.repeat) { Snd.setMuted(!Snd.muted); return; }
+  if (G.paused) { if (!e.repeat && ['KeyP', 'Escape', 'Enter', 'Space', 'NumpadEnter'].includes(c)) togglePause(false); return; }
+  if (G.state === 'play' && (c === 'KeyP' || c === 'Escape') && !e.repeat) { togglePause(true); return; }
+  if (G.state === 'title' || (G.state === 'gameover' && G.titleT > 40)) {
+    if (c === 'Digit1' || c === 'Numpad1' || c === 'Enter' || c === 'NumpadEnter' || c === 'Space') { startGame(1); return; }
+    if (c === 'Digit2' || c === 'Numpad2') { startGame(2); return; }
+  }
+  keys[c] = true;
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+// losing focus only clears held keys (no auto-pause); auto-pause happens only when the page is hidden
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+document.addEventListener('visibilitychange', () => { if (document.hidden) togglePause(true); });
+cv.addEventListener('mousedown', () => { Snd.init(); cv.focus(); if (G.paused) togglePause(false); });
+function padButtons() {
+  if (padPressed(9)) {   // Start
+    if (G.state === 'play') togglePause(!G.paused);
+    else if (G.state === 'title' || (G.state === 'gameover' && G.titleT > 40)) startGame(1);
+  } else if (padPressed(8) && (G.state === 'title' || (G.state === 'gameover' && G.titleT > 40))) startGame(2);
+  else if (G.paused && (padPressed(0) || padPressed(1))) togglePause(false);
+}
+let last = performance.now(), acc = 0, fpsT = 0, fpsN = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  let dt = now - last; last = now; if (dt > 250) dt = 250;
+  fpsN++; fpsT += dt; if (fpsT >= 500) { G.fps = Math.round(fpsN * 1000 / fpsT); fpsN = 0; fpsT = 0; }
+  const t0 = performance.now();
+  pollPad(); padButtons();
+  if (!G.paused) { acc += dt; let n = 0; while (acc >= 1000 / 60 && n < 5) { update(); if (G.state === 'gameover') G.titleT++; acc -= 1000 / 60; n++; } if (n === 5) acc = 0; }
+  else { acc = 0; }
+  if (G.state === 'gameover' && G.titleT > 900) { G.state = 'title'; }
+  draw();
+  G.frameMs = G.frameMs * 0.9 + (performance.now() - t0) * 0.1;
+}
+requestAnimationFrame(loop);
+cv.focus();
+// test/debug hook
+window.RB = { G, update, draw, buildWave, startGame, killEnt, keys, cur, WT, PTS, waveRow, diff, mkEnt, mkHuman, rescueValue, addScore, PAD, togglePause, Snd, NAMES, HUMAN_NAMES, playerDied, readControls, get HI() { return HI; } };
+</script>
+</body>
+</html>

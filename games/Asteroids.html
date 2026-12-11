@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASTEROIDS — Neon Vector Tribute</title>
+<style>
+  html,body{margin:0;height:100%;background:#02030a;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;outline:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  ASTEROIDS — a neon tribute to the 1979 Atari vector arcade
+//  classic. Physics, controls, scoring, wave sizes, saucer rules,
+//  hyperspace odds and the speeding-up heartbeat follow the
+//  published disassembly notes of the arcade program (see the
+//  numbers in the comments). All code, graphics and sound are
+//  original and synthesized in the browser. No ROMs, samples or
+//  network assets.
+// ============================================================
+// ---- playfield: the arcade uses 13-bit positions (0..8191 x 0..6143),
+//      i.e. 32 x 24 "high-byte" cells of 256; 8 position units = 1 screen
+//      pixel of its 1024 x 768 raster. y is UP, like the vector hardware. ----
+const PW = 8192, PH = 6144;
+const VW = 1024, VH = 768;                 // logical canvas (raster pixels)
+const TAU = Math.PI * 2;
+const FONT = '"SF Mono","Menlo","Monaco","Consolas","Courier New",monospace';
+const HZ = 62.5, STEP_MS = 1000 / HZ;      // main loop = 250 Hz NMI / 4 = 62.5 passes per second
+
+// ---- arcade constants (sources in the delivery notes) ----
+const ROT_STEP = 3;                        // 3 of 256 directions per frame while a rotate button is held
+const VEL_MAX = 0x3FFF, VEL_MIN = -0x3FFF; // per-axis speed clamp: 63 255/256 position units per frame (8.8 fixed)
+const SHOT_LIFE = 18;                      // shot timer 0x12, counted down every 4th frame = 72 frames
+const MAX_SHIP_SHOTS = 4, MAX_SAUCER_SHOTS = 2;
+const SHOT_VMAX = 111;                     // shot velocity clamp +-0x6F
+const START_SHIPS = 3, EXTRA_EVERY = 10000;
+const PTS_ROCK = { 4: 20, 2: 50, 1: 100 };
+const PTS_SAUCER = { 2: 200, 1: 1000 };
+const SIZE_T = { 4: 0x84, 2: 0x48, 1: 0x2A }; // collision half-extents (half position units) by size code
+const WAVE_START = 2, WAVE_MAX = 11;       // rocks per wave: 4, 6, 8, 10, 11, 11 ...
+const MAX_ROCK_SLOTS = 27;
+const HI_KEY = 'asteroids-neon-hi';
+
+// neon palette
+const COL = {
+  ship: '#3df2ff', shot: '#e8fdff', sshot: '#ff7ad9',
+  rock: { 4: '#a56bff', 2: '#ff5fd2', 1: '#ffd34a' },
+  big: '#6dff8f', small: '#ff4d6d', hud: '#7fe9ff', hot: '#ffffff', warn: '#ffd34a',
+};
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0, bgCache = null;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * dpr); cv.height = Math.floor(innerHeight * dpr);
+  scale = Math.min(cv.width / VW, cv.height / VH);
+  offX = (cv.width - VW * scale) / 2; offY = (cv.height - VH * scale) / 2;
+  bgCache = null;
+}
+addEventListener('resize', resize);
+const rnd = n => Math.floor(Math.random() * n);          // 0..n-1
+const rr = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const wrapX = x => x < 0 ? x + PW : x >= PW ? x - PW : x;
+const wrapY = y => y < 0 ? y + PH : y >= PH ? y - PH : y;
+
+// 65-entry quarter-turn sine table, 0..127 (arcade ROM holds the same 0..$7F shape; regenerated here)
+const SINT = []; for (let i = 0; i <= 64; i++) SINT.push(Math.round(127 * Math.sin(i * Math.PI / 128)));
+function sinD(d) { d &= 255; const s = d >= 128 ? -1 : 1; let q = d & 127; if (q > 64) q = 128 - q; return s * SINT[q]; }
+const cosD = d => sinD(d + 64);
+
+// ---------- sound (Web Audio, all synthesized) ----------
+const Snd = {
+  ctx: null, master: null, muted: false, noise: null, thr: null, sau: null, thumpFlip: 0,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended' && !G.paused) this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      const c = this.ctx = new AC();
+      this.master = c.createGain(); this.master.gain.value = this.muted ? 0 : 0.55; this.master.connect(c.destination);
+      const len = c.sampleRate * 2, b = c.createBuffer(1, len, c.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noise = b;
+      // thrust rumble: looped noise -> lowpass, gated by gain
+      const ns = c.createBufferSource(); ns.buffer = b; ns.loop = true;
+      const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 220;
+      const g = c.createGain(); g.gain.value = 0; ns.connect(lp); lp.connect(g); g.connect(this.master); ns.start();
+      this.thr = g;
+      // saucer warble: triangle osc whose frequency is modulated by an LFO
+      const o = c.createOscillator(); o.type = 'triangle'; o.frequency.value = 400;
+      const lfo = c.createOscillator(); lfo.type = 'square'; lfo.frequency.value = 6;
+      const lg = c.createGain(); lg.gain.value = 140; lfo.connect(lg); lg.connect(o.frequency);
+      const sg = c.createGain(); sg.gain.value = 0; o.connect(sg); sg.connect(this.master); o.start(); lfo.start();
+      this.sau = { o, lfo, lg, g: sg };
+    } catch (e) { this.ctx = null; }
+  },
+  setMuted(m) { this.muted = m; if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.55, this.ctx.currentTime, 0.02); },
+  suspend() { if (this.ctx && this.ctx.state === 'running') this.ctx.suspend(); },
+  resume() { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
+  tone(type, f0, f1, dur, vol, delay = 0) {
+    const c = this.ctx; if (!c) return; const t = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.02);
+  },
+  burst(dur, vol, f0, f1, q = 0.7) {
+    const c = this.ctx; if (!c) return; const t = c.currentTime;
+    const s = c.createBufferSource(); s.buffer = this.noise; s.loop = true;
+    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = q;
+    lp.frequency.setValueAtTime(f0, t); lp.frequency.exponentialRampToValueAtTime(Math.max(40, f1), t + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(lp); lp.connect(g); g.connect(this.master); s.start(t, Math.random()); s.stop(t + dur + 0.02);
+  },
+  thump() {            // two alternating low pitches, ~4 frames long, like the arcade's heartbeat
+    const c = this.ctx; if (!c) return; this.thumpFlip ^= 1;
+    const f = this.thumpFlip ? 62 : 49, t = c.currentTime;
+    const o = c.createOscillator(), o2 = c.createOscillator(), g = c.createGain(), lp = c.createBiquadFilter();
+    o.type = 'square'; o2.type = 'triangle'; o.frequency.value = f; o2.frequency.value = f * 2;
+    lp.type = 'lowpass'; lp.frequency.value = 420;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.5, t + 0.008);
+    g.gain.setValueAtTime(0.5, t + 0.05); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
+    o.connect(lp); o2.connect(lp); lp.connect(g); g.connect(this.master); o.start(t); o2.start(t); o.stop(t + 0.12); o2.stop(t + 0.12);
+  },
+  fire() { this.tone('sawtooth', 1150, 170, 0.13, 0.22); this.burst(0.05, 0.12, 4000, 800); },
+  sfire(small) { this.tone('square', small ? 1900 : 1300, small ? 600 : 380, 0.17, 0.14); },
+  explode(size) {      // 4 large, 2 medium, 1 small, 5 ship, 6 saucer
+    if (size === 4) this.burst(0.85, 0.9, 1500, 90, 0.9);
+    else if (size === 2) this.burst(0.55, 0.8, 2300, 130, 0.8);
+    else if (size === 1) this.burst(0.34, 0.65, 3200, 220, 0.8);
+    else if (size === 5) { this.burst(1.5, 1, 1400, 50, 1.1); this.tone('sawtooth', 180, 30, 0.9, 0.2); }
+    else { this.burst(0.7, 0.8, 3000, 200, 0.9); this.tone('square', 900, 120, 0.4, 0.12); }
+  },
+  extra() { for (let i = 0; i < 8; i++) this.tone('square', i & 1 ? 1320 : 990, i & 1 ? 1320 : 990, 0.09, 0.14, i * 0.11); },
+  hyper() { this.tone('sine', 220, 1900, 0.35, 0.22); this.tone('sine', 1900, 300, 0.25, 0.14, 0.35); },
+  start() { this.tone('triangle', 330, 660, 0.25, 0.2); this.tone('triangle', 660, 990, 0.25, 0.2, 0.2); },
+  thrust(on) { if (this.thr) this.thr.gain.setTargetAtTime(on ? 0.5 : 0, this.ctx.currentTime, on ? 0.02 : 0.05); },
+  saucer(kind) {       // 0 off, 1 small, 2 large
+    const s = this.sau; if (!s) return; const t = this.ctx.currentTime;
+    if (!kind) { s.g.gain.setTargetAtTime(0, t, 0.03); return; }
+    s.o.frequency.setTargetAtTime(kind === 1 ? 820 : 400, t, 0.01); s.lg.gain.setTargetAtTime(kind === 1 ? 260 : 140, t, 0.01);
+    s.lfo.frequency.setTargetAtTime(kind === 1 ? 10 : 5.5, t, 0.01); s.g.gain.setTargetAtTime(0.16, t, 0.02);
+  },
+  silence() { this.thrust(false); this.saucer(0); },
+};
+
+// ---------- game state ----------
+const G = {
+  mode: 'title', paused: false, frame: 0, ft: 0, np: 1, cur: 0, players: [], w: null,
+  ship: null, fx: [], delayT: 0, overT: 0, hi: 0, newHi: false, fps: 0, stars: [], attract: null, flash: 0,
+};
+function loadHi() { try { const v = parseInt(localStorage.getItem(HI_KEY), 10); return isFinite(v) && v > 0 ? v : 0; } catch (e) { return 0; } }
+function saveHi() { try { localStorage.setItem(HI_KEY, String(G.hi)); } catch (e) { } }
+G.hi = loadHi();
+
+function newWorld() {
+  return {
+    rocks: [], shots: [], saucer: null,
+    saucerReload: 0x92, saucerTimer: 0x92,   // 146 at game start, -6 per saucer, floor 32
+    hitTimer: 0, maxUfo: 5, waveTimer: 0x7F, perWave: WAVE_START,
+    thumpReload: 0x30, thumpOn: 0, thumpOff: 0x30,
+  };
+}
+function newShip() {
+  return { x: 0x1060, y: 0x0C60, ox: 0x1060, oy: 0x0C60, vx: 0, vy: 0, dir: 64, st: 'dead', t: 0, spawnT: 1, hyFlag: 0, thrusting: false };
+}
+
+// ---------- input state (filled by part3) ----------
+const keys = {};
+const I = { left: false, right: false, thrust: false, fireQ: false, hyperQ: false };
+const pad = { l: false, r: false, t: false, prevFire: false, prevHyper: false, prevStart: false, prevPause: false, prevMute: false };
+
+// ---------- effects (screen-pixel space) ----------
+function addLines(px, py, col, n, spd, life, len) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, s = rr(0.3, 1) * spd;
+    G.fx.push({ x: px, y: py, vx: Math.cos(a) * s, vy: Math.sin(a) * s, a: Math.random() * TAU, va: rr(-0.3, 0.3), len: rr(0.5, 1) * len, life: life * rr(0.6, 1), max: life, col });
+  }
+}
+const P = v => v / 8, PY = v => VH - v / 8;     // position units -> raster px
+function rockFx(r) { addLines(P(r.x), PY(r.y), COL.rock[r.size], 6 + r.size * 2, 1.2 + r.size * 0.25, 26 + r.size * 4, 4 + r.size * 2); }
+
+// ---------- scoring ----------
+function addScore(n) {
+  const p = G.players[G.cur]; if (!p) return;
+  const old = p.score; p.score = (old + n) % 100000;          // two BCD bytes: rolls over at 100,000 (and gives a ship)
+  if (Math.floor(old / 10000) % 10 !== Math.floor(p.score / 10000) % 10) { p.ships++; Snd.extra(); G.flash = 40; }
+  const tot = p.score; if (tot > G.hi) { G.hi = tot; G.newHi = true; }
+}
+
+// ---------- rocks ----------
+function clampRockV(v) { return v >= 0 ? clamp(v, 6, 31) : clamp(v, -31, -6); }
+function makeRock(x, y, vx, vy, size) { return { x, y, ox: x, oy: y, vx, vy, size, shape: rnd(4), exp: 0 }; }
+function startWave(w) {
+  w.maxUfo = Math.min(10, w.maxUfo + 1);
+  w.perWave = Math.min(WAVE_MAX, w.perWave + 2);                // 4, 6, 8, 10, 11, 11 ...
+  for (let i = 0; i < w.perWave; i++) {
+    const vx = clampRockV(rnd(32) - 16), vy = clampRockV(rnd(32) - 16);
+    let x, y;
+    if (Math.random() < 0.5) { x = 0; y = rnd(24) * 256; } else { x = rnd(32) * 256; y = 0; }   // enter from the left or bottom edge
+    w.rocks.push(makeRock(x, y, vx, vy, 4));
+  }
+  w.saucerTimer = 0x7F; w.thumpReload = 0x30; w.thumpOff = 0x30; w.thumpOn = 0;
+}
+// a rock is hit by (score=true) the player's ship/shots, or (false) by a saucer or its shots
+function hitRock(w, r, score) {
+  w.hitTimer = 0x50;                                            // "recent hit": suppresses lurking-saucer rule for ~5 s
+  if (score) addScore(PTS_ROCK[r.size]);
+  Snd.explode(r.size); rockFx(r);
+  if (r.size > 1) {
+    const ns = r.size >> 1;
+    for (let i = 0; i < 2; i++) {
+      if (w.rocks.length >= MAX_ROCK_SLOTS) break;              // needs a free slot of 27
+      const c = makeRock(r.x, r.y, clampRockV(r.vx + rnd(32) - 16), clampRockV(r.vy + rnd(32) - 16), ns);
+      const k = 2 * (((i === 0 ? c.vx : c.vy)) & 31);
+      if (i === 0) c.x = (c.x & ~255) | ((c.x & 255) ^ k); else c.y = (c.y & ~255) | ((c.y & 255) ^ k);
+      c.ox = c.x; c.oy = c.y; w.rocks.push(c);
+    }
+  }
+  r.exp = 1;
+}
+
+// ---------- shots ----------
+function countShots(w, own) { let n = 0; for (const s of w.shots) if (s.own === own) n++; return n; }
+function makeShot(w, own, x, y, dir, bvx, bvy) {
+  const c = cosD(dir) >> 1, s = sinD(dir) >> 1;                 // half of the 0..127 sine table = up to 63 units/frame
+  const vx = clamp(c + bvx, -SHOT_VMAX, SHOT_VMAX), vy = clamp(s + bvy, -SHOT_VMAX, SHOT_VMAX);
+  const sx = wrapX(x + c + (c >> 1)), sy = wrapY(y + s + (s >> 1));   // starts ~1.5 x the half-speed ahead of the centre
+  w.shots.push({ x: sx, y: sy, ox: sx, oy: sy, vx, vy, t: SHOT_LIFE, own });
+}
+function shipFire() {
+  const w = G.w, s = G.ship;
+  if (countShots(w, 0) >= MAX_SHIP_SHOTS) return;
+  makeShot(w, 0, s.x, s.y, s.dir, s.vx >> 8, s.vy >> 8); Snd.fire();
+}
+function saucerFire(w, sc) {
+  if (countShots(w, 1) >= MAX_SAUCER_SHOTS) return;
+  let dir;
+  if (sc.kind === 2 || G.mode !== 'play') dir = rnd(256);       // large saucer: any of 256 directions
+  else {                                                        // small saucer: aims (not through the wrap edges)
+    const s = G.ship, p = G.players[G.cur];
+    const ax = ((s.x - sc.x) >> 6) - (sc.vx >> 1), ay = ((s.y - sc.y) >> 6) - (sc.vy >> 1);
+    dir = Math.round(Math.atan2(ay, ax) * 256 / TAU);
+    const err = p && p.score >= 35000 ? rnd(16) - 7 : rnd(32) - 16;   // -16..+15 below 35,000 points, -7..+8 above
+    dir = (dir + err) & 255;
+  }
+  makeShot(w, 1, sc.x, sc.y, dir, sc.vx, sc.vy); Snd.sfire(sc.kind === 1);
+}
+
+// ---------- ship ----------
+function killShip(w) {
+  const s = G.ship, p = G.players[G.cur];
+  s.st = 'exp'; s.t = 96; s.vx = s.vy = 0; s.hyFlag = 0; s.spawnT = 0x81;
+  if (p) p.ships--;
+  Snd.explode(5);
+  const px = P(s.x), py = PY(s.y), a = s.dir * TAU / 256;
+  for (let i = 0; i < 4; i++) { const ang = a + i * 1.6 + rr(-0.4, 0.4); G.fx.push({ x: px, y: py, vx: Math.cos(ang) * rr(0.3, 0.9), vy: -Math.sin(ang) * rr(0.3, 0.9), a: ang, va: rr(-0.08, 0.08), len: rr(10, 16), life: 90, max: 90, col: COL.ship }); }
+  addLines(px, py, COL.ship, 14, 2.4, 70, 6); addLines(px, py, '#ffffff', 6, 1.4, 40, 4);
+}
+function hyperspace(w) {
+  const s = G.ship;
+  s.st = 'hyper'; s.t = 48; s.vx &= 0xFF; s.vy &= 0xFF;         // whole parts of velocity zeroed, fractions stay
+  const hx = 3 + rnd(26); let r = rnd(32), ok = true, hy;
+  if (r < 24) hy = r;
+  else { hy = 2 * (r & 7) + 4; if (hy >= w.rocks.length) ok = false; }     // 25% base chance of death, worse on crowded screens
+  hy = clamp(hy, 3, 20);
+  s.x = hx * 256 + rnd(256); s.y = hy * 256 + rnd(256); s.ox = s.x; s.oy = s.y; s.hyFlag = ok ? 1 : -1;
+  Snd.hyper();
+}
+function spawnAreaClear(w) {
+  if (w.saucer) return false;
+  for (const r of w.rocks) { const dx = (r.x >> 8) - 16, dy = (r.y >> 8) - 12; if (dx >= -4 && dx < 4 && dy >= -4 && dy < 4) return false; }
+  return true;
+}
+function stepShip(w) {
+  const s = G.ship, p = G.players[G.cur];
+  s.thrusting = false;
+  s.ox = s.x; s.oy = s.y;
+  if (s.st === 'alive') {
+    if (I.left) s.dir = (s.dir + ROT_STEP) & 255; else if (I.right) s.dir = (s.dir - ROT_STEP) & 255;
+    if ((G.ft & 1) === 0) {                                     // thrust / drag run every other frame
+      if (I.thrust) {
+        s.thrusting = true;
+        s.vx = clamp(s.vx + 2 * cosD(s.dir), VEL_MIN, VEL_MAX);
+        s.vy = clamp(s.vy + 2 * sinD(s.dir), VEL_MIN, VEL_MAX);
+      } else {
+        s.vx = drag(s.vx); s.vy = drag(s.vy);
+      }
+    } else s.thrusting = I.thrust;
+    if (I.fireQ) shipFire();
+    if (I.hyperQ) { hyperspace(w); I.fireQ = false; I.hyperQ = false; return; }
+    s.x = wrapX(s.x + (s.vx >> 8)); s.y = wrapY(s.y + (s.vy >> 8));
+  } else if (s.st === 'exp') {
+    if (--s.t <= 0) s.st = 'dead';
+  } else if (s.st === 'hyper') {
+    if (--s.t <= 0) {
+      if (s.hyFlag < 0) { s.hyFlag = 0; killShip(w); } else { s.hyFlag = 0; s.st = 'alive'; }
+    }
+  } else if (s.st === 'dead') {
+    if (s.spawnT > 0) {
+      s.spawnT--;
+      if (s.spawnT === 0x80) afterDeath(w);
+      if (s.spawnT === 0 && s.st === 'dead') {
+        if (spawnAreaClear(w)) { s.x = s.ox = 0x1060; s.y = s.oy = 0x0C60; s.vx = s.vy = 0; s.st = 'alive'; }
+        else s.spawnT = 1;                                      // keep waiting for a clear centre
+      }
+    }
+  }
+  I.fireQ = false; I.hyperQ = false;
+}
+function drag(v) {
+  if (v === 0) return 0;
+  const w = v >> 8;
+  return v + (w >= 0 ? -(2 * w + 1) : -2 * w);                  // loses ~1/128 of its speed per step
+}
+// decision point 1 frame after the explosion ends (arcade: shipSpawnTimer == $80)
+function afterDeath(w) {
+  const p = G.players[G.cur];
+  const any = G.players.some(q => q.ships > 0);
+  if (!any) { endGame(); return; }
+  w.saucer = null; w.saucerTimer = w.saucerReload;              // a saucer on screen is removed when the next ship is set up
+  if (G.np > 1) {
+    G.delayT = 0x80;
+    const other = 1 - G.cur;
+    if (G.players[other].ships > 0) { G.cur = other; G.w = G.players[other].w; G.w.shots = []; }
+  }
+  G.ship.spawnT = 0x10;
+}
+function endGame() {
+  G.mode = 'over'; G.overT = 360; G.ship.st = 'dead'; G.ship.spawnT = 0; G.w.saucer = null; G.w.shots = [];
+  if (G.hi > 0) saveHi();
+  Snd.silence();
+}
+
+// ---------- collisions (octagon test from the arcade routine, in half position units) ----------
+function near(ax, ay, bx, by, T) {
+  const dx = Math.abs(ax - bx) >> 1, dy = Math.abs(ay - by) >> 1;
+  return dx <= T && dy <= T && dx + dy < T * 1.5;
+}
+function collisions(w) {
+  const s = G.ship;
+  // ship shots -> saucer, rocks
+  for (let i = w.shots.length - 1; i >= 0; i--) {
+    const sh = w.shots[i]; if (sh.own !== 0) continue; let used = false;
+    const sc = w.saucer;
+    if (sc && !sc.exp && near(sh.x, sh.y, sc.x, sc.y, sc.kind === 1 ? 0x2A : 0x48)) { killSaucer(w, true); used = true; }
+    if (!used) for (const r of w.rocks) if (!r.exp && near(sh.x, sh.y, r.x, r.y, SIZE_T[r.size])) { hitRock(w, r, true); used = true; break; }
+    if (used) w.shots.splice(i, 1);
+  }
+  // saucer shots -> ship, rocks
+  for (let i = w.shots.length - 1; i >= 0; i--) {
+    const sh = w.shots[i]; if (sh.own !== 1) continue; let used = false;
+    if (s.st === 'alive' && near(sh.x, sh.y, s.x, s.y, 0x2A)) { killShip(w); used = true; }
+    if (!used) for (const r of w.rocks) if (!r.exp && near(sh.x, sh.y, r.x, r.y, SIZE_T[r.size])) { hitRock(w, r, false); used = true; break; }
+    if (used) w.shots.splice(i, 1);
+  }
+  // ship <-> rocks (the player scores the rock), ship <-> saucer
+  if (s.st === 'alive') {
+    for (const r of w.rocks) if (!r.exp && near(s.x, s.y, r.x, r.y, SIZE_T[r.size] + 0x1C)) { hitRock(w, r, true); killShip(w); break; }
+  }
+  const sc = w.saucer;
+  if (sc && !sc.exp) {
+    if (s.st === 'alive' && near(s.x, s.y, sc.x, sc.y, (sc.kind === 1 ? 0x2A : 0x48) + 0x1C)) { killSaucer(w, true); killShip(w); }
+    else for (const r of w.rocks) if (!r.exp && near(sc.x, sc.y, r.x, r.y, SIZE_T[r.size] + (sc.kind === 1 ? 0x12 : 0x24))) { hitRock(w, r, false); killSaucer(w, false); break; }
+  }
+}
+function killSaucer(w, score) {
+  const sc = w.saucer; if (!sc || sc.exp) return;
+  if (score) addScore(PTS_SAUCER[sc.kind]);
+  sc.exp = 1; Snd.explode(6);
+  const col = sc.kind === 1 ? COL.small : COL.big; addLines(P(sc.x), PY(sc.y), col, 16, 2.2, 50, 7); addLines(P(sc.x), PY(sc.y), '#fff', 5, 1.2, 30, 4);
+}
+
+// ---------- saucer logic: runs every 4th frame ----------
+function saucerTick(w) {
+  const sc = w.saucer, s = G.ship;
+  const playing = G.mode === 'play';
+  if (sc) {
+    if (sc.exp) return;
+    if ((G.ft & 127) === 0) sc.vy = [-16, 0, 0, 16][rnd(4)];     // re-pick vertical drift every 128 frames
+    if (!playing) return;
+    if (s.st !== 'alive') return;                               // shot clock pauses while the ship is away
+    if (--sc.shotT <= 0) { sc.shotT = 10; saucerFire(w, sc); }  // every 10 runs = 40 frames
+    return;
+  }
+  if (!playing) return;
+  if (s.st !== 'alive') return;                                 // saucers only arrive while the ship is alive
+  if (w.hitTimer > 0) w.hitTimer--;
+  if (--w.saucerTimer !== 0) { if (w.saucerTimer < 0) w.saucerTimer = 0; return; }
+  w.saucerTimer = 0x12;
+  if (w.hitTimer > 0 && (w.rocks.length === 0 || w.rocks.length >= w.maxUfo)) return;   // no lurk-saucer while you keep hitting rocks
+  if (w.saucerReload - 6 >= 0x20) w.saucerReload -= 6;
+  const left = Math.random() < 0.5;
+  const p = G.players[G.cur];
+  let kind = 2;                                                 // 2 = large, 1 = small
+  if (w.saucerReload < 0x80) {
+    if (p.score >= 30000) kind = 1;
+    else kind = (w.saucerReload >> 1) >= rnd(256) ? 2 : 1;
+  }
+  const y = rnd(24) * 256 + rnd(256);
+  w.saucer = { x: left ? 0 : PW - 1, y, ox: left ? 0 : PW - 1, oy: y, vx: left ? 16 : -16, vy: 0, kind, shotT: 10, exp: 0 };
+}
+
+// ---------- one simulation frame (62.5 Hz) ----------
+function stepRocks(w) {
+  for (let i = w.rocks.length - 1; i >= 0; i--) {
+    const r = w.rocks[i]; r.ox = r.x; r.oy = r.y;
+    if (r.exp) { if (++r.exp > 18) { w.rocks.splice(i, 1); if (w.rocks.length === 0) w.waveTimer = 0x7F; } continue; }
+    r.x = wrapX(r.x + r.vx); r.y = wrapY(r.y + r.vy);
+  }
+}
+function stepPlay() {
+  const w = G.w;
+  if (G.delayT > 0) { G.delayT--; return; }                     // "PLAYER n" pause
+  G.ft++;
+  const s = G.ship;
+  stepShip(w);
+  if (G.mode !== 'play') return;
+  stepRocks(w);
+  for (const sh of w.shots) { sh.ox = sh.x; sh.oy = sh.y; sh.x = wrapX(sh.x + sh.vx); sh.y = wrapY(sh.y + sh.vy); }
+  const sc = w.saucer;
+  if (sc) {
+    sc.ox = sc.x; sc.oy = sc.y;
+    if (sc.exp) { if (++sc.exp > 40) { w.saucer = null; w.saucerTimer = w.saucerReload; } }
+    else { sc.x += sc.vx; sc.y = wrapY(sc.y + sc.vy); if (sc.x < 0 || sc.x >= PW) { w.saucer = null; w.saucerTimer = w.saucerReload; } }
+  }
+  collisions(w);
+  if ((G.ft & 3) === 0) {
+    for (let i = w.shots.length - 1; i >= 0; i--) if (--w.shots[i].t <= 0) w.shots.splice(i, 1);
+    saucerTick(w);
+  }
+  if ((G.ft & 63) === 0 && w.thumpReload > 8) w.thumpReload--;   // heartbeat speeds up every 64 frames, down to 8
+  // heartbeat: [reload] frames off, 4 frames on, alternating pitch
+  const beating = w.rocks.length > 0 && (s.st === 'alive' || s.st === 'hyper');
+  if (beating) {
+    if (w.thumpOn > 0) { if (--w.thumpOn === 0) w.thumpOff = w.thumpReload; }
+    else if (--w.thumpOff <= 0) { w.thumpOn = 4; Snd.thump(); }
+  } else { w.thumpOn = 0; w.thumpOff = w.thumpReload; }
+  // next wave: 127 frames after the last rock is gone, and never while a saucer is up
+  if (w.waveTimer > 0) w.waveTimer--;
+  if (w.waveTimer === 0 && w.rocks.length === 0 && !w.saucer) startWave(w);
+  // continuous sounds
+  Snd.thrust(s.st === 'alive' && s.thrusting);
+  Snd.saucer(w.saucer && !w.saucer.exp ? w.saucer.kind : 0);
+}
+function stepFx() {
+  for (let i = G.fx.length - 1; i >= 0; i--) { const f = G.fx[i]; f.x += f.vx; f.y += f.vy; f.a += f.va || 0; if (--f.life <= 0) G.fx.splice(i, 1); }
+  if (G.flash > 0) G.flash--;
+}
+function attractRocks() {
+  const w = G.attract; if (!w) return;
+  stepRocks(w);
+  if (w.rocks.length < 7) { const side = Math.random() < 0.5; w.rocks.push(makeRock(side ? 0 : rnd(32) * 256, side ? rnd(24) * 256 : 0, clampRockV(rnd(32) - 16), clampRockV(rnd(32) - 16), [4, 4, 2, 1][rnd(4)])); }
+}
+function step() {
+  G.frame++;
+  if (G.paused) return;
+  readHeld();
+  stepFx();
+  if (G.mode === 'play') stepPlay();
+  else if (G.mode === 'over') { stepRocks(G.w); if (--G.overT <= 0) toTitle(); }
+  else attractRocks();
+}
+
+// ---------- flow ----------
+function toTitle() {
+  G.mode = 'title'; G.paused = false; G.fx = []; G.w = null; G.players = []; G.ship = null;
+  G.attract = newWorld(); for (let i = 0; i < 7; i++) G.attract.rocks.push(makeRock(rnd(32) * 256, rnd(24) * 256, clampRockV(rnd(32) - 16), clampRockV(rnd(32) - 16), [4, 4, 2, 1][rnd(4)]));
+  G.hi = Math.max(G.hi, loadHi()); Snd.silence();
+}
+function newGame(np) {
+  G.np = np; G.cur = 0; G.fx = []; G.paused = false; G.newHi = false; G.flash = 0; G.ft = 0;
+  G.players = []; for (let i = 0; i < np; i++) G.players.push({ score: 0, ships: START_SHIPS, w: newWorld() });
+  G.w = G.players[0].w; G.ship = newShip(); G.delayT = 0x80; G.mode = 'play'; G.attract = null;
+  I.fireQ = I.hyperQ = false; Snd.start();
+}
+
+// ---------- input ----------
+const GAME_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Enter', 'Escape', 'ShiftLeft', 'ShiftRight'];
+const K_LEFT = ['ArrowLeft', 'KeyA'], K_RIGHT = ['ArrowRight', 'KeyD'], K_THRUST = ['ArrowUp', 'KeyW'];
+const K_FIRE = ['Space', 'KeyJ'], K_HYPER = ['ShiftLeft', 'ShiftRight', 'ArrowDown', 'KeyS', 'KeyK'];
+const anyKey = list => list.some(k => keys[k]);
+function setPaused(p) {
+  if (p === G.paused) return;
+  G.paused = p;
+  if (p) { Snd.silence(); Snd.suspend(); } else { Snd.init(); Snd.resume(); clearHeld(); }
+}
+function clearHeld() { for (const k in keys) keys[k] = false; I.fireQ = I.hyperQ = false; }
+function canPause() { return G.mode === 'play'; }
+function pressFire() { if (G.mode === 'play' && !G.paused && G.ship && G.ship.st === 'alive' && countShots(G.w, 0) < MAX_SHIP_SHOTS) I.fireQ = true; }
+function pressHyper() { if (G.mode === 'play' && !G.paused && G.ship && G.ship.st === 'alive') I.hyperQ = true; }
+function startPress(np) {
+  Snd.init();
+  if (G.paused) { setPaused(false); return true; }
+  if (G.mode === 'title') { newGame(np); return true; }
+  if (G.mode === 'over' && G.overT < 300) { toTitle(); return true; }
+  return false;
+}
+function onKeyPress(code) {
+  Snd.init();
+  if (code === 'KeyM') { Snd.setMuted(!Snd.muted); return; }
+  if (G.paused) { if (['KeyP', 'Escape', 'Enter', 'Space', 'NumpadEnter'].includes(code)) setPaused(false); return; }
+  if (code === 'KeyP' || code === 'Escape') { if (canPause()) setPaused(true); return; }
+  if (G.mode === 'title') {
+    if (code === 'Digit2' || code === 'Numpad2') newGame(2);
+    else if (code === 'Digit1' || code === 'Numpad1' || code === 'Enter' || code === 'Space' || code === 'NumpadEnter') newGame(1);
+    return;
+  }
+  if (G.mode === 'over') { if (G.overT < 300 && (code === 'Enter' || code === 'Space' || code === 'Digit1' || code === 'Digit2')) toTitle(); return; }
+  if (K_FIRE.includes(code)) pressFire();
+  else if (K_HYPER.includes(code)) pressHyper();
+}
+addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (GAME_KEYS.includes(e.code)) e.preventDefault();
+  Snd.init();
+  if (!e.repeat) onKeyPress(e.code);
+  keys[e.code] = true;
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+// losing focus only releases held keys; the game never pauses on blur
+addEventListener('blur', clearHeld);
+// the only automatic pause: the page is hidden (tab switch / minimized)
+document.addEventListener('visibilitychange', () => { if (document.hidden && canPause()) setPaused(true); });
+cv.addEventListener('mousedown', e => {
+  Snd.init(); cv.focus(); e.preventDefault();
+  if (G.paused) { setPaused(false); return; }
+  startPress(1);
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+
+function pollPads() {
+  const list = navigator.getGamepads ? [...navigator.getGamepads()].filter(p => p) : [];
+  pad.l = pad.r = pad.t = false;
+  const gp = list[0];
+  if (!gp) { pad.prevFire = pad.prevHyper = pad.prevStart = pad.prevMute = false; return; }
+  const b = k => gp.buttons[k] && gp.buttons[k].pressed;
+  const ax = gp.axes[0] || 0, ay = gp.axes[1] || 0;
+  pad.l = ax < -0.4 || b(14); pad.r = ax > 0.4 || b(15);
+  pad.t = ay < -0.5 || b(12) || b(7) || b(5);
+  const fire = b(0) || b(2), hyp = b(1) || b(3) || b(4) || b(6), st = b(9), mu = b(8);
+  if (fire && !pad.prevFire) { Snd.init(); if (G.paused || G.mode !== 'play') startPress(1); else pressFire(); }
+  if (hyp && !pad.prevHyper) { Snd.init(); if (G.mode === 'play' && !G.paused) pressHyper(); else if (G.paused || G.mode === 'title') startPress(1); }
+  if (st && !pad.prevStart) { Snd.init(); if (G.paused) setPaused(false); else if (G.mode === 'play') setPaused(true); else startPress(1); }
+  if (mu && !pad.prevMute) Snd.setMuted(!Snd.muted);
+  pad.prevFire = fire; pad.prevHyper = hyp; pad.prevStart = st; pad.prevMute = mu;
+}
+function readHeld() {
+  I.left = anyKey(K_LEFT) || pad.l; I.right = anyKey(K_RIGHT) || pad.r; I.thrust = anyKey(K_THRUST) || pad.t;
+}
+
+// ---------- rendering (neon vector look) ----------
+let alpha = 1;
+const SHAPES = [
+  [1.00, 0.82, 0.96, 0.74, 1.00, 0.86, 0.70, 0.94, 0.80, 1.00, 0.72, 0.90],
+  [0.90, 1.00, 0.74, 0.92, 0.78, 1.00, 0.88, 0.70, 0.96, 0.80, 1.00, 0.76],
+  [0.78, 0.96, 1.00, 0.80, 0.70, 0.92, 1.00, 0.84, 0.74, 0.98, 0.86, 0.94],
+  [1.00, 0.70, 0.90, 1.00, 0.76, 0.84, 0.96, 0.72, 1.00, 0.88, 0.76, 0.92],
+];
+const RR_ = { 4: 35, 2: 19, 1: 10 };
+const SHIP_PTS = [[15, 0], [-11, -9], [-6, 0], [-11, 9], [15, 0]];
+function bg() {
+  if (bgCache) return bgCache;
+  const c = document.createElement('canvas'); c.width = cv.width; c.height = cv.height; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(cv.width / 2, cv.height / 2, 0, cv.width / 2, cv.height / 2, Math.max(cv.width, cv.height) * 0.65);
+  gr.addColorStop(0, '#0b1030'); gr.addColorStop(0.6, '#060818'); gr.addColorStop(1, '#02030a');
+  g.fillStyle = gr; g.fillRect(0, 0, c.width, c.height);
+  g.save(); g.translate(offX, offY); g.scale(scale, scale);
+  g.strokeStyle = 'rgba(80,140,255,0.06)'; g.lineWidth = 1 / scale;
+  g.beginPath(); for (let x = 0; x <= VW; x += 64) { g.moveTo(x, 0); g.lineTo(x, VH); } for (let y = 0; y <= VH; y += 64) { g.moveTo(0, y); g.lineTo(VW, y); } g.stroke();
+  g.restore(); bgCache = c; return c;
+}
+function ipos(o) {
+  let x = o.x, y = o.y;
+  if (alpha < 1 && o.ox !== undefined) { const dx = x - o.ox, dy = y - o.oy; if (Math.abs(dx) < PW / 2 && Math.abs(dy) < PH / 2) { x = o.ox + dx * alpha; y = o.oy + dy * alpha; } }
+  return [x / 8, VH - y / 8];
+}
+function strokeGlow(col, lw, passes = true) {
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.strokeStyle = col;
+  if (passes) { ctx.globalAlpha = 0.14; ctx.lineWidth = lw * 5; ctx.stroke(); ctx.globalAlpha = 0.32; ctx.lineWidth = lw * 2.6; ctx.stroke(); }
+  ctx.globalAlpha = 1; ctx.lineWidth = lw; ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = lw * 0.35; ctx.stroke();
+}
+function polyPath(pts, ox, oy, a, k, close) {
+  const ca = Math.cos(a), sa = Math.sin(a);
+  ctx.beginPath();
+  for (let i = 0; i < pts.length; i++) { const px = pts[i][0] * k, py = pts[i][1] * k; const x = ox + px * ca - py * sa, y = oy + px * sa + py * ca; if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }
+  if (close) ctx.closePath();
+}
+function wrapped(x, y, r, fn) {
+  for (const ox of [0, -VW, VW]) { if (x + ox < -r || x + ox > VW + r) continue;
+    for (const oy of [0, -VH, VH]) { if (y + oy < -r || y + oy > VH + r) continue; fn(x + ox, y + oy); } }
+}
+function rockPts(r) {
+  const R = RR_[r.size], sh = SHAPES[r.shape], pts = [];
+  for (let i = 0; i < 12; i++) { const a = i * TAU / 12; pts.push([Math.cos(a) * R * sh[i], Math.sin(a) * R * sh[i]]); }
+  return pts;
+}
+const ROCKPTS = {}; const rpts = r => ROCKPTS[r.size + ':' + r.shape] || (ROCKPTS[r.size + ':' + r.shape] = rockPts(r));
+function drawRock(r) {
+  if (r.exp) return;
+  const [x, y] = ipos(r), pts = rpts(r), col = COL.rock[r.size], R = RR_[r.size];
+  wrapped(x, y, R + 4, (px, py) => { polyPath(pts, px, py, 0, 1, true); strokeGlow(col, r.size === 4 ? 2.2 : 1.8); });
+}
+function drawSaucer(sc) {
+  if (sc.exp) return;
+  const [x, y] = ipos(sc), k = sc.kind === 1 ? 0.58 : 1, col = sc.kind === 1 ? COL.small : COL.big;
+  const body = [[-20, 2], [-9, 9], [9, 9], [20, 2], [9, -4], [-9, -4], [-20, 2], [20, 2]], dome = [[-8, -4], [-5, -12], [5, -12], [8, -4]];
+  wrapped(x, y, 24, (px, py) => { polyPath(body, px, py, 0, k, false); strokeGlow(col, 2); polyPath(dome, px, py, 0, k, false); strokeGlow(col, 2); });
+}
+function drawShip(s) {
+  if (s.st !== 'alive') return;
+  const [x, y] = ipos(s), a = -s.dir * TAU / 256;
+  wrapped(x, y, 24, (px, py) => {
+    polyPath(SHIP_PTS, px, py, a, 1, false); strokeGlow(COL.ship, 2.2);
+    if (s.thrusting && (G.frame & 2)) { polyPath([[-8, -4], [-18 - (G.frame % 3) * 2, 0], [-8, 4]], px, py, a, 1, false); strokeGlow('#ffb347', 1.8); }
+  });
+}
+function drawShot(sh) {
+  const [x, y] = ipos(sh), col = sh.own ? COL.sshot : COL.shot;
+  wrapped(x, y, 6, (px, py) => {
+    ctx.globalAlpha = 0.22; ctx.fillStyle = col; ctx.beginPath(); ctx.arc(px, py, 7, 0, TAU); ctx.fill();
+    ctx.globalAlpha = 0.5; ctx.beginPath(); ctx.arc(px, py, 4, 0, TAU); ctx.fill();
+    ctx.globalAlpha = 1; ctx.fillStyle = '#fff'; ctx.fillRect(px - 1.8, py - 1.8, 3.6, 3.6);
+  });
+}
+function drawFx() {
+  for (const f of G.fx) {
+    const t = f.life / f.max; ctx.globalAlpha = Math.min(1, t * 1.6);
+    const dx = Math.cos(f.a) * f.len / 2, dy = Math.sin(f.a) * f.len / 2;
+    ctx.beginPath(); ctx.moveTo(f.x - dx, f.y - dy); ctx.lineTo(f.x + dx, f.y + dy); strokeGlow(f.col, 1.6, false);
+  }
+  ctx.globalAlpha = 1;
+}
+function text(s, x, y, size, col, align = 'left', glow = 10, weight = 'bold') {
+  ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.shadowColor = col; ctx.shadowBlur = glow; ctx.fillStyle = col; ctx.fillText(s, x, y); ctx.shadowBlur = 0;
+}
+function spaced(s, cx, y, size, sp, fillFn) {
+  ctx.font = `bold ${size}px ${FONT}`; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  const ws = [...s].map(ch => ctx.measureText(ch).width + sp), tot = ws.reduce((a, b) => a + b, 0) - sp; let x = cx - tot / 2;
+  [...s].forEach((ch, i) => { ctx.fillStyle = fillFn(x, tot, cx); ctx.fillText(ch, x, y); x += ws[i]; });
+}
+const pad5 = n => String(n).padStart(2, '0');
+function drawShipIcon(x, y, col) { polyPath(SHIP_PTS, x, y, -Math.PI / 2, 0.55, false); strokeGlow(col, 1.6, false); }
+function drawHUD() {
+  const cur = G.mode === 'play' ? G.cur : -1;
+  for (let i = 0; i < G.players.length; i++) {
+    const p = G.players[i], x = i === 0 ? 70 : VW - 70, al = i === 0 ? 'left' : 'right';
+    const on = i === cur || G.np === 1;
+    text(String(p.score) === '0' ? '00' : String(p.score), x, 44, 36, on ? COL.hud : '#3d6f80', al, on ? 12 : 0);
+    if (G.np > 1) text('PLAYER ' + (i + 1), x, 18, 13, on ? '#ff9ee8' : '#6d4b66', al, 0);
+    const n = Math.min(p.ships - (i === cur && G.ship && (G.ship.st === 'alive' || G.ship.st === 'hyper') ? 1 : 0), 12);
+    ctx.globalAlpha = G.flash > 0 && i === cur && (G.flash & 4) ? 0.4 : 1;
+    for (let k = 0; k < Math.max(0, n); k++) drawShipIcon((i === 0 ? x + 8 + k * 17 : x - 8 - k * 17), 80, G.flash > 0 && i === cur ? '#ffffff' : COL.ship);
+    ctx.globalAlpha = 1;
+  }
+  text(String(G.hi) === '0' ? '00' : String(G.hi), VW / 2, 44, 24, '#ffd34a', 'center', 10);
+  text('HI SCORE', VW / 2, 20, 11, '#8a7a3c', 'center', 0);
+  if (Snd.muted) text('MUTED', VW / 2, VH - 16, 12, '#667', 'center', 0);
+}
+function overlay(lines, y0) {
+  lines.forEach((l, i) => text(l[0], VW / 2, y0 + i * 52, l[1], l[2], 'center', 18));
+}
+function drawTitle() {
+  const t = G.frame;
+  ctx.save();
+  const grad = (x, tot, cx) => { const u = (x - (cx - tot / 2)) / tot; return `hsl(${185 + u * 130},100%,${62 + 6 * Math.sin(t / 30 + u * 5)}%)`; };
+  ctx.shadowColor = '#7a5cff'; ctx.shadowBlur = 34;
+  spaced('ASTEROIDS', VW / 2, 250, 118, 14, grad);
+  ctx.shadowBlur = 0;
+  ctx.restore();
+  text('A NEON TRIBUTE TO THE 1979 VECTOR ARCADE CLASSIC', VW / 2, 318, 17, '#9fb4ff', 'center', 6, 'normal');
+  if ((t >> 5) & 1) { } else text('PUSH 1  FOR ONE PLAYER', VW / 2, 420, 26, '#ffd34a', 'center', 12);
+  text('PUSH 2  FOR TWO PLAYERS (TAKE TURNS)', VW / 2, 458, 17, '#ffd34a', 'center', 6, 'normal');
+  const L = [['LEFT / RIGHT · A / D', 'ROTATE'], ['UP · W', 'THRUST'], ['SPACE · J', 'FIRE'], ['SHIFT · DOWN · S · K', 'HYPERSPACE']];
+  L.forEach((r, i) => { text(r[0], VW / 2 - 18, 540 + i * 26, 16, '#7fe9ff', 'right', 0, 'normal'); text(r[1], VW / 2 + 18, 540 + i * 26, 16, '#ff9ee8', 'left', 0, 'normal'); });
+  text('P / ESC PAUSE   ·   M MUTE   ·   GAMEPAD SUPPORTED', VW / 2, 668, 14, '#6e7fb0', 'center', 0, 'normal');
+  text('HI SCORE ' + G.hi, VW / 2, 712, 18, '#ffd34a', 'center', 8);
+}
+function render() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(bg(), 0, 0);
+  ctx.setTransform(scale, 0, 0, scale, offX, offY);
+  ctx.beginPath(); ctx.rect(0, 0, VW, VH); ctx.save(); ctx.clip();
+  ctx.globalCompositeOperation = 'lighter';
+  const w = G.mode === 'title' ? G.attract : G.w;
+  alpha = (G.paused || G.delayT > 0) ? 1 : Math.min(1, acc / STEP_MS);
+  if (w) {
+    if (G.mode === 'title') ctx.globalAlpha = 0.5;
+    for (const r of w.rocks) drawRock(r);
+    ctx.globalAlpha = 1;
+    for (const sh of w.shots) drawShot(sh);
+    if (w.saucer) drawSaucer(w.saucer);
+  }
+  if (G.ship) drawShip(G.ship);
+  drawFx();
+  ctx.globalCompositeOperation = 'source-over';
+  if (G.mode === 'title') drawTitle();
+  else {
+    drawHUD();
+    if (G.mode === 'play' && G.delayT > 0) overlay([['PLAYER ' + (G.cur + 1), 40, '#ffd34a']], VH / 2 - 70);
+    if (G.mode === 'over') {
+      const L = [['GAME OVER', 56, '#ff4d9a']];
+      if (G.np > 1) G.players.forEach((p, i) => L.push(['PLAYER ' + (i + 1) + '   ' + p.score, 24, '#9fe9ff']));
+      if (G.newHi && G.hi > 0) L.push(['NEW HIGH SCORE!', 24, '#ffd34a']);
+      overlay(L, VH / 2 - 70);
+    }
+  }
+  if (G.paused) {
+    ctx.fillStyle = 'rgba(2,3,12,0.62)'; ctx.fillRect(0, 0, VW, VH);
+    overlay([['PAUSED', 64, '#ffd34a'], ['P · ESC · ENTER · SPACE · CLICK TO RESUME', 18, '#ffffff']], VH / 2 - 40);
+  }
+  ctx.restore();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.strokeStyle = 'rgba(90,160,255,0.35)'; ctx.lineWidth = 2; ctx.strokeRect(offX, offY, VW * scale, VH * scale);
+}
+
+// ---------- main loop (fixed 62.5 Hz simulation, interpolated drawing) ----------
+let last = performance.now(), acc = 0, fpsN = 0, fpsT = performance.now();
+function loop(now) {
+  acc += Math.min(now - last, 100); last = now;
+  try {
+    pollPads();
+    while (acc >= STEP_MS) { step(); acc -= STEP_MS; }
+    render();
+  } catch (err) { console.error(err); acc = 0; }
+  fpsN++; if (now - fpsT >= 1000) { G.fps = Math.round(fpsN * 1000 / (now - fpsT)); fpsN = 0; fpsT = now; }
+  requestAnimationFrame(loop);
+}
+resize(); toTitle(); cv.focus();
+requestAnimationFrame(loop);
+window.AST = { G, step, render, keys, I, Snd, newGame, toTitle, startWave, hitRock, killShip, addScore, makeRock, makeShot, shipFire, saucerTick, hyperspace, setPaused, onKeyPress, pressFire, pressHyper, sinD, cosD, drag, spawnAreaClear, endGame, afterDeath, saucerFire, collisions, near };
+</script>
+</body>
+</html>

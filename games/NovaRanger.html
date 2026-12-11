@@ -1,0 +1,1018 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NOVA RANGER</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;outline:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  NOVA RANGER — a side-scrolling planet-defense shooter that
+//  plays by the rules of Williams' 1981 arcade game Defender.
+//  Every ship, alien, colonist, tune and sound effect here is an
+//  original design drawn / synthesized in the browser. No ROMs,
+//  samples, images or network assets.
+// ============================================================
+const VW = 320, VH = 240;                 // arcade-pixel screen (scaled to the window)
+const TOP = 42, GROUND = 234, SHIP_MIN_Y = 46, SHIP_MAX_Y = 236;
+const WORLD = 2048;                       // planet loop is 2,048 pixels around (Defender source)
+const TAU = Math.PI * 2, STEP_MS = 1000 / 60;
+const FONT = '"SF Mono", "Menlo", "Monaco", "Consolas", "Courier New", monospace';
+// ship physics from the Red Label source (via frameadvance.net notes):
+// horizontal speed loses 1/64 each frame, thrust adds 3/256 of an 8-px unit, cap 8 px/frame;
+// vertical starts at 1 px/frame and ramps by 8/256 px per frame to 2 px/frame, no inertia.
+const DRAG = 1 / 64, THRUST = 3 / 256 * 8, VMAX = 8, VY0 = 1, VYRAMP = 8 / 256, VYMAX = 2;
+// scoring (Williams / Atari manuals, arcade-history.com)
+const PTS = { jelly: 150, ravager: 150, sporeray: 250, hive: 1000, stinger: 150, shrike: 200 };
+const CATCH_PTS = 500, SETDOWN_PTS = 500, SAFE_FALL_PTS = 250, EXTRA_EVERY = 10000;
+const START_SHIPS = 3, START_BOMBS = 3, HUMANS = 10;
+// enemy table per wave (Defender source): waves 5+ repeat wave 4
+const WAVE_TABLE = { jelly: [15, 20, 20, 20], sporeray: [0, 3, 4, 5], hive: [0, 1, 3, 4] };
+const waveCount = (k, w) => WAVE_TABLE[k][Math.min(w, 4) - 1];
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * dpr); cv.height = Math.floor(innerHeight * dpr);
+  scale = Math.min(cv.width / VW, cv.height / VH);
+  offX = (cv.width - VW * scale) / 2; offY = (cv.height - VH * scale) / 2;
+}
+addEventListener('resize', resize); resize();
+
+// seeded RNG so the planet looks the same every game; Math.random elsewhere
+let seed = 1981;
+const srand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+const rand = (a, b) => a + Math.random() * (b - a);
+const irand = (a, b) => Math.floor(rand(a, b + 1));
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const wrapX = x => ((x % WORLD) + WORLD) % WORLD;
+const wdx = (a, b) => { let d = (a - b) % WORLD; if (d > WORLD / 2) d -= WORLD; else if (d < -WORLD / 2) d += WORLD; return d; };   // a - b, shortest way round
+const midi = n => 440 * Math.pow(2, (n - 69) / 12);
+
+// ---------- sound (Web Audio, all synthesized, all original) ----------
+const Snd = {
+  ctx: null, master: null, muted: false, noiseBuf: null, last: {}, hum: null, humG: null, humF: null,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      this.ctx = new AC(); this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.45; this.master.connect(this.ctx.destination);
+      const len = this.ctx.sampleRate * 2, b = this.ctx.createBuffer(1, len, this.ctx.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noiseBuf = b;
+      // continuous engine hum (filtered noise + low saw), gain driven by thrust
+      const s = this.ctx.createBufferSource(); s.buffer = b; s.loop = true;
+      const f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 500; f.Q.value = 3;
+      const o = this.ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 55;
+      const og = this.ctx.createGain(); og.gain.value = 0.25;
+      const g = this.ctx.createGain(); g.gain.value = 0;
+      s.connect(f); o.connect(og); og.connect(f); f.connect(g); g.connect(this.master); s.start(); o.start();
+      this.humG = g; this.humF = f; this.humO = o;
+    } catch (e) { this.ctx = null; }
+  },
+  ok(name, gapMs) { const n = performance.now(); if (this.last[name] && n - this.last[name] < gapMs) return false; this.last[name] = n; return true; },
+  tone(f0, f1, dur, type = 'square', vol = 0.15, delay = 0) {
+    if (!this.ctx || this.muted) return; const c = this.ctx, t = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(f1, 20), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.02);
+  },
+  noise(dur, vol, freq, type = 'bandpass', q = 1, delay = 0, f1) {
+    if (!this.ctx || this.muted) return; const c = this.ctx, t = c.currentTime + delay;
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf;
+    const f = c.createBiquadFilter(); f.type = type; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
+    f.frequency.exponentialRampToValueAtTime(Math.max(40, f1 || freq * 0.3), t + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(this.master); s.start(t, Math.random()); s.stop(t + dur + 0.05);
+  },
+  seq(notes, bpm, type = 'square', vol = 0.05, delay = 0) {
+    const b = 60 / bpm; let t = delay;
+    for (const [n, l] of notes) { if (n != null) this.tone(midi(n), midi(n), l * b * 0.9, type, vol, t); t += l * b; }
+    return t;
+  },
+  setHum(level, speed) {
+    if (!this.humG) return; const c = this.ctx, t = c.currentTime;
+    this.humG.gain.setTargetAtTime(this.muted ? 0 : level, t, 0.06);
+    this.humF.frequency.setTargetAtTime(300 + speed * 140, t, 0.1);
+    this.humO.frequency.setTargetAtTime(45 + speed * 9, t, 0.1);
+  },
+  toggleMute() { this.muted = !this.muted; if (this.master) this.master.gain.value = this.muted ? 0 : 0.45; if (this.muted) this.setHum(0, 0); },
+  laser() { if (!this.ok('laser', 25)) return; this.tone(2400, 300, 0.16, 'sawtooth', 0.05); this.tone(1200, 150, 0.14, 'square', 0.03); },
+  boom(size = 1) {
+    if (!this.ok('boom', 25)) return;
+    this.noise(0.35 * size, 0.3, 1800, 'lowpass', 0.7, 0, 120); this.tone(160, 40, 0.3 * size, 'triangle', 0.18);
+  },
+  hiveBurst() { this.noise(0.5, 0.35, 3000, 'bandpass', 0.8, 0, 200); for (let i = 0; i < 6; i++) this.tone(900 + i * 220, 1800 + i * 300, 0.07, 'square', 0.04, i * 0.03); },
+  smart() { this.noise(1.2, 0.55, 2500, 'lowpass', 0.5, 0, 50); this.tone(90, 25, 1.0, 'sawtooth', 0.25); this.tone(1800, 60, 0.6, 'sine', 0.12); },
+  hyper() { this.tone(200, 3000, 0.45, 'sine', 0.12); this.tone(3000, 200, 0.45, 'triangle', 0.06, 0.45); this.noise(0.6, 0.12, 4000, 'highpass', 1); },
+  die() { this.noise(1.6, 0.5, 2200, 'lowpass', 0.6, 0, 60); for (let i = 0; i < 5; i++) this.tone(700 - i * 110, 80, 0.3, 'square', 0.07, i * 0.12); },
+  enemyShot() { if (!this.ok('es', 60)) return; this.tone(520, 900, 0.07, 'triangle', 0.04); },
+  mine() { if (!this.ok('mine', 120)) return; this.tone(180, 140, 0.06, 'sine', 0.05); },
+  // colonist call for help: rising warble
+  scream() { if (!this.ok('scream', 700)) return; for (let i = 0; i < 6; i++) this.tone(600 + i * 120, 900 + i * 120, 0.09, 'triangle', 0.06, i * 0.1); },
+  mutate() { this.tone(300, 1600, 0.35, 'sawtooth', 0.1); this.tone(320, 1700, 0.35, 'square', 0.05, 0.04); this.noise(0.3, 0.15, 3000, 'bandpass', 2); },
+  catchIt() { this.seq([[79, 0.5], [84, 0.5], [88, 1]], 600, 'square', 0.06); },
+  setDown() { this.seq([[72, 0.5], [76, 0.5], [79, 0.5], [84, 1.5]], 520, 'triangle', 0.09); },
+  safeLand() { this.seq([[76, 0.5], [81, 1]], 520, 'triangle', 0.07); },
+  colonistDie() { this.tone(500, 90, 0.4, 'square', 0.07); },
+  shrike() { if (!this.ok('shrike', 1500)) return; for (let i = 0; i < 3; i++) { this.tone(1400, 700, 0.1, 'square', 0.05, i * 0.15); } },
+  materialize() { if (!this.ok('mat', 200)) return; this.tone(150, 1200, 0.5, 'sine', 0.05); this.noise(0.5, 0.05, 6000, 'highpass', 1); },
+  extra() { this.seq([[72, 1], [76, 1], [79, 1], [84, 1], [79, 1], [84, 3]], 760, 'square', 0.06); },
+  planetBoom() {
+    this.noise(3.5, 0.7, 1500, 'lowpass', 0.4, 0, 30); this.tone(70, 20, 3, 'sawtooth', 0.3); this.tone(55, 18, 3.2, 'square', 0.15, 0.2);
+    for (let i = 0; i < 10; i++) this.noise(0.4, 0.25, rand(400, 2500), 'bandpass', 1, i * 0.25);
+  },
+  waveStart() { this.seq([[60, 1], [67, 1], [72, 1], [74, 1], [79, 3]], 700, 'square', 0.055); this.seq([[48, 4], [55, 3]], 700, 'triangle', 0.08); },
+  waveDone() { this.seq([[72, 1], [74, 1], [76, 1], [79, 2], [76, 1], [79, 4]], 520, 'square', 0.055); this.seq([[48, 3], [52, 3], [55, 4]], 520, 'triangle', 0.08); },
+  bonusTick() { this.tone(1500, 1500, 0.04, 'square', 0.04); },
+  restore() { this.seq([[60, 1], [64, 1], [67, 1], [72, 1], [76, 1], [79, 1], [84, 4]], 600, 'triangle', 0.09); },
+  start() { this.seq([[67, 1], [72, 1], [76, 1], [79, 2], [76, 1], [84, 4]], 640, 'square', 0.06); this.seq([[43, 4], [48, 6]], 640, 'triangle', 0.09); },
+  gameOver() { this.seq([[67, 2], [63, 2], [60, 2], [55, 6]], 300, 'triangle', 0.1); },
+};
+
+let hi = 10000; try { hi = Math.max(10000, +localStorage.getItem('novaranger_hi') || 0); } catch (e) {}
+function saveHi() { try { localStorage.setItem('novaranger_hi', String(hi)); } catch (e) {} }
+let ctrlMode = 'arcade'; try { if (localStorage.getItem('novaranger_ctrl') === 'simple') ctrlMode = 'simple'; } catch (e) {}
+function saveCtrl() { try { localStorage.setItem('novaranger_ctrl', ctrlMode); } catch (e) {} }
+
+// ---------- state ----------
+const G = {
+  state: 'title', stateT: 0, paused: false, fps: 0, frame: 0, god: false,
+  players: [], cur: 0, nP: 1, ship: null, camX: 0,
+  lasers: [], fx: [], pops: [], flash: 0, flashCol: '#fff', banner: null, bonus: null, newHi: false,
+  stars: [], terrain: [], humanDeaths: 0,
+};
+for (let i = 0; i < 120; i++) G.stars.push({ x: rand(0, 640), y: rand(TOP + 2, GROUND - 20), s: rand(0.3, 1.1), c: pick(['#7ad7ff', '#ffffff', '#ff8ae2', '#b49bff', '#fff3a0']), ph: rand(0, TAU) });
+// planet ridge line: 256 points 8 px apart, smoothed seeded noise
+(function makeTerrain() {
+  const N = WORLD / 8, raw = [];
+  for (let i = 0; i < N; i++) raw.push(srand());
+  for (let i = 0; i < N; i++) {
+    let h = 0;
+    for (const [f, a] of [[4, 26], [9, 14], [23, 7]]) {
+      const ph = i * f / N * TAU; h += a * (0.5 + 0.5 * Math.sin(ph + raw[(i * 7) % N] * 0.6 + f));
+    }
+    h += raw[i] * 4;
+    G.terrain.push(clamp(h - 6, 2, 50));
+  }
+})();
+const terrainAt = x => { const f = wrapX(x) / 8, i = Math.floor(f), t = f - i, N = G.terrain.length; return G.terrain[i % N] * (1 - t) + G.terrain[(i + 1) % N] * t; };
+const cur = () => G.players[G.cur];
+const W = () => G.players[G.cur].w;
+const viewCX = () => wrapX(G.camX + VW / 2);
+const onScreen = (x, pad = 6) => { const d = wdx(x, G.camX); return d > -pad && d < VW + pad; };
+const screenX = x => wdx(x, G.camX) < -64 ? wdx(x, G.camX) + WORLD : wdx(x, G.camX);
+// scanner (radar) mapping: the whole planet, centered on the view
+const SC_X = 72, SC_W = 176, SC_Y = 3, SC_H = 35;
+function scannerPos(x, y) {
+  return { x: SC_X + SC_W / 2 + wdx(x, viewCX()) * SC_W / WORLD, y: SC_Y + clamp((y - TOP) / (VH - TOP), 0, 1) * SC_H };
+}
+
+// ---------- input ----------
+const keys = {};
+const GAME_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Enter', 'ShiftLeft', 'ShiftRight', 'Tab'];
+let fireQ = 0, bombQ = 0, hyperQ = 0, revQ = 0;
+const pad = { up: 0, down: 0, left: 0, right: 0, thrust: 0, prev: {} };
+function inUp() { return keys.ArrowUp || keys.KeyW || pad.up; }
+function inDown() { return keys.ArrowDown || keys.KeyS || pad.down; }
+function inLeft() { return keys.ArrowLeft || keys.KeyA || pad.left; }
+function inRight() { return keys.ArrowRight || keys.KeyD || pad.right; }
+addEventListener('keydown', e => {
+  Snd.init();
+  if (GAME_KEYS.includes(e.code)) e.preventDefault();
+  if (!e.repeat) onKeyPress(e.code);
+  keys[e.code] = true;
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });   // clear held keys only, NEVER pause on blur
+document.addEventListener('visibilitychange', () => { if (document.hidden) autoPause(); });
+function canPause() { return ['play', 'ready', 'dying', 'wavedone'].includes(G.state); }
+function doPause() { G.paused = true; Snd.setHum(0, 0); }
+function autoPause() { if (canPause()) doPause(); }
+function resumeIfPaused() { if (G.paused) { G.paused = false; Snd.init(); for (const k in keys) keys[k] = false; fireQ = bombQ = hyperQ = revQ = 0; return true; } return false; }
+function setPaused(v) { if (v) { if (canPause()) doPause(); } else resumeIfPaused(); }
+cv.addEventListener('mousedown', e => {
+  Snd.init(); cv.focus(); e.preventDefault();
+  if (resumeIfPaused()) return;
+  if (G.state === 'title') { newGame(1); return; }
+  if (G.state === 'gameover') { if (G.stateT > 120) toTitle(); return; }
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+function toggleCtrl() { ctrlMode = ctrlMode === 'arcade' ? 'simple' : 'arcade'; saveCtrl(); Snd.tone(900, 1300, 0.08, 'square', 0.05); }
+function onKeyPress(code) {
+  if (code === 'KeyM') { Snd.toggleMute(); return; }
+  if (G.paused) {
+    if (['KeyP', 'Escape', 'Enter', 'NumpadEnter'].includes(code)) resumeIfPaused();
+    else if (code === 'KeyT') toggleCtrl();
+    return;
+  }
+  if (G.state === 'title') {
+    if (['Enter', 'Space', 'Digit1', 'Numpad1', 'NumpadEnter'].includes(code)) newGame(1);
+    else if (code === 'Digit2' || code === 'Numpad2') newGame(2);
+    else if (code === 'KeyT') toggleCtrl();
+    return;
+  }
+  if (G.state === 'gameover') { if (G.stateT > 120 && ['Enter', 'Space', 'Escape', 'NumpadEnter', 'Digit1', 'Digit2'].includes(code)) toTitle(); return; }
+  if (code === 'KeyP' || code === 'Escape') { if (canPause()) doPause(); return; }
+  if (code === 'Space' || code === 'KeyJ') fireQ++;
+  else if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyK') bombQ++;
+  else if (code === 'KeyH' || code === 'Enter' || code === 'NumpadEnter') hyperQ++;
+  else if ((code === 'ArrowLeft' || code === 'KeyA') && ctrlMode === 'arcade') revQ++;
+}
+// gamepad: stick / d-pad fly; A fire, B smart bomb, X or Y hyperspace, LB/RB reverse, RT thrust, Start pause, Back = 2P on title
+function pollPads() {
+  const list = navigator.getGamepads ? [...navigator.getGamepads()].filter(p => p) : [];
+  const gp = list[0];
+  pad.up = pad.down = pad.left = pad.right = pad.thrust = 0;
+  if (!gp) { pad.prev = {}; return; }
+  const b = k => !!(gp.buttons[k] && gp.buttons[k].pressed);
+  const ax = gp.axes[0] || 0, ay = gp.axes[1] || 0;
+  pad.left = ax < -0.4 || b(14); pad.right = ax > 0.4 || b(15);
+  pad.up = ay < -0.4 || b(12); pad.down = ay > 0.4 || b(13);
+  pad.thrust = b(7);
+  const now = { a: b(0), b: b(1), x: b(2), y: b(3), lb: b(4), rb: b(5), st: b(9), sel: b(8), l: pad.left };
+  const pr = k => now[k] && !pad.prev[k];
+  if (pr('a') || pr('b') || pr('x') || pr('y') || pr('st') || pr('sel') || pr('lb') || pr('rb')) Snd.init();
+  if (G.paused) { if (pr('st') || pr('a')) resumeIfPaused(); }
+  else if (G.state === 'title') { if (pr('a') || pr('st')) newGame(1); else if (pr('sel')) newGame(2); }
+  else if (G.state === 'gameover') { if ((pr('a') || pr('st')) && G.stateT > 120) toTitle(); }
+  else {
+    if (pr('st')) { if (canPause()) doPause(); }
+    if (pr('a')) fireQ++;
+    if (pr('b')) bombQ++;
+    if (pr('x') || pr('y')) hyperQ++;
+    if (pr('lb') || pr('rb')) revQ++;
+    if (ctrlMode === 'arcade' && pr('l')) revQ++;
+  }
+  pad.prev = now;
+}
+
+// ---------- game setup ----------
+function makeHumans() {
+  const hs = [];
+  for (let i = 0; i < HUMANS; i++) hs.push({ x: wrapX(i * WORLD / HUMANS + rand(-60, 60)), y: GROUND, vx: pick([-1, 1]) * rand(0.08, 0.18), vy: 0, state: 'walk', t: rand(0, 600), targeted: null, ph: rand(0, TAU) });
+  return hs;
+}
+function newWorld() {
+  return { humans: makeHumans(), enemies: [], shots: [], mines: [], planet: true, toSpawn: { jelly: 0, sporeray: 0, hive: 0 }, carry: { sporeray: 0, hive: 0, stinger: 0 },
+    groupT: 0, baiterT: 0, waveT: 0, nextTarget: 0, debris: [] };
+}
+function newPlayer(n) { return { n, score: 0, ships: START_SHIPS, bombs: START_BOMBS, nextExtra: EXTRA_EVERY, wave: 1, w: newWorld(), started: false }; }
+function newShip(x) {
+  return { x: wrapX(x), y: 140, vx: 0, face: 1, sx: 80, vyT: 0, thrusting: false, carry: null, alive: true, hyper: 0, hyperCheck: 0, flame: 0 };
+}
+function toTitle() { G.state = 'title'; G.stateT = 0; G.paused = false; G.players = []; G.lasers = []; G.fx = []; G.pops = []; Snd.setHum(0, 0); G.camX = 0; }
+function newGame(nP) {
+  G.nP = nP; G.players = [newPlayer(1)]; if (nP === 2) G.players.push(newPlayer(2));
+  G.cur = 0; G.newHi = false; G.lasers = []; G.fx = []; G.pops = []; G.paused = false;
+  fireQ = bombQ = hyperQ = revQ = 0;
+  Snd.start();
+  for (const p of G.players) startWave(p, true);
+  G.ship = newShip(rand(0, WORLD)); G.camX = wrapX(G.ship.x - G.ship.sx);
+  toReady();
+}
+function startWave(p, first) {
+  const w = p.w;
+  if (!first && (p.wave - 1) % 5 === 0) {    // every fifth wave the planet and all 10 colonists come back
+    if (!w.planet || w.humans.filter(h => h.state !== 'dead').length < HUMANS) w.restored = 180;
+    w.planet = true; w.humans = makeHumans(); w.debris = [];
+  }
+  w.enemies = w.enemies.filter(e => e.kind !== 'shrike' && e.kind !== 'jelly' && e.kind !== 'ravager');
+  // leftover spore rays / hives / stingers stay in play; table counts are added
+  w.toSpawn.jelly = waveCount('jelly', p.wave);
+  for (let i = 0; i < waveCount('sporeray', p.wave); i++) w.enemies.push(makeEnemy('sporeray', rand(0, WORLD), rand(80, 190)));
+  for (let i = 0; i < waveCount('hive', p.wave); i++) w.enemies.push(makeEnemy('hive', rand(0, WORLD), rand(70, 200)));
+  w.shots = []; w.mines = []; w.waveT = 0; w.groupT = 0; w.bannerT = 0;
+  w.baiterT = Math.max(30, 60 - 6 * (p.wave - 1)) * 60;   // shrikes show up if the wave drags on
+  w.firstGroup = true;
+}
+let EID = 0;
+function makeEnemy(kind, x, y) {
+  const e = { id: ++EID, kind, x: wrapX(x), y, vx: 0, vy: 0, t: irand(0, 999), fireT: irand(60, 200), mat: 0, state: 'seek', target: null, human: null, baseY: y };
+  if (kind === 'jelly' || kind === 'ravager') e.mat = 50;
+  if (kind === 'sporeray') { e.vx = pick([-1, 1]) * rand(0.7, 1.1); e.mineT = irand(20, 60); }
+  if (kind === 'hive') { e.vx = pick([-1, 1]) * rand(0.25, 0.5); e.vy = pick([-1, 1]) * rand(0.2, 0.4); }
+  if (kind === 'stinger') { e.vx = pick([-1, 1]) * rand(1.5, 2.5); e.vy = 0; e.amp = rand(10, 24); }
+  if (kind === 'shrike') { e.vx = 0; e.mat = 30; e.fireT = irand(30, 60); }
+  return e;
+}
+function toReady() {
+  G.state = 'ready'; G.stateT = 0; G.lasers = [];
+  const p = cur(); p.started = true;
+  G.banner = { l1: G.nP === 2 ? 'PLAYER ' + p.n : 'GET READY', l2: 'ATTACK WAVE ' + p.wave };
+}
+function addScore(n, x, y, show = true) {
+  const p = cur(); if (!p) return;
+  p.score += n;
+  if (show && x !== undefined) G.pops.push({ x, y, t: 60, s: String(n) });
+  while (p.score >= p.nextExtra) { p.ships++; p.bombs++; p.nextExtra += EXTRA_EVERY; Snd.extra(); G.pops.push({ x: viewCX(), y: 120, t: 120, s: 'BONUS SHIP + NOVA BOMB', big: true }); }
+  if (p.score > hi) { hi = p.score; G.newHi = true; saveHi(); }
+}
+function explode(x, y, cols, n = 18, spd = 2.2) {
+  for (let i = 0; i < n; i++) { const a = rand(0, TAU), s = rand(0.3, spd); G.fx.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: irand(20, 45), max: 45, col: pick(cols), sz: rand(0.6, 1.6) }); }
+}
+const COLS = {
+  jelly: ['#3dffb0', '#b4fff0', '#00e0ff'], ravager: ['#ff3b3b', '#ffae00', '#fff1a8'], sporeray: ['#c45cff', '#ff5ca8', '#ffd0ff'],
+  hive: ['#ffd23f', '#ff9a1f', '#fff5c0'], stinger: ['#ffef5a', '#ff9a1f'], shrike: ['#7dff3a', '#e4ffb0', '#00ffc8'],
+  ship: ['#2ef2ff', '#ff4fd8', '#ffffff', '#7a5cff'], human: ['#ffcf6e', '#ffffff'],
+};
+
+// ---------- player ship ----------
+function shipStep() {
+  const s = G.ship, w = W();
+  if (s.hyper > 0) {          // in hyperspace: gone, then reappear somewhere random
+    s.hyper--;
+    if (s.hyper === 0) {
+      s.x = rand(0, WORLD); s.y = rand(70, 200); s.face = pick([-1, 1]); s.vx = 0; s.sx = s.face > 0 ? 80 : 240; s.hyperCheck = 24;
+      G.camX = wrapX(s.x - s.sx); explode(s.x, s.y, ['#ffffff', '#2ef2ff'], 14, 1.5);
+    }
+    return;
+  }
+  if (s.hyperCheck > 0) { s.hyperCheck--; if (s.hyperCheck === 0 && Math.floor(Math.random() * 256) > 192 && !G.god) { killShip('hyper'); return; } }
+  // reverse / facing
+  while (revQ > 0) { revQ--; s.face = -s.face; }
+  let thrust = false;
+  if (ctrlMode === 'arcade') { thrust = !!(inRight() || pad.thrust); }
+  else {
+    if (inLeft() && !inRight()) { if (s.face !== -1) s.face = -1; thrust = true; }
+    else if (inRight() && !inLeft()) { if (s.face !== 1) s.face = 1; thrust = true; }
+    if (pad.thrust) thrust = true;
+  }
+  revQ = 0;
+  s.vx -= s.vx * DRAG;
+  if (thrust) s.vx += THRUST * s.face;
+  s.vx = clamp(s.vx, -VMAX, VMAX);
+  if (Math.abs(s.vx) < 0.004 && !thrust) s.vx = 0;
+  s.thrusting = thrust; s.flame += thrust ? 1 : 0;
+  s.x = wrapX(s.x + s.vx);
+  // altitude: no inertia, 1 px/frame ramping to 2
+  const up = inUp(), dn = inDown();
+  if (up !== dn && (up || dn)) { const v = Math.min(VY0 + s.vyT * VYRAMP, VYMAX); s.vyT = Math.min(s.vyT + 1, 32); s.y += up ? -v : v; }
+  else s.vyT = 0;
+  s.y = clamp(s.y, SHIP_MIN_Y, SHIP_MAX_Y);
+  // screen position glides to the back third when reversing
+  const tgt = s.face > 0 ? 80 : 240;
+  s.sx += clamp(tgt - s.sx, -4, 4);
+  G.camX = wrapX(s.x - s.sx);
+  // weapons
+  while (fireQ > 0) { fireQ--; if (G.lasers.length < 6) fireLaser(); }
+  while (bombQ > 0) { bombQ--; smartBomb(); }
+  while (hyperQ > 0) { hyperQ--; hyperspace(); }
+  // carried colonist
+  if (s.carry) {
+    const h = s.carry; h.x = wrapX(s.x - s.face * 1); h.y = s.y + 9;
+    if (h.y >= GROUND - 1) { h.y = GROUND; h.state = 'walk'; h.vy = 0; s.carry = null; addScore(SETDOWN_PTS, h.x, h.y - 10); Snd.setDown(); }
+  }
+  Snd.setHum(thrust ? 0.09 : 0.025, Math.abs(s.vx));
+}
+function fireLaser() {
+  const s = G.ship; if (!s.alive || s.hyper) return;
+  const nose = wrapX(s.x + s.face * 9);
+  G.lasers.push({ x0: nose, x1: nose, y: s.y + 1, dir: s.face, t: 0, hue: rand(0, 360) });
+  Snd.laser();
+}
+function smartBomb() {
+  const p = cur(), s = G.ship; if (!s.alive || s.hyper || p.bombs <= 0) return;
+  p.bombs--; G.flash = 14; G.flashCol = '#ffffff'; Snd.smart();
+  const w = p.w;
+  for (const e of [...w.enemies]) {
+    if (!onScreen(e.x, 4) || e.y < TOP - 4) continue;
+    if (e.kind === 'hive') {   // a bombed hive takes its stingers with it
+      const n = irand(5, 7); killEnemy(e, false); addScore(PTS.hive + n * PTS.stinger, e.x, e.y - 8);
+      continue;
+    }
+    killEnemy(e, true);
+  }
+}
+function hyperspace() {
+  const s = G.ship; if (!s.alive || s.hyper) return;
+  dropCarried();
+  s.hyper = 40; s.vx = 0; G.lasers = []; W().shots = [];
+  explode(s.x, s.y, ['#ffffff', '#2ef2ff', '#ff4fd8'], 16, 1.5); Snd.hyper();
+}
+function dropCarried() { const s = G.ship; if (s.carry) { const h = s.carry; h.state = 'fall'; h.vy = 0; h.caught = true; s.carry = null; } }
+function killShip(why) {
+  const s = G.ship; if (!s.alive || G.god) return;
+  s.alive = false; dropCarried();
+  explode(s.x, s.y, COLS.ship, 60, 3.2); G.flash = 10; G.flashCol = '#ff4fd8';
+  Snd.die(); Snd.setHum(0, 0);
+  G.state = 'dying'; G.stateT = 0; G.deathWhy = why;
+}
+function afterDeath() {
+  const p = cur(); p.ships--;
+  const w = p.w; w.shots = []; w.mines = [];
+  const others = G.players.filter(q => q !== p && q.ships > 0);
+  if (p.ships <= 0 && !others.length) { endGame(); return; }
+  if (G.nP === 2 && others.length) G.cur = G.players.indexOf(others[0]);
+  else if (p.ships <= 0) { endGame(); return; }
+  respawnShip();
+  toReady();
+}
+function respawnShip() {
+  const old = G.ship; G.ship = newShip(old ? old.x : rand(0, WORLD));
+  G.camX = wrapX(G.ship.x - G.ship.sx);
+  // shove nearby enemies away so a new ship isn't born into a crowd
+  for (const e of W().enemies) if (Math.abs(wdx(e.x, G.ship.x)) < 220 && !(e.kind === 'jelly' && e.state === 'lift')) e.x = wrapX(e.x + (wdx(e.x, G.ship.x) >= 0 ? 1 : -1) * 500);
+}
+function endGame() { G.state = 'gameover'; G.stateT = 0; Snd.gameOver(); Snd.setHum(0, 0); saveHi(); }
+
+// ---------- lasers ----------
+function laserStep() {
+  const w = W();
+  for (let i = G.lasers.length - 1; i >= 0; i--) {
+    const L = G.lasers[i]; L.t++;
+    const prevHead = L.x1;
+    L.x1 = wrapX(L.x1 + L.dir * 16);
+    const len = Math.min(L.t * 9, 110);
+    L.x0 = wrapX(L.x1 - L.dir * len);
+    // hit test along the swept segment, only on screen
+    const a = L.dir > 0 ? prevHead : L.x1, segW = 16 + 2;
+    let hit = null, best = 1e9;
+    for (const e of w.enemies) {
+      if (e.mat > 0) continue;
+      const r = RAD[e.kind] || 5;
+      if (Math.abs(e.y - L.y) > r + 1.5) continue;
+      if (!onScreen(e.x, 0)) continue;
+      const d = wdx(e.x, a);
+      if (d >= -r && d <= segW + r) { const dd = Math.abs(wdx(e.x, prevHead)); if (dd < best) { best = dd; hit = e; } }
+    }
+    if (hit) { killEnemy(hit, true); G.lasers.splice(i, 1); continue; }
+    const sx = wdx(L.x1, G.camX);
+    if (sx < -20 || sx > VW + 20 || L.t > 40) G.lasers.splice(i, 1);
+  }
+}
+const RAD = { jelly: 6, ravager: 6, sporeray: 6, hive: 7, stinger: 4, shrike: 6 };
+function killEnemy(e, score) {
+  const w = W(); const i = w.enemies.indexOf(e); if (i < 0) return;
+  w.enemies.splice(i, 1);
+  explode(e.x, e.y, COLS[e.kind], e.kind === 'hive' ? 30 : 18);
+  if (e.kind === 'hive') {
+    Snd.hiveBurst();
+    if (score) {   // shot: bursts into 5-7 stingers
+      const n = irand(5, 7);
+      for (let k = 0; k < n; k++) { const s = makeEnemy('stinger', e.x + rand(-6, 6), e.y + rand(-6, 6)); s.vx = rand(-2.5, 2.5); s.vy = rand(-1.5, 1.5); s.fireT = irand(60, 140); w.enemies.push(s); }
+    }
+  } else Snd.boom(e.kind === 'sporeray' ? 1.3 : 1);
+  if (e.human) {    // shot abductor drops its colonist
+    const h = e.human; h.state = 'fall'; h.vy = 0; h.targeted = null; e.human = null;
+  }
+  if (e.target && e.target.targeted === e) e.target.targeted = null;
+  if (score) addScore(PTS[e.kind], e.x, e.y - 8);
+}
+
+// ---------- colonists ----------
+function humanStep() {
+  const w = W(), s = G.ship;
+  for (const h of w.humans) {
+    h.t++;
+    if (h.state === 'walk') {
+      if (h.t % 240 === 0 && Math.random() < 0.4) h.vx = -h.vx;
+      h.x = wrapX(h.x + h.vx); h.y = GROUND;
+    } else if (h.state === 'fall') {
+      h.vy = Math.min(h.vy + 0.04, 3); h.y += h.vy;
+      if (s.alive && !s.hyper && !s.carry && Math.abs(wdx(h.x, s.x)) < 9 && Math.abs(h.y - (s.y + 5)) < 9) {
+        h.state = 'ride'; s.carry = h; h.vy = 0; addScore(CATCH_PTS, h.x, h.y - 10); Snd.catchIt();
+      } else if (h.y >= GROUND) {
+        h.y = GROUND;
+        if (h.vy <= 1.8) { h.state = 'walk'; h.vy = 0; addScore(SAFE_FALL_PTS, h.x, h.y - 10); Snd.safeLand(); }
+        else { killHuman(h); }
+      }
+    }
+  }
+}
+function killHuman(h) {
+  const w = W(); h.state = 'dead'; G.humanDeaths++;
+  explode(h.x, h.y - 3, COLS.human, 12, 1.4); Snd.colonistDie();
+  w.humans = w.humans.filter(q => q !== h);
+  checkPlanet();
+}
+function checkPlanet() {
+  const w = W();
+  if (w.planet && w.humans.length === 0) {    // last colonist gone: the planet blows apart
+    w.planet = false; G.flash = 50; G.flashCol = '#ffb36b'; Snd.planetBoom();
+    for (let i = 0; i < 60; i++) { const x = viewCX() + rand(-VW / 2, VW / 2); w.debris.push({ x, y: GROUND - rand(0, 40), vx: rand(-1.5, 1.5), vy: rand(-4, -1), life: irand(80, 160) }); }
+    for (const e of w.enemies) if (e.kind === 'jelly') turnRavager(e);
+    G.pops.push({ x: viewCX(), y: 120, t: 150, s: 'THE PLANET IS LOST', big: true });
+  }
+}
+function turnRavager(e) {
+  if (e.human) { const h = e.human; h.state = 'dead'; e.human = null; const w = W(); w.humans = w.humans.filter(q => q !== h); }
+  if (e.target && e.target.targeted === e) e.target.targeted = null;
+  e.kind = 'ravager'; e.state = 'hunt'; e.target = null; e.fireT = irand(30, 80);
+}
+
+// ---------- aliens ----------
+function enemyShoot(e, spread = 0, spd) {
+  const s = G.ship, w = W(); if (!s.alive || s.hyper || !onScreen(e.x, -4)) return;
+  if (w.shots.length > 40) return;
+  const p = cur(); spd = spd || Math.min(1.8 + p.wave * 0.12, 3);
+  const dx = wdx(s.x + s.vx * 14, e.x), dy = s.y - e.y, d = Math.hypot(dx, dy) || 1;
+  let a = Math.atan2(dy, dx) + spread;
+  w.shots.push({ x: e.x, y: e.y, vx: Math.cos(a) * spd, vy: Math.sin(a) * spd, life: 170 });
+  Snd.enemyShot();
+}
+function enemyStep() {
+  const w = W(), s = G.ship, p = cur(), live = s.alive && !s.hyper;
+  for (let i = w.enemies.length - 1; i >= 0; i--) {
+    const e = w.enemies[i]; if (!e) continue; e.t++;
+    if (e.mat > 0) { e.mat--; continue; }
+    const dxs = wdx(s.x, e.x), dys = s.y - e.y;
+    switch (e.kind) {
+      case 'jelly': jellyStep(e, w, p); break;
+      case 'ravager': {
+        const sp = Math.min(2.4 + p.wave * 0.15, 4.2);
+        if (live) {
+          e.vx += Math.sign(dxs) * 0.12; e.vx = clamp(e.vx, -sp, sp);
+          // hover above or below the ship, then lunge in
+          const off = Math.abs(dxs) > 40 ? (e.id % 2 ? -22 : 22) : 0;
+          e.vy = clamp((s.y + off - e.y) * 0.05, -1.6, 1.6);
+        } else { e.vx *= 0.98; e.vy *= 0.9; }
+        e.x = wrapX(e.x + e.vx + rand(-1.2, 1.2)); e.y += e.vy + rand(-1, 1);
+        if (--e.fireT <= 0) { e.fireT = irand(Math.max(25, 70 - p.wave * 4), 110); enemyShoot(e, rand(-0.35, 0.35)); }
+        break;
+      }
+      case 'sporeray':
+        e.x = wrapX(e.x + e.vx); e.y = e.baseY + Math.sin(e.t * 0.02 + e.id) * 28;
+        if (--e.mineT <= 0) { e.mineT = irand(28, 55); if (w.mines.length < 60) { w.mines.push({ x: e.x, y: e.y, life: 420, t: 0 }); if (onScreen(e.x)) Snd.mine(); } }
+        break;
+      case 'hive':
+        e.x = wrapX(e.x + e.vx); e.y += e.vy;
+        break;
+      case 'stinger': {
+        const sp = 3.6;
+        if (live) {
+          const toward = Math.sign(dxs), moving = Math.sign(e.vx) || toward;
+          // keep going until well past the ship before swinging back (you can tail them)
+          if (moving === toward || Math.abs(dxs) > 90) e.vx += toward * 0.14;
+          e.vx = clamp(e.vx, -sp, sp);
+          e.vy = clamp(dys * 0.03 + Math.sin(e.t * 0.12 + e.id) * 1.4, -2, 2);
+        }
+        e.x = wrapX(e.x + e.vx); e.y += e.vy;
+        if (--e.fireT <= 0) { e.fireT = irand(80, 170); if (Math.sign(e.vx) === Math.sign(dxs)) enemyShoot(e); }
+        break;
+      }
+      case 'shrike': {
+        if (live) {
+          const want = s.vx + Math.sign(dxs) * Math.min(4.2, Math.abs(dxs) / 18 + 0.8);
+          e.vx += clamp(want - e.vx, -0.35, 0.35); e.vx = clamp(e.vx, -7.6, 7.6);    // faster than your ship
+          const oy = Math.abs(dxs) > 30 ? (e.id % 2 ? -18 : 18) : 0;
+          e.vy = clamp((s.y + oy - e.y) * 0.08, -2.2, 2.2);
+        }
+        e.x = wrapX(e.x + e.vx); e.y += e.vy;
+        if (--e.fireT <= 0) { e.fireT = irand(Math.max(22, 50 - p.wave * 3), 70); enemyShoot(e, rand(-0.1, 0.1), 3.2); }
+        break;
+      }
+    }
+    // everything but abductors wraps top-to-bottom off screen
+    if (e.kind !== 'jelly') { if (e.y < TOP + 2) e.y += GROUND - TOP - 6; else if (e.y > GROUND + 2) e.y -= GROUND - TOP - 6; }
+    // ram the ship
+    if (live && e.mat <= 0 && Math.abs(wdx(e.x, s.x)) < (RAD[e.kind] || 5) + 6 && Math.abs(e.y - s.y) < (RAD[e.kind] || 5) + 2) {
+      killEnemy(e, true); killShip('ram'); return;
+    }
+  }
+}
+function jellyStep(e, w, p) {
+  const s = G.ship;
+  if (!w.planet) { turnRavager(e); return; }
+  const sp = Math.min(0.6 + p.wave * 0.08, 1.2);
+  if (e.state === 'seek') {
+    if (!e.target || e.target.state !== 'walk' || (e.target.targeted && e.target.targeted !== e)) {
+      e.target = null;
+      const free = w.humans.filter(h => h.state === 'walk' && !h.targeted);
+      if (free.length && e.t % 30 === 0) {   // takes the next colonist on the list
+        w.nextTarget = (w.nextTarget + 1) % free.length; e.target = free[w.nextTarget]; e.target.targeted = e;
+      }
+    }
+    const cruise = GROUND - 70 + Math.sin(e.t * 0.03 + e.id) * 18;
+    if (e.target) {
+      const dx = wdx(e.target.x, e.x);
+      e.vx = Math.sign(dx) * Math.min(sp, Math.abs(dx));
+      if (Math.abs(dx) < 2) e.state = 'descend';
+    } else { if (!e.vx) e.vx = pick([-1, 1]) * sp; }
+    e.vy = clamp((cruise - e.y) * 0.03, -0.8, 0.8);
+    e.x = wrapX(e.x + e.vx); e.y += e.vy;
+  } else if (e.state === 'descend') {
+    const h = e.target;
+    if (!h || h.state !== 'walk') { e.state = 'seek'; if (h && h.targeted === e) h.targeted = null; e.target = null; return; }
+    const dx = wdx(h.x, e.x); e.x = wrapX(e.x + clamp(dx, -1, 1));
+    const ty = h.y - 12; e.y += clamp(ty - e.y, -0.9, 0.9);
+    if (Math.abs(dx) < 2 && Math.abs(ty - e.y) < 1.5) {
+      e.state = 'lift'; e.human = h; h.state = 'carried'; h.by = e; Snd.scream();
+    }
+  } else if (e.state === 'lift') {
+    const h = e.human;
+    e.y -= 0.36; e.x = wrapX(e.x + Math.sin(e.t * 0.05) * 0.2);
+    if (h) { h.x = e.x; h.y = e.y + 12; }
+    if (e.t % 90 === 0) Snd.scream();
+    if (e.y <= TOP + 8) {     // reached the top: absorbs the colonist and becomes a ravager
+      if (h) { e.human = null; const hh = h; hh.state = 'dead'; w.humans = w.humans.filter(q => q !== hh); G.humanDeaths++; }
+      turnRavager(e); explode(e.x, e.y, COLS.ravager, 14, 1.4); Snd.mutate();
+      checkPlanet();
+      return;
+    }
+  }
+  if (--e.fireT <= 0) { e.fireT = irand(Math.max(70, 200 - p.wave * 15), 300); if (Math.random() < 0.7) enemyShoot(e, rand(-0.15, 0.15)); }
+}
+function shotsStep() {
+  const w = W(), s = G.ship, live = s.alive && !s.hyper;
+  for (let i = w.shots.length - 1; i >= 0; i--) {
+    const b = w.shots[i]; b.x = wrapX(b.x + b.vx); b.y += b.vy;
+    if (--b.life <= 0 || b.y < TOP || b.y > VH) { w.shots.splice(i, 1); continue; }
+    if (live && Math.abs(wdx(b.x, s.x)) < 8 && Math.abs(b.y - s.y) < 3.5) { w.shots.splice(i, 1); killShip('shot'); return; }
+  }
+  for (let i = w.mines.length - 1; i >= 0; i--) {
+    const m = w.mines[i]; m.t++;
+    if (--m.life <= 0) { w.mines.splice(i, 1); continue; }
+    if (live && Math.abs(wdx(m.x, s.x)) < 8 && Math.abs(m.y - s.y) < 3.5) { w.mines.splice(i, 1); killShip('mine'); return; }
+  }
+}
+
+// ---------- wave flow ----------
+function waveStep() {
+  const p = cur(), w = p.w; w.waveT++;
+  const abductors = w.enemies.filter(e => e.kind === 'jelly' || e.kind === 'ravager').length;
+  w.groupT++;
+  // abductors arrive in groups of 5
+  if (w.toSpawn.jelly > 0 && (w.firstGroup || abductors < 3 || w.groupT > 20 * 60)) {
+    const n = Math.min(5, w.toSpawn.jelly); w.toSpawn.jelly -= n; w.groupT = 0; w.firstGroup = false;
+    for (let i = 0; i < n; i++) {
+      let x; do { x = rand(0, WORLD); } while (Math.abs(wdx(x, G.ship.x)) < 120);
+      const e = makeEnemy(w.planet ? 'jelly' : 'ravager', x, rand(60, 120)); if (!w.planet) e.state = 'hunt'; w.enemies.push(e);
+    }
+    Snd.materialize();
+  }
+  // shrikes if the wave drags on (sooner once few abductors remain)
+  const left = abductors + w.toSpawn.jelly;
+  w.baiterT -= left <= 3 ? 3 : 1;
+  if (w.baiterT <= 0 && left > 0) {
+    if (w.enemies.filter(e => e.kind === 'shrike').length < 4) {
+      const side = pick([-1, 1]); const e = makeEnemy('shrike', G.ship.x + side * rand(170, 260), clamp(G.ship.y + rand(-40, 40), 60, 210));
+      w.enemies.push(e); Snd.shrike();
+    }
+    w.baiterT = Math.max(5, 12 - p.wave) * 60;
+  }
+  if (left === 0) waveDone();
+}
+function waveDone() {
+  const p = cur(), w = p.w, s = G.ship;
+  if (s.carry) { const h = s.carry; h.state = 'walk'; h.y = GROUND; s.carry = null; }   // a carried colonist returns to the planet
+  for (const h of w.humans) if (h.state === 'fall') { h.state = 'walk'; h.y = GROUND; h.vy = 0; }
+  const n = w.humans.length, per = 100 * Math.min(p.wave, 5);
+  G.bonus = { wave: p.wave, n, per, shown: 0 };
+  w.enemies = w.enemies.filter(e => e.kind !== 'shrike'); w.shots = []; w.mines = []; G.lasers = [];
+  G.state = 'wavedone'; G.stateT = 0; Snd.waveDone(); Snd.setHum(0, 0);
+}
+function wavedoneStep() {
+  const b = G.bonus;
+  if (G.stateT > 70 && b.shown < b.n && (G.stateT - 70) % 12 === 0) { b.shown++; addScore(b.per, 0, 0, false); Snd.bonusTick(); }
+  if (G.stateT > 70 + b.n * 12 + 110) {
+    const p = cur(); p.wave++; startWave(p, false);
+    if (p.w.restored) Snd.restore();
+    toReady();
+  }
+}
+
+// ---------- main step ----------
+function fxStep() {
+  for (let i = G.fx.length - 1; i >= 0; i--) { const f = G.fx[i]; f.x = wrapX(f.x + f.vx); f.y += f.vy; f.vx *= 0.97; f.vy *= 0.97; if (--f.life <= 0) G.fx.splice(i, 1); }
+  for (let i = G.pops.length - 1; i >= 0; i--) { const q = G.pops[i]; q.y -= q.big ? 0 : 0.25; if (--q.t <= 0) G.pops.splice(i, 1); }
+  const w = G.players.length ? W() : null;
+  if (w) {
+    for (let i = w.debris.length - 1; i >= 0; i--) { const d = w.debris[i]; d.x = wrapX(d.x + d.vx); d.y += d.vy; d.vy += 0.03; if (--d.life <= 0) w.debris.splice(i, 1); }
+    if (w.restored > 0) w.restored--;
+  }
+  if (G.flash > 0) G.flash--;
+}
+function step() {
+  G.frame++;
+  if (G.paused) return;
+  G.stateT++;
+  fxStep();
+  switch (G.state) {
+    case 'title': G.camX = wrapX(G.camX + 1.2); break;
+    case 'ready': {
+      Snd.setHum(0, 0);
+      if (G.stateT === 2) Snd.waveStart();
+      if (G.stateT > 110) { G.state = 'play'; G.stateT = 0; fireQ = bombQ = hyperQ = revQ = 0; }
+      break;
+    }
+    case 'play':
+      shipStep(); if (G.state !== 'play') break;
+      laserStep(); enemyStep(); if (G.state !== 'play') break;
+      shotsStep(); if (G.state !== 'play') break;
+      humanStep(); waveStep();
+      break;
+    case 'dying':
+      laserStep(); enemyStep(); humanStep();
+      if (G.stateT > 130) afterDeath();
+      break;
+    case 'wavedone': wavedoneStep(); break;
+    case 'gameover': G.camX = wrapX(G.camX + 0.6); break;
+  }
+}
+
+// ---------- drawing helpers ----------
+function glow(col, b) { ctx.shadowColor = col; ctx.shadowBlur = b * scale; }
+function noGlow() { ctx.shadowBlur = 0; }
+function text(s, x, y, size, col, align = 'center', b = 6, weight = 700) {
+  ctx.font = weight + ' ' + size + 'px ' + FONT; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  glow(col, b); ctx.fillStyle = col; ctx.fillText(s, x, y); noGlow();
+}
+function poly(pts, stroke, fill, lw = 0.8) {
+  ctx.beginPath(); ctx.moveTo(pts[0], pts[1]); for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]); ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+const pad2 = n => String(n);
+
+// ---------- original sprites (all vector, all my own designs) ----------
+// HALO SKIFF: a swept arrowhead hull with a glowing ring around its cockpit orb
+function drawShip(x, y, face, t, thrust, alpha = 1) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(face, 1); ctx.globalAlpha = alpha;
+  if (thrust) {
+    const fl = 5 + Math.sin(t * 0.9) * 2 + Math.random() * 2;
+    glow('#7a5cff', 8); poly([-6, -1.6, -6 - fl, 0, -6, 1.6], null, '#9b7dff'); poly([-6, -0.8, -6 - fl * 0.55, 0, -6, 0.8], null, '#e6ddff');
+  }
+  glow('#2ef2ff', 7);
+  poly([10, 0.5, 1, -2.5, -4, -6, -7, -5.5, -5, -1.5, -7, 2.5, -2, 3.2, 6, 2.6], '#2ef2ff', 'rgba(10,40,70,0.9)', 0.9);
+  poly([2, 2.6, -3, 5.2, -6, 5.2, -4.5, 2.6], '#ff4fd8', 'rgba(70,10,60,0.9)', 0.7);
+  glow('#ff4fd8', 6); ctx.strokeStyle = '#ff4fd8'; ctx.lineWidth = 0.7;
+  ctx.beginPath(); ctx.ellipse(0.5, -0.4, 3.2, 2.2, -0.15, 0, TAU); ctx.stroke();
+  glow('#ffffff', 6); ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(0.5, -0.4, 1.2, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#2ef2ff'; ctx.fillRect(7, 0.2, 2.5, 0.8);
+  noGlow(); ctx.restore();
+}
+// JELLYHOOK (abductor): a translucent jellyfish dome trailing three hooked tendrils
+function drawJelly(x, y, t, lifting) {
+  ctx.save(); ctx.translate(x, y);
+  glow('#3dffb0', 7);
+  ctx.beginPath(); ctx.arc(0, 0, 5.5, Math.PI, 0); ctx.quadraticCurveTo(3, 1.8, 0, 1.2); ctx.quadraticCurveTo(-3, 1.8, -5.5, 0);
+  ctx.fillStyle = 'rgba(30,140,110,0.55)'; ctx.fill(); ctx.strokeStyle = '#3dffb0'; ctx.lineWidth = 0.8; ctx.stroke();
+  ctx.strokeStyle = '#b4fff0'; ctx.lineWidth = 0.6;
+  for (let k = -1; k <= 1; k++) {
+    ctx.beginPath(); ctx.moveTo(k * 3, 1.3);
+    for (let j = 1; j <= 4; j++) ctx.lineTo(k * 3 + Math.sin(t * 0.15 + j + k) * 1.2, 1.3 + j * 1.6);
+    ctx.lineTo(k * 3 + 1.2 * (k || 1), 7.6); ctx.stroke();
+  }
+  glow('#ffffff', 5); ctx.fillStyle = lifting ? '#ff4fd8' : '#ffffff';
+  ctx.beginPath(); ctx.arc(-1.8, -2.2, 0.9, 0, TAU); ctx.arc(1.8, -2.2, 0.9, 0, TAU); ctx.fill();
+  noGlow(); ctx.restore();
+}
+// RAVAGER (fast mutant): a jagged spinning shard-star that flickers red and amber
+function drawRavager(x, y, t) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(t * 0.12);
+  const c = (t >> 2) % 2 ? '#ff3b3b' : '#ffae00'; glow(c, 9);
+  const pts = []; for (let k = 0; k < 14; k++) { const r = k % 2 ? 2.5 : (k % 4 ? 6.5 : 5); const a = k / 14 * TAU; pts.push(Math.cos(a) * r, Math.sin(a) * r); }
+  poly(pts, c, 'rgba(90,10,10,0.7)', 0.8);
+  glow('#fff1a8', 6); ctx.fillStyle = '#fff1a8'; ctx.beginPath(); ctx.arc(0, 0, 1.4, 0, TAU); ctx.fill();
+  noGlow(); ctx.restore();
+}
+// SPORE RAY (mine layer): a flapping violet manta
+function drawSporeRay(x, y, t, dir) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(dir < 0 ? -1 : 1, 1);
+  const f = Math.sin(t * 0.18) * 3; glow('#c45cff', 8);
+  poly([6, 0, 1, -1.5, -2, -3 - f, -5, -1, -3, 0, -5, 1, -2, 3 + f, 1, 1.5], '#ff5ca8', 'rgba(110,30,150,0.75)', 0.8);
+  ctx.strokeStyle = '#c45cff'; ctx.lineWidth = 0.6; ctx.beginPath(); ctx.moveTo(-3, 0); ctx.lineTo(-9, Math.sin(t * 0.2) * 1.5); ctx.stroke();
+  glow('#ffd0ff', 4); ctx.fillStyle = '#ffd0ff'; ctx.fillRect(3, -0.5, 1.2, 1);
+  noGlow(); ctx.restore();
+}
+function drawSpore(x, y, t) {
+  const p = 1.6 + Math.sin(t * 0.25) * 0.5; glow('#ff6ad5', 6);
+  ctx.strokeStyle = (t >> 3) % 2 ? '#ff6ad5' : '#ffffff'; ctx.lineWidth = 0.6;
+  ctx.beginPath(); ctx.arc(x, y, p, 0, TAU); ctx.moveTo(x - 2.6, y); ctx.lineTo(x + 2.6, y); ctx.moveTo(x, y - 2.6); ctx.lineTo(x, y + 2.6); ctx.stroke(); noGlow();
+}
+// HIVE (pod): a golden honeycomb cluster that slowly turns
+function hexPts(cx, cy, r, rot) { const p = []; for (let k = 0; k < 6; k++) { const a = rot + k / 6 * TAU; p.push(cx + Math.cos(a) * r, cy + Math.sin(a) * r); } return p; }
+function drawHive(x, y, t) {
+  ctx.save(); ctx.translate(x, y); const rot = t * 0.02;
+  glow('#ffd23f', 8); poly(hexPts(0, 0, 7, rot), '#ffd23f', 'rgba(110,70,0,0.6)', 0.8);
+  const pu = 0.5 + 0.5 * Math.sin(t * 0.15);
+  for (let k = 0; k < 3; k++) { const a = rot + k / 3 * TAU + 0.5; poly(hexPts(Math.cos(a) * 3, Math.sin(a) * 3, 1.7, rot), '#ff9a1f', `rgba(255,${150 + pu * 90 | 0},40,${0.4 + pu * 0.5})`, 0.5); }
+  noGlow(); ctx.restore();
+}
+// STINGER (swarmer): a tiny amber dart
+function drawStinger(x, y, t, dir) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(dir < 0 ? -1 : 1, 1); glow('#ffef5a', 6);
+  poly([4, 0, -3, -2.6, -1.4, 0, -3, 2.6], '#ffef5a', 'rgba(120,80,0,0.7)', 0.7);
+  ctx.fillStyle = (t >> 2) % 2 ? '#ff9a1f' : '#ffffff'; ctx.fillRect(-4, -0.5, 1.5, 1);
+  noGlow(); ctx.restore();
+}
+// SHRIKE (baiter): a lime four-blade spinner with a hot core
+function drawShrike(x, y, t) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(t * 0.35); glow('#7dff3a', 9);
+  for (let k = 0; k < 4; k++) { ctx.rotate(TAU / 4); poly([0, -1.4, 7, -0.6, 4.5, 1.6, 0, 1.4], '#7dff3a', 'rgba(20,90,10,0.7)', 0.7); }
+  glow('#e4ffb0', 5); ctx.strokeStyle = '#e4ffb0'; ctx.lineWidth = 0.7; ctx.beginPath(); ctx.arc(0, 0, 2, 0, TAU); ctx.stroke();
+  noGlow(); ctx.restore();
+}
+// GLOWLING (colonist): a little helmeted settler with a lamp on its antenna
+function drawHuman(x, y, t, ph, state) {
+  ctx.save(); ctx.translate(x, y);
+  const step = state === 'walk' ? Math.sin(t * 0.2 + ph) * 1.2 : 0, wave = state !== 'walk' ? Math.sin(t * 0.5) * 1.5 : 0;
+  glow('#ffcf6e', 5); ctx.strokeStyle = '#ffcf6e'; ctx.lineWidth = 0.7;
+  ctx.beginPath(); ctx.moveTo(-0.6, -2.4); ctx.lineTo(-0.6 - step * 0.6, 0); ctx.moveTo(0.6, -2.4); ctx.lineTo(0.6 + step * 0.6, 0);
+  ctx.moveTo(-1.4, -4.5); ctx.lineTo(-2.6, -3 - wave); ctx.moveTo(1.4, -4.5); ctx.lineTo(2.6, -3 + wave); ctx.stroke();
+  ctx.fillStyle = '#ffcf6e'; ctx.beginPath(); ctx.ellipse(0, -3.8, 1.5, 1.9, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(40,20,60,0.9)'; ctx.strokeStyle = '#ffffff'; ctx.beginPath(); ctx.arc(0, -7.2, 1.8, 0, TAU); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#8ff7ff'; ctx.fillRect(-0.2, -7.8, 1.4, 0.9);
+  ctx.strokeStyle = '#ffcf6e'; ctx.beginPath(); ctx.moveTo(0, -9); ctx.lineTo(0.6, -10.6); ctx.stroke();
+  glow('#ff4fd8', 6); ctx.fillStyle = (t >> 4) % 2 ? '#ff4fd8' : '#ffb3f0'; ctx.beginPath(); ctx.arc(0.6, -10.9, 0.6, 0, TAU); ctx.fill();
+  noGlow(); ctx.restore();
+}
+function drawEnemy(e, x) {
+  if (e.mat > 0) {    // warp-in sparkle
+    const k = e.mat / 50; glow('#ffffff', 6); ctx.fillStyle = '#ffffff';
+    for (let i = 0; i < 8; i++) { const a = i / 8 * TAU + G.frame * 0.1; ctx.fillRect(x + Math.cos(a) * 16 * k - 0.5, e.y + Math.sin(a) * 16 * k - 0.5, 1, 1); }
+    noGlow(); return;
+  }
+  switch (e.kind) {
+    case 'jelly': drawJelly(x, e.y, e.t, e.state === 'lift');
+      if (e.state === 'lift' || e.state === 'descend') { ctx.strokeStyle = 'rgba(255,79,216,0.55)'; ctx.lineWidth = 0.5; ctx.setLineDash([1, 1.5]); ctx.beginPath(); ctx.moveTo(x, e.y + 2); ctx.lineTo(x, e.y + 11); ctx.stroke(); ctx.setLineDash([]); }
+      break;
+    case 'ravager': drawRavager(x, e.y, e.t); break;
+    case 'sporeray': drawSporeRay(x, e.y, e.t, e.vx); break;
+    case 'hive': drawHive(x, e.y, e.t); break;
+    case 'stinger': drawStinger(x, e.y, e.t, e.vx); break;
+    case 'shrike': drawShrike(x, e.y, e.t); break;
+  }
+}
+
+// ---------- render ----------
+function drawTerrain(w) {
+  if (w && !w.planet) return;
+  const pts = [];
+  for (let sx = -8; sx <= VW + 8; sx += 4) pts.push(sx, GROUND + 4 - terrainAt(G.camX + sx));
+  ctx.beginPath(); ctx.moveTo(pts[0], VH); for (let i = 0; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]); ctx.lineTo(VW + 8, VH); ctx.closePath();
+  const g = ctx.createLinearGradient(0, GROUND - 50, 0, VH); g.addColorStop(0, 'rgba(120,30,160,0.28)'); g.addColorStop(1, 'rgba(20,5,40,0.1)');
+  ctx.fillStyle = g; ctx.fill();
+  glow('#d05cff', 8); ctx.strokeStyle = '#d05cff'; ctx.lineWidth = 0.9;
+  ctx.beginPath(); ctx.moveTo(pts[0], pts[1]); for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]); ctx.stroke();
+  glow('#2ef2ff', 4); ctx.strokeStyle = 'rgba(46,242,255,0.45)'; ctx.lineWidth = 0.5; ctx.beginPath(); ctx.moveTo(0, GROUND + 5); ctx.lineTo(VW, GROUND + 5); ctx.stroke();
+  noGlow();
+}
+function drawScanner() {
+  const w = G.players.length ? W() : null;
+  ctx.fillStyle = 'rgba(5,8,25,0.95)'; ctx.fillRect(0, 0, VW, TOP - 1);
+  glow('#2ef2ff', 6); ctx.strokeStyle = '#2ef2ff'; ctx.lineWidth = 0.7;
+  ctx.beginPath(); ctx.moveTo(0, TOP - 1); ctx.lineTo(VW, TOP - 1); ctx.stroke();
+  ctx.strokeStyle = '#7a5cff'; ctx.strokeRect(SC_X - 1, SC_Y - 1, SC_W + 2, SC_H + 2); noGlow();
+  ctx.save(); ctx.beginPath(); ctx.rect(SC_X, SC_Y, SC_W, SC_H); ctx.clip();
+  // planet ridge on the scanner
+  if (!w || w.planet) {
+    ctx.strokeStyle = 'rgba(208,92,255,0.8)'; ctx.lineWidth = 0.5; ctx.beginPath();
+    for (let i = 0; i <= 64; i++) { const wx = viewCX() - WORLD / 2 + i * WORLD / 64; const p = scannerPos(wx + 0.01, GROUND + 4 - terrainAt(wx)); i ? ctx.lineTo(SC_X + i * SC_W / 64, p.y) : ctx.moveTo(SC_X, p.y); }
+    ctx.stroke();
+  }
+  // view brackets
+  const lx = scannerPos(G.camX, TOP).x, rx = lx + VW * SC_W / WORLD;
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 0.6; ctx.beginPath();
+  ctx.moveTo(lx + 2, SC_Y + 0.5); ctx.lineTo(lx, SC_Y + 0.5); ctx.lineTo(lx, SC_Y + 3); ctx.moveTo(lx, SC_Y + SC_H - 3); ctx.lineTo(lx, SC_Y + SC_H - 0.5); ctx.lineTo(lx + 2, SC_Y + SC_H - 0.5);
+  ctx.moveTo(rx - 2, SC_Y + 0.5); ctx.lineTo(rx, SC_Y + 0.5); ctx.lineTo(rx, SC_Y + 3); ctx.moveTo(rx, SC_Y + SC_H - 3); ctx.lineTo(rx, SC_Y + SC_H - 0.5); ctx.lineTo(rx - 2, SC_Y + SC_H - 0.5);
+  ctx.stroke();
+  if (w && G.state !== 'title') {
+    const blip = (x, y, c, sz = 1.4) => { const p = scannerPos(x, y); ctx.fillStyle = c; ctx.fillRect(p.x - sz / 2, p.y - sz / 2, sz, sz); };
+    for (const h of w.humans) blip(h.x, h.y - 4, (h.state === 'carried' && (G.frame >> 3) % 2) ? '#ff4fd8' : '#ffcf6e', 1.2);
+    const SCOL = { jelly: '#3dffb0', ravager: '#ff3b3b', sporeray: '#c45cff', hive: '#ffd23f', stinger: '#ffef5a', shrike: '#7dff3a' };
+    for (const e of w.enemies) if (e.mat <= 0) blip(e.x, e.y, SCOL[e.kind], e.kind === 'stinger' ? 1 : 1.6);
+    const s = G.ship; if (s && s.alive && !s.hyper) { const p = scannerPos(s.x, s.y); ctx.fillStyle = '#ffffff'; ctx.fillRect(p.x - 1.5, p.y - 0.6, 3, 1.2); ctx.fillStyle = '#2ef2ff'; ctx.fillRect(p.x + (s.face > 0 ? 1 : -2), p.y - 0.4, 1, 0.8); }
+  }
+  ctx.restore();
+  // scores / ships / bombs
+  const P = G.players;
+  const side = (p, x, al) => {
+    if (!p) return;
+    const act = p === cur() && G.state !== 'title';
+    text(pad2(p.score), x, 30, 8, act ? '#2ef2ff' : '#6aa6b8', al, act ? 6 : 0);
+    for (let i = 0; i < Math.min(p.ships - (act && G.state !== 'gameover' ? 1 : 0), 5); i++) { ctx.save(); const ix = al === 'left' ? x + 5 + i * 11 : x - 5 - i * 11; ctx.translate(ix, 9); ctx.scale(0.55, 0.55); drawShip(0, 0, 1, 0, false); ctx.restore(); }
+    for (let i = 0; i < Math.min(p.bombs, 6); i++) { const bx = al === 'left' ? x + 64 : x - 64, by = 6 + i * 3.3; glow('#ff4fd8', 4); ctx.fillStyle = '#ff4fd8'; ctx.fillRect(bx - 2, by, 4, 1.8); noGlow(); }
+  };
+  if (P.length) { side(P[0], 4, 'left'); side(P[1], VW - 4, 'right'); }
+  else { text('HI ' + hi, 4, 30, 8, '#ff4fd8', 'left'); }
+  if (P.length) text('HI ' + hi, VW - 4, P[1] ? 38 : 30, P[1] ? 5 : 7, '#ff4fd8', 'right', 3);
+}
+function drawWorld() {
+  const w = G.players.length ? W() : null, s = G.ship;
+  // backdrop
+  const g = ctx.createLinearGradient(0, TOP, 0, VH); g.addColorStop(0, '#04020f'); g.addColorStop(0.7, '#0b0627'); g.addColorStop(1, '#1a0833');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, VW, VH);
+  for (const st of G.stars) {
+    const x = ((st.x - G.camX * 0.35) % 640 + 640) % 640 - 160; if (x < 0 || x > VW) continue;
+    ctx.globalAlpha = 0.45 + 0.55 * Math.abs(Math.sin(G.frame * 0.02 + st.ph)); ctx.fillStyle = st.c; ctx.fillRect(x, st.y, st.s, st.s);
+  }
+  ctx.globalAlpha = 1;
+  if (w && w.restored > 0 && (G.frame >> 3) % 2) text('THE PLANET IS RESTORED', VW / 2, 120, 9, '#3dffb0');
+  drawTerrain(w);
+  if (!w) return;
+  for (const d of w.debris) { const x = screenX(d.x); if (x < -4 || x > VW + 4) continue; glow('#d05cff', 5); ctx.fillStyle = (d.life >> 2) % 2 ? '#d05cff' : '#ffb36b'; ctx.fillRect(x - 1, d.y - 1, 2, 2); }
+  noGlow();
+  for (const h of w.humans) { const x = screenX(h.x); if (x < -8 || x > VW + 8) continue; drawHuman(x, h.y, G.frame, h.ph, h.state); }
+  for (const m of w.mines) { const x = screenX(m.x); if (x < -4 || x > VW + 4) continue; drawSpore(x, m.y, m.t); }
+  for (const e of w.enemies) { const x = screenX(e.x); if (x < -12 || x > VW + 12) continue; drawEnemy(e, x); }
+  for (const b of w.shots) { const x = screenX(b.x); if (x < -3 || x > VW + 3) continue; glow('#ff9ff3', 6); ctx.fillStyle = (G.frame >> 1) % 2 ? '#ffffff' : '#ff9ff3'; ctx.fillRect(x - 1, b.y - 1, 2, 2); }
+  noGlow();
+  // lasers: a white-hot head fading to violet
+  for (const L of G.lasers) {
+    const a = screenX(L.x0), b = a + wdx(L.x1, L.x0);
+    const lg = ctx.createLinearGradient(a, 0, b, 0); lg.addColorStop(0, 'rgba(122,92,255,0)'); lg.addColorStop(0.6, '#ff4fd8'); lg.addColorStop(1, '#ffffff');
+    glow('#2ef2ff', 6); ctx.strokeStyle = lg; ctx.lineWidth = 1.1; ctx.beginPath(); ctx.moveTo(a, L.y); ctx.lineTo(b, L.y); ctx.stroke();
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(b - 1, L.y - 0.9, 2, 1.8);
+  }
+  noGlow();
+  if (s && s.alive && !s.hyper && G.state !== 'title' && G.state !== 'gameover') {
+    const blink = s.hyperCheck > 0 ? 0.5 + 0.5 * Math.sin(G.frame) : 1;
+    drawShip(s.sx, s.y, s.face, G.frame, s.thrusting && G.state === 'play', blink);
+  }
+  for (const f of G.fx) { const x = screenX(f.x); if (x < -4 || x > VW + 4) continue; ctx.globalAlpha = clamp(f.life / 30, 0, 1); glow(f.col, 4); ctx.fillStyle = f.col; ctx.fillRect(x - f.sz / 2, f.y - f.sz / 2, f.sz, f.sz); }
+  ctx.globalAlpha = 1; noGlow();
+  for (const q of G.pops) {
+    if (q.big) { text(q.s, VW / 2, 100, 9, '#ffd23f', 'center', 8); continue; }
+    const x = screenX(q.x); if (x < -20 || x > VW + 20) continue; ctx.globalAlpha = clamp(q.t / 30, 0, 1); text(q.s, x, q.y, 5.5, '#ffffff', 'center', 4); ctx.globalAlpha = 1;
+  }
+}
+const ROSTER = [
+  ['jelly', 'JELLYHOOK', 150, 'snatches colonists'], ['ravager', 'RAVAGER', 150, 'what a jellyhook becomes'], ['sporeray', 'SPORE RAY', 250, 'sows spore mines'],
+  ['hive', 'HIVE', 1000, 'bursts into stingers'], ['stinger', 'STINGER', 150, 'swarms you'], ['shrike', 'SHRIKE', 200, 'hunts stragglers'],
+];
+function drawTitle() {
+  ctx.fillStyle = 'rgba(2,2,12,0.55)'; ctx.fillRect(0, TOP, VW, VH - TOP);
+  const t = G.stateT;
+  text('NOVA RANGER', VW / 2, 60, 22, '#2ef2ff', 'center', 14, 900);
+  text('NOVA RANGER', VW / 2, 60, 22, 'rgba(255,79,216,' + (0.25 + 0.2 * Math.sin(t * 0.05)) + ')', 'center', 0, 900);
+  text('GUARD THE GLOWLINGS OF THE PLANET VESPER', VW / 2, 77, 6, '#ffcf6e', 'center', 4);
+  drawShip(VW / 2 - 52, 92, 1, t, true); drawHuman(VW / 2 + 50, 97, t, 0, 'walk');
+  text('HALO SKIFF', VW / 2 - 52, 101, 4.5, '#2ef2ff', 'center', 2); text('GLOWLING', VW / 2 + 50, 101, 4.5, '#ffcf6e', 'center', 2);
+  ROSTER.forEach((r, i) => {
+    const col = i % 2, row = Math.floor(i / 2), x = 30 + col * 150, y = 116 + row * 17;
+    drawEnemy({ kind: r[0], mat: 0, t: t + i * 20, y, vx: 1, state: 'seek' }, x);
+    text(r[1], x + 12, y - 2.5, 5.5, '#ffffff', 'left', 3); text(r[2] + ' PTS  ' + r[3], x + 12, y + 3.5, 4.2, '#9fb7ff', 'left', 0, 500);
+  });
+  const lines = ctrlMode === 'arcade'
+    ? ['ARCADE CONTROLS:  \u2191\u2193 / W S CLIMB-DIVE   \u2192 / D THRUST   \u2190 / A REVERSE']
+    : ['SIMPLE CONTROLS:  \u2191\u2193 / W S CLIMB-DIVE   \u2190\u2192 / A D FLY THAT WAY'];
+  lines.push('SPACE / J FIRE    SHIFT / K NOVA BOMB    H / ENTER HYPERSPACE', 'P / ESC PAUSE    M MUTE    T SWITCH ARCADE / SIMPLE CONTROLS');
+  lines.forEach((l, i) => text(l, VW / 2, 172 + i * 8, 4.6, i ? '#b49bff' : '#3dffb0', 'center', 2, 600));
+  if ((t >> 5) % 2 === 0) text('PRESS 1 OR 2 PLAYERS', VW / 2, 204, 9, '#ffd23f', 'center', 8);
+  text('CATCH A FALLING GLOWLING 500 \u2022 SET IT DOWN 500 \u2022 SAFE FALL 250', VW / 2, 218, 4.4, '#ffcf6e', 'center', 2, 500);
+  text('BONUS SHIP AND NOVA BOMB EVERY 10,000', VW / 2, 226, 4.4, '#ffcf6e', 'center', 2, 500);
+}
+function render() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(scale, 0, 0, scale, offX, offY);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, VW, VH); ctx.clip();
+  drawWorld();
+  drawScanner();
+  if (G.state === 'title') drawTitle();
+  else if (G.state === 'ready' && G.banner) { text(G.banner.l1, VW / 2, 110, 11, '#2ef2ff', 'center', 10); text(G.banner.l2, VW / 2, 128, 8, '#ffd23f'); }
+  else if (G.state === 'wavedone' && G.bonus) {
+    const b = G.bonus;
+    ctx.fillStyle = 'rgba(2,2,12,0.6)'; ctx.fillRect(40, 80, VW - 80, 90);
+    text('ATTACK WAVE ' + b.wave, VW / 2, 96, 10, '#2ef2ff', 'center', 8); text('COMPLETED', VW / 2, 110, 8, '#2ef2ff');
+    text('BONUS X ' + b.per, VW / 2, 126, 8, '#ffd23f');
+    for (let i = 0; i < b.shown; i++) drawHuman(VW / 2 - (b.n - 1) * 7 + i * 14, 155, G.frame, i, 'walk');
+    if (!b.n && G.stateT > 70) text('NO GLOWLINGS LEFT', VW / 2, 150, 6, '#ff3b3b');
+  } else if (G.state === 'gameover') {
+    ctx.fillStyle = 'rgba(2,2,12,0.55)'; ctx.fillRect(0, TOP, VW, VH - TOP);
+    text('GAME OVER', VW / 2, 105, 18, '#ff4fd8', 'center', 12, 900);
+    G.players.forEach((p, i) => text((G.nP === 2 ? 'PLAYER ' + p.n + '  ' : 'SCORE  ') + p.score + '   WAVE ' + p.wave, VW / 2, 128 + i * 11, 7, '#2ef2ff'));
+    if (G.newHi) text('NEW HIGH SCORE ' + hi, VW / 2, 156, 8, '#ffd23f', 'center', 8);
+    if (G.stateT > 120 && (G.stateT >> 5) % 2 === 0) text('PRESS ENTER', VW / 2, 180, 7, '#b49bff');
+  }
+  if (G.flash > 0) { ctx.globalAlpha = Math.min(0.75, G.flash / 18); ctx.fillStyle = G.flashCol; ctx.fillRect(0, TOP, VW, VH - TOP); ctx.globalAlpha = 1; }
+  if (G.paused) {
+    ctx.fillStyle = 'rgba(2,2,12,0.6)'; ctx.fillRect(0, TOP, VW, VH - TOP);
+    text('PAUSED', VW / 2, 110, 16, '#2ef2ff', 'center', 12, 900);
+    text('P / ESC / ENTER / CLICK TO RESUME', VW / 2, 132, 6, '#ffd23f');
+    text('T: ' + (ctrlMode === 'arcade' ? 'ARCADE (\u2192 THRUST, \u2190 REVERSE)' : 'SIMPLE (\u2190\u2192 FLY THAT WAY)') + '   M: ' + (Snd.muted ? 'SOUND OFF' : 'SOUND ON'), VW / 2, 146, 5, '#b49bff');
+  }
+  ctx.restore();
+}
+
+// ---------- main loop (fixed 60 Hz simulation like the arcade's frame rate) ----------
+let last = performance.now(), acc = 0, fpsN = 0, fpsT = performance.now();
+function loop(now) {
+  acc += Math.min(now - last, 100); last = now;
+  try {
+    pollPads();
+    while (acc >= STEP_MS) { step(); acc -= STEP_MS; }
+    render();
+  } catch (err) { console.error(err); acc = 0; }
+  fpsN++; if (now - fpsT >= 1000) { G.fps = Math.round(fpsN * 1000 / (now - fpsT)); fpsN = 0; fpsT = now; }
+  requestAnimationFrame(loop);
+}
+toTitle(); cv.focus();
+requestAnimationFrame(loop);
+window.NR = { G, step, render, keys, Snd, newGame, toTitle, startWave, makeEnemy, killEnemy, killShip, afterDeath, addScore, smartBomb, hyperspace, fireLaser,
+  scannerPos, wdx, wrapX, terrainAt, waveDone, checkPlanet, setPaused, onKeyPress, W, cur, viewCX, onScreen, CONST: { DRAG, THRUST, VMAX, WORLD, GROUND, TOP } };
+</script>
+</body>
+</html>

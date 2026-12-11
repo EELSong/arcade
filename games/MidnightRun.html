@@ -1,0 +1,1236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>MIDNIGHT RUN — Neon Night Racer</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;outline:none;touch-action:none;-webkit-user-select:none;user-select:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  MIDNIGHT RUN — a neon tribute to Atari's 1976 Night Driver.
+//  Rules follow the Operation, Maintenance and Service Manual
+//  (Atari, 1976/78), MAME's nitedrvr.cpp / nitedrvr_a.cpp,
+//  Wikipedia "Night Driver (video game)", and the KLOV / Museum
+//  of the Game entry. Default operator settings: 100-second game,
+//  bonus time equal to game time at a score of 350, normal (not
+//  reversed) tracks, "hard-to-get" bonus off. Score is distance
+//  traveled, shown as 3 digits and wrapping at 1000 (KLOV).
+//  Novice / Pro / Expert tracks are original layouts written to
+//  match the manual's difficulty order; exact ROM courses are not
+//  used. All art and sound are original and synthesized here.
+//  No ROMs, samples or network assets.
+// ============================================================
+const VW = 1280, VH = 720, TAU = Math.PI * 2, HZ = 60, STEP_MS = 1000 / HZ, DT = 1 / HZ;
+const FONT = '"SF Mono","Menlo","Monaco","Consolas","Courier New",monospace';
+const HI_KEY = t => 'midnightrun-hi-' + t, SPD_KEY = t => 'midnightrun-spd-' + t;
+const MUTE_KEY = 'midnightrun-mute', CFG_KEY = 'midnightrun-cfg';
+
+const HORIZON = 268, FOCAL = 500, CAM_H = 0.84;
+const POST_SPACING = 8, DRAW_DIST = 160, NEAR = 2.0;
+const CURVE_K = 0.058;
+const CAR_HALF = 0.36, VMAX = 82;
+const CRASH_T = 0.85, TOW_T = 3.0;
+const BONUS_AT = 350, SCORE_WRAP = 1000, HARD_PPT = 0.70;
+const TIMES = [50, 75, 100, 125];
+const TRACK_IDS = ['novice', 'pro', 'expert'];
+const TRACK_LABEL = { novice: 'NOVICE', pro: 'PRO', expert: 'EXPERT' };
+
+// Gear table is an approximation: the manual says start in first and
+// the car "accelerates nicely"; anything but first is sluggish from a
+// stop; higher gears raise top speed. Exact ratios were not published.
+const GEARS = [
+  { name: '1', vmax: 0.30, acc: 46, drag: 22 },
+  { name: '2', vmax: 0.52, acc: 28, drag: 16 },
+  { name: '3', vmax: 0.76, acc: 16, drag: 12 },
+  { name: '4', vmax: 1.00, acc: 10, drag: 9 }
+];
+const COAST = 11;
+// Points per road-unit at 1.0 multiplier. At Expert (1.45) and top
+// speed this is about 5.2 pts/s, so 350 lands in ~67 s of clean driving.
+const PPT = 0.044;
+const MULT = { novice: 1.0, pro: 1.22, expert: 1.45 };
+const BASE_W = { novice: 2.62, pro: 2.18, expert: 1.86 };
+
+// Segments: [length, curve] with curve in heading-radians per unit.
+// Net curve of each loop is ~0. Built so Pro is tighter than Novice
+// and Expert tighter than Pro (manual 1.2 / flyer).
+const TRACK_SEGS = {
+  novice: [
+    [90, 0], [70, 0.28], [50, 0], [80, -0.24], [60, 0], [55, 0.36],
+    [45, 0], [75, -0.30], [70, 0], [40, 0.22], [40, -0.22], [85, 0],
+    [60, 0.32], [50, 0], [70, -0.26], [55, 0], [45, 0.20], [80, 0]
+  ],
+  pro: [
+    [50, 0], [40, 0.48], [28, 0], [36, -0.55], [24, 0], [44, 0.62],
+    [30, -0.18], [38, -0.50], [22, 0], [48, 0.42], [20, 0.70], [26, 0],
+    [40, -0.58], [30, 0], [34, 0.36], [34, -0.36], [28, 0], [46, 0.64],
+    [24, 0], [42, -0.60], [36, 0], [30, 0.44], [50, 0]
+  ],
+  expert: [
+    [32, 0], [24, 0.78], [16, 0], [22, -0.86], [14, 0.20], [20, 0.92],
+    [12, 0], [18, -0.70], [18, -0.95], [14, 0], [22, 0.88], [10, 0],
+    [16, -0.55], [16, 0.55], [16, -0.80], [14, 0.96], [12, 0],
+    [20, -0.90], [12, 0.40], [18, 0.85], [14, 0], [16, -0.72],
+    [16, 0.72], [20, -1.02], [14, 0], [24, 0.68], [18, 0], [20, -0.78],
+    [28, 0]
+  ]
+};
+
+function buildTrack(id) {
+  const segs = TRACK_SEGS[id];
+  let len = 0;
+  const parts = [];
+  for (const [L, c] of segs) {
+    parts.push({ s0: len, s1: len + L, curve: c, L });
+    len += L;
+  }
+  return { id, name: TRACK_LABEL[id], width: BASE_W[id], mult: MULT[id], len, parts };
+}
+const TRACKS = {};
+TRACK_IDS.forEach(id => { TRACKS[id] = buildTrack(id); });
+
+function curveAt(tr, s, reverse) {
+  let u = s % tr.len; if (u < 0) u += tr.len;
+  let c = tr.parts[tr.parts.length - 1].curve;
+  for (let i = 0; i < tr.parts.length; i++) {
+    const p = tr.parts[i];
+    if (u < p.s1) { c = p.curve; break; }
+  }
+  return (reverse ? -c : c) * CURVE_K;
+}
+
+// Width and curve scale as the run goes on (KLOV / Wikipedia: the road
+// becomes narrower and more winding). Exact schedule unpublished.
+function progress(s) { return clamp(s / 2200, 0, 1); }
+function widthAt(tr, s) { return tr.width * (1 - 0.16 * progress(s)); }
+function curveScale(s) { return 1 + 0.28 * progress(s); }
+
+const COL = {
+  bg0: '#02040c', bg1: '#0c0718', horizon: '#3a1560', haze: '#1a2a4a',
+  post: '#9cf6ff', postFar: '#c86bff', postCore: '#ffffff',
+  road: '#0a1018', roadEdge: '#3ee7ff', center: '#ffe46a',
+  hood: '#0b0d14', hoodHi: '#1a2230', neon: '#3ee7ff', neon2: '#ff4ad2',
+  amber: '#ffc44d', red: '#ff3d6e', text: '#d6fbff', dim: '#6a8a96',
+  flash: '#ffffff', star: '#c8e4ff'
+};
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * dpr);
+  cv.height = Math.floor(innerHeight * dpr);
+  scale = Math.min(cv.width / VW, cv.height / VH);
+  offX = (cv.width - VW * scale) / 2;
+  offY = (cv.height - VH * scale) / 2;
+}
+addEventListener('resize', resize);
+
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const wrap = (s, L) => { let u = s % L; return u < 0 ? u + L : u; };
+const pad3 = n => String(Math.max(0, Math.floor(n)) % SCORE_WRAP).padStart(3, '0');
+const padN = (n, w) => String(Math.max(0, Math.floor(n))).padStart(w, '0');
+
+function loadHi() {
+  const out = {};
+  for (const t of TRACK_IDS) {
+    let sc = 0, sp = 0;
+    try { sc = parseInt(localStorage.getItem(HI_KEY(t)) || '0', 10) || 0; } catch (e) { /* ignore */ }
+    try { sp = parseInt(localStorage.getItem(SPD_KEY(t)) || '0', 10) || 0; } catch (e) { /* ignore */ }
+    out[t] = { score: sc, spd: sp };
+  }
+  return out;
+}
+function saveHi(t, score, spd) {
+  const h = G.hi[t];
+  if (score > h.score) { h.score = score; try { localStorage.setItem(HI_KEY(t), String(score)); } catch (e) { /* ignore */ } }
+  if (spd > h.spd) { h.spd = spd; try { localStorage.setItem(SPD_KEY(t), String(spd)); } catch (e) { /* ignore */ } }
+}
+function loadCfg() {
+  let c = {};
+  try { c = JSON.parse(localStorage.getItem(CFG_KEY) || '{}') || {}; } catch (e) { c = {}; }
+  return {
+    timeSet: TIMES.includes(c.timeSet) ? c.timeSet : 100,
+    auto: !!c.auto,
+    retro: !!c.retro,
+    reverse: !!c.reverse,
+    bonus: c.bonus === 'off' || c.bonus === 'hard' ? c.bonus : 'on',
+    players: c.players === 2 ? 2 : 1,
+    track: TRACK_IDS.includes(c.track) ? c.track : 'novice'
+  };
+}
+function saveCfg() {
+  try {
+    localStorage.setItem(CFG_KEY, JSON.stringify({
+      timeSet: G.timeSet, auto: G.auto, retro: G.retro, reverse: G.reverse,
+      bonus: G.bonus, players: G.players, track: G.track
+    }));
+  } catch (e) { /* ignore */ }
+}
+
+const STARS = Array.from({ length: 90 }, () => ({
+  x: Math.random() * VW,
+  y: Math.random() * (HORIZON - 8),
+  a: 0.25 + Math.random() * 0.75,
+  p: 0.3 + Math.random() * 0.7
+}));
+// ---------- sound (Web Audio, synthesized; no samples) ----------
+// Motor, bang and skid follow the roles of the discrete circuit in
+// MAME nitedrvr_a.cpp (VCO motor with /6 /4 /3 squares, LFSR bang,
+// skid screech) without copying that netlist.
+const Snd = {
+  ctx: null, master: null, muted: false,
+  mot: null, skidN: null,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended' && !G.paused && !document.hidden) this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      const c = this.ctx = new AC();
+      this.master = c.createGain();
+      this.master.gain.value = this.muted ? 0 : 0.55;
+      this.master.connect(c.destination);
+      const len = c.sampleRate * 2, b = c.createBuffer(1, len, c.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      // Motor: three square waves in a /6 /4 /3 relationship, lowpassed
+      const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 900; lp.Q.value = 0.7;
+      const g = c.createGain(); g.gain.value = 0;
+      const osc = [];
+      for (let i = 0; i < 3; i++) {
+        const o = c.createOscillator(); o.type = 'square';
+        const og = c.createGain(); og.gain.value = 0.33;
+        o.connect(og); og.connect(lp); o.start();
+        osc.push({ o, g: og });
+      }
+      lp.connect(g); g.connect(this.master);
+      this.mot = { osc, lp, g, f: 40, on: false };
+      // Skid: bandpassed noise whose rate follows a VCO-ish range
+      const ns = c.createBufferSource(); ns.buffer = b; ns.loop = true;
+      const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 780; bp.Q.value = 4;
+      const sg = c.createGain(); sg.gain.value = 0;
+      ns.connect(bp); bp.connect(sg); sg.connect(this.master); ns.start();
+      this.skidN = { bp, g: sg };
+    } catch (e) { this.ctx = null; }
+  },
+  setMuted(m) {
+    this.muted = !!m;
+    try { localStorage.setItem(MUTE_KEY, m ? '1' : '0'); } catch (e) { /* ignore */ }
+    if (this.master && this.ctx) this.master.gain.setTargetAtTime(m ? 0 : 0.55, this.ctx.currentTime, 0.02);
+  },
+  suspend() { if (this.ctx && this.ctx.state === 'running') this.ctx.suspend(); },
+  resume() { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
+  silence() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    if (this.mot) this.mot.g.gain.setTargetAtTime(0, t, 0.04);
+    if (this.skidN) this.skidN.g.gain.setTargetAtTime(0, t, 0.03);
+  },
+  tone(type, f0, f1, dur, vol, delay) {
+    const c = this.ctx; if (!c) return;
+    const t = c.currentTime + (delay || 0);
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.03);
+  },
+  burst(dur, vol, f0, f1, q, delay) {
+    const c = this.ctx; if (!c || !this.skidN) return;
+    const t = c.currentTime + (delay || 0);
+    const src = c.createBufferSource();
+    const len = c.sampleRate * 2, b = c.createBuffer(1, len, c.sampleRate), d = b.getChannelData(0);
+    // reuse a short local noise if we don't keep a shared buffer on Snd
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    src.buffer = b;
+    const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f0; bp.Q.value = q || 0.7;
+    if (f1 && f1 !== f0) bp.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(bp); bp.connect(g); g.connect(this.master);
+    src.start(t); src.stop(t + dur + 0.05);
+  },
+  shift() { this.tone('square', 180, 90, 0.06, 0.12); this.tone('square', 320, 160, 0.05, 0.06, 0.02); },
+  bonus() {
+    this.tone('square', 520, 520, 0.09, 0.12);
+    this.tone('square', 780, 780, 0.10, 0.10, 0.09);
+    this.tone('square', 1040, 1040, 0.16, 0.12, 0.18);
+  },
+  crash() {
+    this.burst(0.55, 0.7, 200, 80, 0.6);
+    this.burst(0.4, 0.35, 600, 120, 0.8, 0.02);
+    this.tone('sawtooth', 140, 40, 0.45, 0.18);
+  },
+  tick() { this.tone('square', 880, 880, 0.04, 0.06); },
+  update(car, playing) {
+    if (!this.ctx || !this.mot) return;
+    const t = this.ctx.currentTime;
+    const moving = playing && car && !G.paused && G.crashT <= 0 && G.towT <= 0;
+    const spd = moving ? car.speed / VMAX : (G.mode === 'title' ? 0.22 : 0);
+    const gear = moving ? car.gear : 1;
+    const gdef = GEARS[gear - 1];
+    const rpm = moving ? clamp(car.speed / (gdef.vmax * VMAX), 0.08, 1.15) : 0.12;
+    // 27–382 Hz VCO range described in nitedrvr_a.cpp, then /6 /4 /3
+    const base = 27 + rpm * 355;
+    const fs = [base / 6, base / 4, base / 3];
+    this.mot.osc.forEach((o, i) => { o.o.frequency.setTargetAtTime(Math.max(18, fs[i]), t, 0.04); });
+    const vol = moving ? (0.08 + spd * 0.22 + (car.throttle ? 0.08 : 0)) : (G.mode === 'title' && !G.paused ? 0.05 : 0);
+    this.mot.g.gain.setTargetAtTime(this.muted ? 0 : vol, t, 0.05);
+    const sk = moving && car.skid > 0.15 ? clamp(car.skid, 0, 1) * 0.22 : 0;
+    this.skidN.g.gain.setTargetAtTime(this.muted ? 0 : sk, t, 0.04);
+    if (sk) this.skidN.bp.frequency.setTargetAtTime(640 + car.skid * 280, t, 0.05);
+  }
+};
+try { if (localStorage.getItem(MUTE_KEY) === '1') Snd.muted = true; } catch (e) { /* ignore */ }
+// ---------- game state and simulation ----------
+const MENU = [
+  { id: 'track', label: 'TRACK' },
+  { id: 'time', label: 'TIME' },
+  { id: 'trans', label: 'TRANS' },
+  { id: 'bonus', label: 'BONUS' },
+  { id: 'set', label: 'TURNS' },
+  { id: 'look', label: 'LOOK' },
+  { id: 'players', label: 'PLAYERS' }
+];
+
+const cfg0 = loadCfg();
+const G = {
+  mode: 'title', paused: false, fps: 60,
+  track: cfg0.track, timeSet: cfg0.timeSet, auto: cfg0.auto, retro: cfg0.retro,
+  reverse: cfg0.reverse, bonus: cfg0.bonus, players: cfg0.players,
+  menu: 0, curP: 0, scores: [0, 0], topSpeeds: [0, 0],
+  time: 0, score: 0, dist: 0, topSpeed: 0, nextBonus: BONUS_AT, bonuses: 0,
+  s: 0, lat: 0, speed: 0, steer: 0, gear: 1, throttle: 0, skid: 0,
+  crashT: 0, towT: 0, flash: 0, overT: 0, tickWarn: -1,
+  hi: loadHi(),
+  attract: { s: 20, lat: 0, speed: VMAX * 0.42, steer: 0, gear: 3 },
+  mouseSteer: 0, mouseActive: false,
+  padSteer: 0, padGas: 0, padEdges: [],
+  shiftCool: 0, invuln: false
+};
+
+function tr() { return TRACKS[G.track]; }
+
+function dispSpeed(v) { return Math.round((v / VMAX) * 120); }
+
+function resetCar(s) {
+  G.s = s || 0; G.lat = 0; G.speed = 0; G.steer = 0; G.gear = 1;
+  G.throttle = 0; G.skid = 0; G.crashT = 0; G.towT = 0; G.flash = 0;
+  G.mouseSteer = 0;
+}
+
+function startGame(fromTitle) {
+  if (fromTitle) { G.curP = 0; G.scores = [0, 0]; G.topSpeeds = [0, 0]; }
+  G.mode = 'play'; G.paused = false; G.overT = 0;
+  G.score = 0; G.dist = 0; G.topSpeed = 0; G.nextBonus = BONUS_AT; G.bonuses = 0;
+  G.time = G.timeSet; G.tickWarn = -1;
+  resetCar(0);
+  G.invuln = false;
+  Snd.init();
+}
+
+function toTitle() {
+  G.mode = 'title'; G.paused = false; G.overT = 0;
+  G.crashT = 0; G.towT = 0; G.flash = 0;
+}
+
+function endRun() {
+  G.scores[G.curP] = G.score;
+  G.topSpeeds[G.curP] = G.topSpeed;
+  saveHi(G.track, G.score, G.topSpeed);
+  if (G.players === 2 && G.curP === 0) {
+    G.curP = 1;
+    G.mode = 'between';
+    G.overT = 0;
+    resetCar(0);
+    return;
+  }
+  G.mode = 'over'; G.overT = 0;
+}
+
+function beginP2() { startGame(false); }
+
+function awardBonus() {
+  if (G.bonus === 'off') return;
+  G.time += G.timeSet;
+  G.bonuses++;
+  G.nextBonus += SCORE_WRAP;
+  Snd.bonus();
+}
+
+function addScore(ds) {
+  const hard = G.bonus === 'hard' ? HARD_PPT : 1;
+  const pts = ds * PPT * tr().mult * hard;
+  const prev = G.score;
+  G.score += pts;
+  G.dist += ds;
+  if (G.bonus !== 'off') {
+    while (G.score >= G.nextBonus) awardBonus();
+  }
+  return G.score - prev;
+}
+
+function rpmOf(speed, gear) {
+  const vmax = GEARS[gear - 1].vmax * VMAX;
+  return clamp(speed / Math.max(8, vmax), 0, 1.2);
+}
+
+function autoShift() {
+  if (G.shiftCool > 0) return;
+  const r = rpmOf(G.speed, G.gear);
+  if (r > 0.88 && G.gear < 4) setGear(G.gear + 1);
+  else if (r < 0.28 && G.gear > 1 && G.speed > 1) setGear(G.gear - 1);
+}
+
+function setGear(n) {
+  const g = clamp(n | 0, 1, 4);
+  if (g === G.gear) return;
+  G.gear = g; G.shiftCool = 0.18;
+  Snd.shift();
+}
+
+function crash() {
+  if (G.crashT > 0 || G.towT > 0) return;
+  G.crashT = CRASH_T; G.flash = 1; G.speed = 0; G.skid = 0; G.throttle = 0;
+  Snd.crash();
+}
+
+function tow() {
+  if (G.towT > 0) return;
+  G.towT = TOW_T; G.crashT = 0; G.flash = 0.6; G.speed = 0; G.skid = 0; G.throttle = 0;
+  Snd.crash();
+}
+
+function recover() {
+  G.lat = 0; G.steer = 0; G.speed = 0; G.mouseSteer = 0; G.skid = 0;
+}
+
+// Input is collected in part5 and passed as { steer, gas, shiftUp, shiftDown, gear }.
+function stepCar(inp, dt, ai) {
+  const track = tr();
+  const playing = !ai && G.mode === 'play';
+  if (!ai && (G.crashT > 0 || G.towT > 0)) {
+    if (G.crashT > 0) {
+      G.crashT -= dt;
+      G.flash = (G.crashT / CRASH_T);
+      if (G.crashT <= 0) { G.crashT = 0; G.flash = 0; recover(); }
+    }
+    if (G.towT > 0) {
+      G.towT -= dt;
+      G.flash = Math.max(0, (G.towT - (TOW_T - 0.4)) / 0.4);
+      if (G.towT <= 0) { G.towT = 0; G.flash = 0; recover(); }
+    }
+    return;
+  }
+
+  // Steering: analog target in [-1, 1], eased to feel like a wheel
+  const target = clamp(inp.steer, -1, 1);
+  const rate = Math.abs(target) > 0.05 ? 3.2 : 4.0;
+  G.steer += (target - G.steer) * Math.min(1, rate * dt);
+  if (Math.abs(G.steer) < 0.002) G.steer = 0;
+
+  if (playing) {
+    if (inp.gear) setGear(inp.gear);
+    else {
+      if (inp.shiftUp) setGear(G.gear + 1);
+      if (inp.shiftDown) setGear(G.gear - 1);
+    }
+    if (G.auto) autoShift();
+  }
+  if (G.shiftCool > 0) G.shiftCool -= dt;
+
+  const gd = GEARS[G.gear - 1];
+  const ratio = G.speed / (gd.vmax * VMAX);
+  G.throttle = inp.gas ? 1 : 0;
+  let acc = 0;
+  if (inp.gas) {
+    let torque = 1;
+    if (ratio < 0.12) torque = 0.22 + (ratio / 0.12) * 0.78;          // lugging in a tall gear
+    else if (ratio > 0.92) torque = Math.max(0, 1 - (ratio - 0.92) / 0.14);
+    acc = gd.acc * torque;
+  } else {
+    acc = -(COAST + gd.drag * 0.35);
+  }
+  G.speed = clamp(G.speed + acc * dt, 0, VMAX * 1.02);
+  if (ratio > 1.02 && inp.gas) G.speed = gd.vmax * VMAX;               // limiter
+
+  const cs = curveScale(G.s);
+  const curve = curveAt(track, G.s, G.reverse) * cs;
+  // Positive curve = right-hand bend. Going straight in world space
+  // drifts you to the left of the road, so lat decreases.
+  // STEER_K is path curvature at full lock; sized so you can still
+  // catch Expert corners but will oversteer if you yank the wheel.
+  const STEER_K = 0.10;
+  const yaw = G.steer * STEER_K - curve;
+  const latVel = yaw * G.speed;
+  const gForce = Math.abs(yaw) * (G.speed / VMAX) / 0.12;
+  G.skid = gForce > 1 ? clamp((gForce - 1) / 0.8, 0, 1) : 0;
+  const grip = 1 - G.skid * 0.28;
+  G.lat += latVel * grip * dt;
+  G.s += G.speed * dt;
+
+  if (playing) {
+    addScore(G.speed * dt);
+    const ds = dispSpeed(G.speed);
+    if (ds > G.topSpeed) G.topSpeed = ds;
+  }
+
+  if (playing && !G.invuln) {
+    const half = widthAt(track, G.s) * 0.5;
+    const limit = half - CAR_HALF;
+    if (Math.abs(G.lat) > limit) {
+      // Large overshoot or high-speed exit = off the roadway (tow);
+      // otherwise a pylon strike (flash crash). Manual 3.3.3.
+      const over = Math.abs(G.lat) - limit;
+      if (over > 0.22 || (G.speed > VMAX * 0.78 && G.skid > 0.55)) tow();
+      else { G.lat = Math.sign(G.lat) * limit; crash(); }
+    }
+  }
+}
+
+function aiInput() {
+  const track = tr();
+  const look = 22;
+  let future = 0, z = 0;
+  while (z < look) {
+    future += curveAt(track, G.attract.s + z, G.reverse) * curveScale(G.attract.s) * 3;
+    z += 3;
+  }
+  const want = clamp(-G.attract.lat * 0.85 - future * 0.55, -1, 1);
+  return { steer: want, gas: 1, shiftUp: false, shiftDown: false, gear: 0 };
+}
+
+function stepAttract(dt) {
+  // Borrow the car state briefly so the same integrator drives the demo.
+  const save = { s: G.s, lat: G.lat, speed: G.speed, steer: G.steer, gear: G.gear, skid: G.skid, throttle: G.throttle, shiftCool: G.shiftCool };
+  G.s = G.attract.s; G.lat = G.attract.lat; G.speed = G.attract.speed;
+  G.steer = G.attract.steer; G.gear = G.attract.gear; G.skid = G.attract.skid || 0;
+  G.shiftCool = 0;
+  const inp = aiInput();
+  // Keep a cruising speed and bounce back if the demo nicks a pylon
+  stepCar(inp, dt, true);
+  const half = widthAt(tr(), G.s) * 0.5 - CAR_HALF - 0.08;
+  if (Math.abs(G.lat) > half) G.lat *= 0.5;
+  G.speed = lerp(G.speed, VMAX * 0.42, 0.08);
+  G.attract.s = G.s; G.attract.lat = G.lat; G.attract.speed = G.speed;
+  G.attract.steer = G.steer; G.attract.gear = 3; G.attract.skid = G.skid;
+  G.s = save.s; G.lat = save.lat; G.speed = save.speed; G.steer = save.steer;
+  G.gear = save.gear; G.skid = save.skid; G.throttle = save.throttle; G.shiftCool = save.shiftCool;
+}
+
+function step() {
+  pollPad();
+  const inp = getInput();
+  if (G.mode === 'title' || G.mode === 'over' || G.mode === 'between') {
+    stepAttract(DT);
+    if (G.mode === 'over' || G.mode === 'between') G.overT += DT;
+    Snd.update(G.attract, false);
+    return;
+  }
+  if (G.mode !== 'play' || G.paused) {
+    Snd.update(null, false);
+    return;
+  }
+  const prevTime = G.time;
+  G.time -= DT;
+  if (G.time <= 0) { G.time = 0; endRun(); Snd.update(null, false); return; }
+  const ct = Math.ceil(G.time - 1e-6);
+  if (ct <= 10 && ct !== G.tickWarn && ct > 0) { G.tickWarn = ct; Snd.tick(); }
+  stepCar(inp, DT, false);
+  Snd.update(G, true);
+}
+
+function newGame() { startGame(true); }
+// ---------- rendering ----------
+function beginView() {
+  ctx.setTransform(scale, 0, 0, scale, offX, offY);
+  ctx.beginPath(); ctx.rect(0, 0, VW, VH); ctx.clip();
+}
+
+function project(lat, z) {
+  const zz = Math.max(NEAR, z);
+  const k = FOCAL / zz;
+  return { x: VW * 0.5 + lat * k, y: HORIZON + CAM_H * k, k, z: zz };
+}
+
+function integrateRoad(camS, camLat, z) {
+  const track = tr();
+  const cs = curveScale(camS);
+  const steps = Math.max(6, Math.round(z / 2.2));
+  const dz = z / steps;
+  let x = -camLat, hdg = 0, zz = 0;
+  for (let i = 0; i < steps; i++) {
+    hdg += curveAt(track, camS + zz, G.reverse) * cs * dz;
+    x += Math.sin(hdg) * dz;
+    zz += dz;
+  }
+  return { x, hdg };
+}
+
+function roadSlice(camS, camLat, z) {
+  const { x } = integrateRoad(camS, camLat, z);
+  const w = widthAt(tr(), camS + z);
+  const p = project(x, z);
+  const hw = (w * 0.5) * p.k;
+  return { p, hw, w, x };
+}
+
+function drawSky(camS, camLat, retro) {
+  if (retro) {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, VW, VH);
+    return;
+  }
+  const g = ctx.createLinearGradient(0, 0, 0, VH);
+  g.addColorStop(0, COL.bg0);
+  g.addColorStop(HORIZON / VH, COL.bg1);
+  g.addColorStop(1, '#050308');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VW, VH);
+  // Horizon glow
+  const hg = ctx.createRadialGradient(VW * 0.5 + camLat * 8, HORIZON, 10, VW * 0.5, HORIZON, 420);
+  hg.addColorStop(0, 'rgba(90, 30, 120, 0.55)');
+  hg.addColorStop(0.45, 'rgba(20, 40, 80, 0.22)');
+  hg.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = hg;
+  ctx.fillRect(0, 0, VW, HORIZON + 80);
+  const t = (typeof performance !== 'undefined' ? performance.now() : 0) * 0.00015;
+  for (const s of STARS) {
+    const sx = wrap(s.x - camLat * 6 * s.p - camS * 0.15 * s.p, VW);
+    ctx.globalAlpha = s.a * (0.7 + 0.3 * Math.sin(t * 20 + s.x));
+    ctx.fillStyle = COL.star;
+    ctx.fillRect(sx, s.y, s.p > 0.6 ? 2 : 1, s.p > 0.6 ? 2 : 1);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawRoad(camS, camLat, retro) {
+  const zs = [];
+  for (let z = DRAW_DIST; z >= NEAR + 0.4; ) { zs.push(z); z -= z < 20 ? 1.4 : 3.0; }
+  const zHood = CAM_H * FOCAL / Math.max(8, 466 - HORIZON);
+  zs.push(Math.max(NEAR * 0.9, zHood));
+  if (!retro) {
+    for (let i = 0; i < zs.length - 1; i++) {
+      const a = roadSlice(camS, camLat, zs[i]);
+      const b = roadSlice(camS, camLat, zs[i + 1]);
+      const fog = clamp((zs[i] - 20) / DRAW_DIST, 0, 1);
+      ctx.beginPath();
+      ctx.moveTo(a.p.x - a.hw, a.p.y);
+      ctx.lineTo(a.p.x + a.hw, a.p.y);
+      ctx.lineTo(b.p.x + b.hw, b.p.y);
+      ctx.lineTo(b.p.x - b.hw, b.p.y);
+      ctx.closePath();
+      const shade = Math.round(lerp(18, 6, fog));
+      ctx.fillStyle = 'rgb(' + shade + ',' + (shade + 2) + ',' + (shade + 6) + ')';
+      ctx.fill();
+      // Edge glow
+      ctx.strokeStyle = 'rgba(62, 231, 255,' + (0.22 * (1 - fog)).toFixed(3) + ')';
+      ctx.lineWidth = Math.max(1, 3 * (1 - fog));
+      ctx.beginPath(); ctx.moveTo(a.p.x - a.hw, a.p.y); ctx.lineTo(b.p.x - b.hw, b.p.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(a.p.x + a.hw, a.p.y); ctx.lineTo(b.p.x + b.hw, b.p.y); ctx.stroke();
+      // Dashed center line on nearer slices
+      if (zs[i] < 70 && ((camS + zs[i]) / 8 | 0) % 2 === 0) {
+        ctx.strokeStyle = 'rgba(255, 228, 106,' + (0.35 * (1 - fog)).toFixed(3) + ')';
+        ctx.lineWidth = Math.max(1, 2 * a.k * 0.01);
+        ctx.beginPath(); ctx.moveTo(a.p.x, a.p.y); ctx.lineTo(b.p.x, b.p.y); ctx.stroke();
+      }
+    }
+  }
+  // Pylon / reflector pairs. Original hardware drew 16 roadway boxes
+  // (about eight pairs) as scaled rectangles (MAME draw_roadway).
+  const first = Math.ceil((camS + NEAR + 0.5) / POST_SPACING) * POST_SPACING;
+  const posts = [];
+  for (let d = first; d < camS + DRAW_DIST; d += POST_SPACING) {
+    const z = d - camS;
+    if (z < NEAR) continue;
+    const sl = roadSlice(camS, camLat, z);
+    posts.push({ z, sl, d });
+  }
+  posts.sort((a, b) => b.z - a.z);
+  for (const { z, sl } of posts) {
+    const fog = clamp((z - 8) / (DRAW_DIST - 8), 0, 1);
+    const h = Math.max(3, 0.78 * sl.p.k);
+    const w = Math.max(2, 0.28 * sl.p.k);
+    const y1 = sl.p.y - h;
+    const drawPost = (x) => {
+      if (x < -20 || x > VW + 20) return;
+      if (retro) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(x - w * 0.5, y1, w, h);
+        return;
+      }
+      const r = Math.round(lerp(156, 200, fog));
+      const g = Math.round(lerp(246, 80, fog));
+      const b = Math.round(lerp(255, 255, fog));
+      ctx.save();
+      ctx.shadowColor = 'rgba(' + r + ',' + g + ',' + b + ',0.9)';
+      ctx.shadowBlur = 8 + 10 * (1 - fog);
+      ctx.fillStyle = 'rgba(' + r + ',' + g + ',' + b + ',' + (0.95 - fog * 0.55).toFixed(3) + ')';
+      ctx.fillRect(x - w * 0.5, y1, w, h);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(255,255,255,' + (0.9 - fog * 0.5) + ')';
+      ctx.fillRect(x - w * 0.22, y1 + h * 0.15, w * 0.44, h * 0.55);
+      ctx.restore();
+    };
+    drawPost(sl.p.x - sl.hw);
+    drawPost(sl.p.x + sl.hw);
+  }
+}
+
+function drawHood(steer, gear, speed, rpm, retro) {
+  const top = 470, mid = 560;
+  ctx.save();
+  if (retro) {
+    // Stylized stand-in for the printed plastic overlay: a simple
+    // white hood and windshield silhouette, not a reproduction of the art.
+    ctx.strokeStyle = '#ffffff';
+    ctx.fillStyle = '#000000';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, VH); ctx.lineTo(0, mid + 20); ctx.lineTo(300, top + 16);
+    ctx.lineTo(980, top + 16); ctx.lineTo(VW, mid + 20); ctx.lineTo(VW, VH);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(330, top + 18); ctx.quadraticCurveTo(640, 700, 950, top + 18);
+    ctx.stroke();
+    // Wheel
+    ctx.save();
+    ctx.translate(640, 655); ctx.rotate(steer * 0.5);
+    ctx.beginPath(); ctx.arc(0, 0, 78, 0, TAU); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-78, 0); ctx.lineTo(78, 0); ctx.moveTo(0, -20); ctx.lineTo(0, 70); ctx.stroke();
+    ctx.restore();
+    ctx.restore();
+    return;
+  }
+  // Neon cockpit hood
+  const body = ctx.createLinearGradient(0, top, 0, VH);
+  body.addColorStop(0, '#10141c');
+  body.addColorStop(0.35, '#0b0d14');
+  body.addColorStop(1, '#05060a');
+  ctx.beginPath();
+  ctx.moveTo(-10, VH + 10);
+  ctx.lineTo(-10, mid + 10);
+  ctx.quadraticCurveTo(180, top - 6, 340, top + 8);
+  ctx.lineTo(940, top + 8);
+  ctx.quadraticCurveTo(1100, top - 6, VW + 10, mid + 10);
+  ctx.lineTo(VW + 10, VH + 10);
+  ctx.closePath();
+  ctx.fillStyle = body;
+  ctx.fill();
+  // A-pillars
+  ctx.strokeStyle = COL.neon;
+  ctx.shadowColor = COL.neon; ctx.shadowBlur = 12;
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(300, top + 10); ctx.lineTo(80, mid + 40); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(980, top + 10); ctx.lineTo(1200, mid + 40); ctx.stroke();
+  // Dash lip
+  ctx.shadowBlur = 8;
+  ctx.strokeStyle = COL.neon2;
+  ctx.beginPath();
+  ctx.moveTo(250, mid - 8);
+  ctx.quadraticCurveTo(640, mid + 28, 1030, mid - 8);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  // Instruments
+  drawGauge(430, 628, 54, speed / 120, 'SPEED', padN(Math.round(speed), 3), COL.amber);
+  drawGauge(850, 628, 54, clamp(rpm, 0, 1), 'RPM', '', COL.red);
+  // Gear lamps
+  const gx = 640, gy = 578;
+  ctx.font = '11px ' + FONT; ctx.textAlign = 'center';
+  ctx.fillStyle = COL.dim; ctx.fillText('GEAR', gx, gy - 28);
+  for (let i = 1; i <= 4; i++) {
+    const on = i === gear;
+    const x = gx + (i - 2.5) * 28;
+    ctx.fillStyle = on ? COL.neon : '#1a2228';
+    ctx.shadowColor = on ? COL.neon : 'transparent';
+    ctx.shadowBlur = on ? 10 : 0;
+    ctx.fillRect(x - 10, gy - 16, 20, 18);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = on ? '#031014' : '#5a6a70';
+    ctx.font = 'bold 13px ' + FONT;
+    ctx.fillText(String(i), x, gy - 2);
+  }
+  // Steering wheel
+  ctx.save();
+  ctx.translate(640, 668);
+  ctx.rotate(steer * 0.55);
+  ctx.strokeStyle = '#1c222c';
+  ctx.lineWidth = 16;
+  ctx.beginPath(); ctx.arc(0, 0, 86, 0, TAU); ctx.stroke();
+  ctx.strokeStyle = COL.neon;
+  ctx.shadowColor = COL.neon; ctx.shadowBlur = 10;
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, 94, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, 78, 0, TAU); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = '#2a3140'; ctx.lineWidth = 10;
+  ctx.beginPath(); ctx.moveTo(-70, 6); ctx.lineTo(70, 6); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, 6); ctx.lineTo(0, 72); ctx.stroke();
+  ctx.fillStyle = '#12161e';
+  ctx.beginPath(); ctx.arc(0, 6, 16, 0, TAU); ctx.fill();
+  ctx.strokeStyle = COL.neon2; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(0, 6, 16, 0, TAU); ctx.stroke();
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawGauge(x, y, r, t, label, text, col) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.strokeStyle = '#1a222c'; ctx.lineWidth = 10;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0.75 * Math.PI, 2.25 * Math.PI); ctx.stroke();
+  ctx.strokeStyle = col; ctx.shadowColor = col; ctx.shadowBlur = 8; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0.75 * Math.PI, 2.25 * Math.PI); ctx.stroke();
+  ctx.shadowBlur = 0;
+  const ang = 0.75 * Math.PI + clamp(t, 0, 1) * 1.5 * Math.PI;
+  ctx.strokeStyle = col; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(ang) * (r - 10), Math.sin(ang) * (r - 10)); ctx.stroke();
+  ctx.fillStyle = COL.dim; ctx.font = '10px ' + FONT; ctx.textAlign = 'center';
+  ctx.fillText(label, 0, r - 6);
+  if (text) { ctx.fillStyle = col; ctx.font = 'bold 13px ' + FONT; ctx.fillText(text, 0, 6); }
+  ctx.restore();
+}
+
+function hudText(x, y, label, value, align, col) {
+  ctx.textAlign = align || 'left';
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.dim;
+  ctx.font = '12px ' + FONT;
+  ctx.fillText(label, x, y);
+  ctx.fillStyle = col || (G.retro ? '#ffffff' : COL.text);
+  ctx.font = 'bold 28px ' + FONT;
+  ctx.fillText(value, x, y + 30);
+}
+
+function drawPlayHud() {
+  const t = Math.max(0, Math.ceil(G.time - 1e-6));
+  hudText(40, 28, 'YOUR SCORE', pad3(G.score), 'left', G.retro ? '#fff' : COL.neon);
+  hudText(VW * 0.5, 28, 'TIME', pad3(t), 'center', t <= 10 ? COL.red : (G.retro ? '#fff' : COL.amber));
+  hudText(VW - 40, 28, 'TOP SPEED', pad3(G.topSpeed), 'right', G.retro ? '#fff' : COL.neon2);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = G.retro ? '#aaa' : COL.dim;
+  ctx.font = '12px ' + FONT;
+  const bn = G.bonus === 'off' ? 'NO BONUS' : (G.bonus === 'hard' ? 'HARD BONUS 350' : 'BONUS AT 350');
+  ctx.fillText(TRACK_LABEL[G.track] + (G.reverse ? '  REV' : '') + '   ' + (G.auto ? 'AUTO' : 'MANUAL') + '   ' + bn, VW * 0.5, 92);
+  if (G.players === 2) {
+    ctx.fillText('PLAYER ' + (G.curP + 1), VW * 0.5, 110);
+  }
+}
+
+function drawTow() {
+  ctx.fillStyle = G.retro ? 'rgba(0,0,0,0.55)' : 'rgba(4,0,10,0.55)';
+  ctx.fillRect(0, HORIZON - 40, VW, 160);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.amber;
+  ctx.shadowColor = G.retro ? 'transparent' : COL.amber;
+  ctx.shadowBlur = G.retro ? 0 : 16;
+  ctx.font = 'bold 40px ' + FONT;
+  ctx.fillText('OFF THE ROAD', VW * 0.5, HORIZON + 40);
+  ctx.font = 'bold 26px ' + FONT;
+  ctx.fillText('WAIT FOR THE TOW TRUCK', VW * 0.5, HORIZON + 86);
+  ctx.shadowBlur = 0;
+}
+
+function menuValue(id) {
+  if (id === 'track') return TRACK_LABEL[G.track];
+  if (id === 'time') return G.timeSet + ' SEC';
+  if (id === 'trans') return G.auto ? 'AUTOMATIC' : 'MANUAL';
+  if (id === 'bonus') return G.bonus === 'off' ? 'OFF' : G.bonus === 'hard' ? 'HARD 350' : 'ON  350';
+  if (id === 'set') return G.reverse ? 'REVERSE' : 'NORMAL';
+  if (id === 'look') return G.retro ? 'RETRO B/W' : 'NEON';
+  if (id === 'players') return G.players === 2 ? '2  ALTERNATING' : '1  PLAYER';
+  return '';
+}
+
+function nudgeMenu(dir) {
+  const id = MENU[G.menu].id;
+  if (id === 'track') G.track = TRACK_IDS[(TRACK_IDS.indexOf(G.track) + dir + 3) % 3];
+  else if (id === 'time') G.timeSet = TIMES[(TIMES.indexOf(G.timeSet) + dir + TIMES.length) % TIMES.length];
+  else if (id === 'trans') G.auto = !G.auto;
+  else if (id === 'bonus') G.bonus = dir > 0 ? (G.bonus === 'on' ? 'hard' : G.bonus === 'hard' ? 'off' : 'on') : (G.bonus === 'on' ? 'off' : G.bonus === 'off' ? 'hard' : 'on');
+  else if (id === 'set') G.reverse = !G.reverse;
+  else if (id === 'look') G.retro = !G.retro;
+  else if (id === 'players') G.players = G.players === 1 ? 2 : 1;
+  saveCfg();
+}
+
+function drawTitle() {
+  // Attract roadway already drawn. Overlay the title card.
+  ctx.fillStyle = G.retro ? 'rgba(0,0,0,0.18)' : 'rgba(2,4,12,0.18)';
+  ctx.fillRect(0, 0, VW, 250);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 82px ' + FONT;
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.neon;
+  ctx.shadowColor = G.retro ? 'transparent' : COL.neon;
+  ctx.shadowBlur = G.retro ? 0 : 22;
+  ctx.fillText('MIDNIGHT RUN', VW * 0.5, 92);
+  ctx.shadowBlur = 0;
+  ctx.font = '15px ' + FONT;
+  ctx.fillStyle = G.retro ? '#cccccc' : COL.amber;
+  ctx.fillText('NEON NIGHT RACER', VW * 0.5, 122);
+  const hi = G.hi[G.track];
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.text;
+  ctx.font = '16px ' + FONT;
+  ctx.fillText('HIGH SCORE  ' + (hi.score >= SCORE_WRAP ? String(Math.floor(hi.score)) : pad3(hi.score)) + '    TOP SPEED  ' + pad3(hi.spd), VW * 0.5, 150);
+  const flash = ((typeof performance !== 'undefined' ? performance.now() : 0) / 500 | 0) % 2 === 0;
+  if (flash) {
+    ctx.fillStyle = G.retro ? '#ffffff' : COL.neon2;
+    ctx.font = 'bold 20px ' + FONT;
+    ctx.fillText('GAME OVER', VW * 0.5, 174);
+  }
+  // Compact two-row menu in a sky panel, leaving the road unobstructed
+  ctx.fillStyle = G.retro ? 'rgba(0,0,0,0.72)' : 'rgba(4,8,18,0.78)';
+  ctx.fillRect(70, 186, VW - 140, 84);
+  if (!G.retro) {
+    ctx.strokeStyle = 'rgba(62,231,255,0.25)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(70.5, 186.5, VW - 141, 83);
+  }
+  const row1 = [0, 1, 2], row2 = [3, 4, 5, 6];
+  function drawMenuRow(ids, y) {
+    const n = ids.length;
+    const slot = 240;
+    const total = slot * n;
+    const left = VW * 0.5 - total / 2;
+    ids.forEach((mi, i) => {
+      const cx = left + slot * i + slot / 2;
+      const sel = mi === G.menu;
+      ctx.font = (sel ? 'bold 15px ' : '14px ') + FONT;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = sel ? (G.retro ? '#ffffff' : COL.neon) : (G.retro ? '#888888' : COL.dim);
+      ctx.fillText(MENU[mi].label, cx, y);
+      ctx.fillStyle = sel ? (G.retro ? '#ffffff' : COL.amber) : (G.retro ? '#bbbbbb' : COL.text);
+      ctx.font = (sel ? 'bold 15px ' : '14px ') + FONT;
+      const val = (sel ? '<  ' : '') + menuValue(MENU[mi].id) + (sel ? '  >' : '');
+      ctx.fillText(val, cx, y + 18);
+    });
+  }
+  drawMenuRow(row1, 202);
+  drawMenuRow(row2, 242);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = G.retro ? '#cccccc' : COL.amber;
+  ctx.font = '14px ' + FONT;
+  ctx.fillText('ENTER / SPACE / CLICK  TO  START     ·     ARROWS  CHANGE  OPTIONS', VW * 0.5, 444);
+  ctx.fillStyle = G.retro ? '#888888' : COL.dim;
+  ctx.font = '11px ' + FONT;
+  ctx.fillText('STEER  ARROWS  OR  A D    ·    GAS  UP  W  OR  SPACE    ·    SHIFT  1-4  OR  Q E / Z X    ·    P / ESC  PAUSE    ·    M  MUTE', VW * 0.5, 462);
+}
+
+function drawOver() {
+  ctx.fillStyle = G.retro ? 'rgba(0,0,0,0.5)' : 'rgba(2,4,12,0.5)';
+  ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.neon;
+  ctx.shadowColor = G.retro ? 'transparent' : COL.neon; ctx.shadowBlur = G.retro ? 0 : 16;
+  ctx.font = 'bold 56px ' + FONT;
+  ctx.fillText('GAME OVER', VW * 0.5, 220);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.text;
+  ctx.font = '22px ' + FONT;
+  if (G.players === 2) {
+    ctx.fillText('PLAYER 1   SCORE  ' + pad3(G.scores[0]) + '   TOP  ' + pad3(G.topSpeeds[0]), VW * 0.5, 300);
+    ctx.fillText('PLAYER 2   SCORE  ' + pad3(G.scores[1]) + '   TOP  ' + pad3(G.topSpeeds[1]), VW * 0.5, 340);
+    const w = G.scores[0] === G.scores[1] ? 'IT\'S A TIE' : ('PLAYER ' + (G.scores[0] > G.scores[1] ? '1' : '2') + '  WINS');
+    ctx.fillStyle = G.retro ? '#ffffff' : COL.amber;
+    ctx.fillText(w, VW * 0.5, 400);
+  } else {
+    ctx.fillText('YOUR SCORE  ' + pad3(G.score) + '    TOP SPEED  ' + pad3(G.topSpeed), VW * 0.5, 310);
+    ctx.fillText('HIGH SCORE  ' + (G.hi[G.track].score >= SCORE_WRAP ? String(Math.floor(G.hi[G.track].score)) : pad3(G.hi[G.track].score)), VW * 0.5, 350);
+  }
+  if (G.overT > 1.2) {
+    ctx.fillStyle = G.retro ? '#cccccc' : COL.dim;
+    ctx.font = '16px ' + FONT;
+    ctx.fillText('ENTER / SPACE / CLICK  FOR  TITLE', VW * 0.5, 460);
+  }
+}
+
+function drawBetween() {
+  ctx.fillStyle = G.retro ? 'rgba(0,0,0,0.5)' : 'rgba(2,4,12,0.5)';
+  ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.neon;
+  ctx.font = 'bold 40px ' + FONT;
+  ctx.fillText('PLAYER 1  FINISHED', VW * 0.5, 240);
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.text;
+  ctx.font = '22px ' + FONT;
+  ctx.fillText('SCORE  ' + pad3(G.scores[0]) + '    TOP SPEED  ' + pad3(G.topSpeeds[0]), VW * 0.5, 300);
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.amber;
+  ctx.font = 'bold 28px ' + FONT;
+  ctx.fillText('PLAYER 2  —  PRESS START', VW * 0.5, 400);
+}
+
+function drawPause() {
+  ctx.fillStyle = G.retro ? 'rgba(0,0,0,0.55)' : 'rgba(2,4,12,0.6)';
+  ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = G.retro ? '#ffffff' : COL.neon;
+  ctx.shadowColor = G.retro ? 'transparent' : COL.neon; ctx.shadowBlur = G.retro ? 0 : 18;
+  ctx.font = 'bold 56px ' + FONT;
+  ctx.fillText('PAUSED', VW * 0.5, 260);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = G.retro ? '#cccccc' : COL.dim;
+  ctx.font = '16px ' + FONT;
+  ctx.fillText('P / ESC / ENTER / CLICK  TO  RESUME', VW * 0.5, 320);
+  ctx.fillText('T  TRANSMISSION   ' + (G.auto ? 'AUTOMATIC' : 'MANUAL'), VW * 0.5, 370);
+  ctx.fillText('R  LOOK   ' + (G.retro ? 'RETRO B/W' : 'NEON'), VW * 0.5, 400);
+  ctx.fillText('M  MUTE   ' + (Snd.muted ? 'ON' : 'OFF'), VW * 0.5, 430);
+}
+
+function camState() {
+  if (G.mode === 'play') return { s: G.s, lat: G.lat, steer: G.steer, gear: G.gear, speed: dispSpeed(G.speed), rpm: rpmOf(G.speed, G.gear) };
+  return { s: G.attract.s, lat: G.attract.lat, steer: G.attract.steer, gear: G.attract.gear, speed: dispSpeed(G.attract.speed), rpm: 0.45 };
+}
+
+function render() {
+  beginView();
+  const cam = camState();
+  drawSky(cam.s, cam.lat, G.retro);
+  drawRoad(cam.s, cam.lat, G.retro);
+  if (G.flash > 0) {
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.18 + 0.55 * G.flash * (0.5 + 0.5 * Math.sin(G.flash * 40))).toFixed(3) + ')';
+    ctx.fillRect(0, 0, VW, VH);
+  }
+  drawHood(cam.steer, cam.gear, cam.speed, cam.rpm, G.retro);
+  if (G.mode === 'play') {
+    drawPlayHud();
+    if (G.towT > 0) drawTow();
+  } else if (G.mode === 'title') drawTitle();
+  else if (G.mode === 'over') drawOver();
+  else if (G.mode === 'between') drawBetween();
+  if (G.paused) drawPause();
+  // Letterbox outside the logical view is already the canvas clear; fill bars
+}
+// ---------- input, gamepad, main loop ----------
+const keys = Object.create(null);
+let padPrev = [];
+function clearHeld() {
+  for (const k in keys) keys[k] = false;
+  G.padSteer = 0; G.padGas = 0; G.mouseSteer = 0; G.mouseActive = false;
+}
+const K = c => !!keys[c];
+const GAME_KEYS = new Set([
+  'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', 'NumpadEnter'
+]);
+
+function canPause() { return G.mode === 'play'; }
+
+function setPaused(v) {
+  if (v && !canPause()) return;
+  G.paused = !!v;
+  if (v) { Snd.silence(); Snd.suspend(); clearHeld(); }
+  else Snd.resume();
+}
+
+function toggleMute() { Snd.init(); Snd.setMuted(!Snd.muted); }
+
+function toggleAuto() { G.auto = !G.auto; saveCfg(); }
+function toggleRetro() { G.retro = !G.retro; saveCfg(); }
+
+function titleStart() { Snd.init(); startGame(true); }
+
+function menuMove(dir) {
+  G.menu = (G.menu + dir + MENU.length) % MENU.length;
+}
+
+function getInput() {
+  let steer = 0, gas = 0, shiftUp = false, shiftDown = false, gear = 0;
+  if (K('ArrowLeft') || K('KeyA')) steer -= 1;
+  if (K('ArrowRight') || K('KeyD')) steer += 1;
+  if (!G._pointerHeld) {
+    G.mouseSteer *= 0.86;
+    if (Math.abs(G.mouseSteer) < 0.02) { G.mouseSteer = 0; G.mouseActive = false; }
+  }
+  if (G.mouseActive) steer = clamp(steer + G.mouseSteer, -1, 1);
+  if (Math.abs(G.padSteer) > 0.08) steer = clamp(steer + G.padSteer, -1, 1);
+  if (K('ArrowUp') || K('KeyW') || K('Space')) gas = 1;
+  if (G.padGas > 0.15) gas = 1;
+  if (K('Digit1') || K('Numpad1')) gear = 1;
+  if (K('Digit2') || K('Numpad2')) gear = 2;
+  if (K('Digit3') || K('Numpad3')) gear = 3;
+  if (K('Digit4') || K('Numpad4')) gear = 4;
+  // edge-triggered shifts are collected in onKey / pad and stored for one step
+  if (G._shiftUp) { shiftUp = true; G._shiftUp = false; }
+  if (G._shiftDown) { shiftDown = true; G._shiftDown = false; }
+  return { steer, gas, shiftUp, shiftDown, gear };
+}
+
+function onKeyPress(c) {
+  Snd.init();
+  if (c === 'KeyM') { toggleMute(); return true; }
+  if (G.paused) {
+    if (c === 'KeyT') { toggleAuto(); return true; }
+    if (c === 'KeyR') { toggleRetro(); return true; }
+    if (c === 'KeyP' || c === 'Escape' || c === 'Enter' || c === 'NumpadEnter') { setPaused(false); return true; }
+    // Space is the accelerator and does not resume.
+    return true;
+  }
+  if (G.mode === 'title') {
+    if (c === 'ArrowUp' || c === 'KeyW') { menuMove(-1); return true; }
+    if (c === 'ArrowDown' || c === 'KeyS') { menuMove(1); return true; }
+    if (c === 'ArrowLeft' || c === 'KeyA') { nudgeMenu(-1); return true; }
+    if (c === 'ArrowRight' || c === 'KeyD') { nudgeMenu(1); return true; }
+    if (c === 'KeyT') { toggleAuto(); return true; }
+    if (c === 'KeyR') { toggleRetro(); return true; }
+    if (c === 'Enter' || c === 'NumpadEnter' || c === 'Space') { titleStart(); return true; }
+    return true;
+  }
+  if (G.mode === 'between') {
+    if (c === 'Enter' || c === 'NumpadEnter' || c === 'Space') { beginP2(); return true; }
+    return true;
+  }
+  if (G.mode === 'over') {
+    if (G.overT > 1.2 && (c === 'Enter' || c === 'NumpadEnter' || c === 'Space' || c === 'KeyP' || c === 'Escape')) { toTitle(); return true; }
+    return true;
+  }
+  if (c === 'KeyP' || c === 'Escape') { setPaused(true); return true; }
+  if (c === 'KeyQ' || c === 'KeyZ') { G._shiftDown = true; return false; }
+  if (c === 'KeyE' || c === 'KeyX') { G._shiftUp = true; return false; }
+  return false;
+}
+
+addEventListener('keydown', ev => {
+  const c = ev.code;
+  if (GAME_KEYS.has(c) || c === 'KeyA' || c === 'KeyD' || c === 'KeyW' || c === 'KeyS') ev.preventDefault();
+  if (ev.repeat) { keys[c] = true; return; }
+  const consumed = onKeyPress(c);
+  if (!consumed) keys[c] = true;
+  else if (c === 'ArrowUp' || c === 'ArrowDown' || c === 'ArrowLeft' || c === 'ArrowRight' || c === 'KeyW' || c === 'KeyA' || c === 'KeyS' || c === 'KeyD' || c === 'Space' || c.startsWith('Digit') || c.startsWith('Numpad')) keys[c] = true;
+});
+addEventListener('keyup', ev => { keys[ev.code] = false; });
+addEventListener('blur', clearHeld);
+document.addEventListener('visibilitychange', () => { if (document.hidden && canPause()) setPaused(true); });
+
+cv.addEventListener('pointerdown', ev => {
+  Snd.init(); cv.focus();
+  if (G.paused) { setPaused(false); return; }
+  if (G.mode === 'title') { titleStart(); return; }
+  if (G.mode === 'between') { beginP2(); return; }
+  if (G.mode === 'over' && G.overT > 1.2) { toTitle(); return; }
+  if (G.mode === 'play') {
+    try { cv.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+    G.mouseActive = true; G._pointerHeld = true;
+    const y = (ev.clientY * (cv.height / cv.clientHeight) - offY) / scale;
+    if (y > 470) G._touchGas = true;
+  }
+});
+cv.addEventListener('pointermove', ev => {
+  if (G.mode !== 'play' || G.paused || ev.buttons === 0 && ev.pointerType !== 'touch' && !G.mouseActive) return;
+  if (!G.mouseActive && ev.buttons === 0) return;
+  G.mouseActive = true;
+  G.mouseSteer = clamp(G.mouseSteer + ev.movementX * 0.007, -1, 1);
+});
+cv.addEventListener('pointerup', ev => {
+  G.mouseActive = false; G._pointerHeld = false; G.mouseSteer *= 0.3; G._touchGas = false;
+  try { cv.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+});
+cv.addEventListener('pointercancel', () => { G.mouseActive = false; G._pointerHeld = false; G._touchGas = false; });
+
+// Optional mouse-wheel-as-wheel: horizontal or vertical movement steers
+cv.addEventListener('wheel', ev => {
+  if (G.mode !== 'play' || G.paused) return;
+  ev.preventDefault();
+  G.mouseActive = true;
+  G.mouseSteer = clamp(G.mouseSteer + (ev.deltaX + ev.deltaY) * 0.003, -1, 1);
+}, { passive: false });
+
+function pollPad() {
+  G.padSteer = 0; G.padGas = 0;
+  const list = (navigator.getGamepads ? [...navigator.getGamepads()] : []).filter(p => p);
+  const edges = [];
+  list.forEach((gp, gi) => {
+    const b = i => gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.5);
+    const val = i => (gp.buttons[i] && gp.buttons[i].value) || 0;
+    const ax = i => gp.axes[i] || 0;
+    const st = ax(0);
+    if (Math.abs(st) > 0.08) G.padSteer = st;
+    if (b(14)) G.padSteer = Math.min(G.padSteer, -1);
+    if (b(15)) G.padSteer = Math.max(G.padSteer, 1);
+    const trig = Math.max(val(7), val(6), ax(4) > 0 ? ax(4) : 0);
+    if (trig > 0.15 || b(0) || b(12)) G.padGas = Math.max(trig, b(0) || b(12) ? 1 : 0);
+    const prev = padPrev[gi] || [];
+    const now = [];
+    for (let i = 0; i < 16; i++) now[i] = b(i);
+    now.forEach((v, i) => { if (v && !prev[i]) edges.push(i); });
+    padPrev[gi] = now;
+  });
+  for (const i of edges) padButton(i);
+  if (G._touchGas) G.padGas = 1;
+}
+
+function padButton(i) {
+  Snd.init();
+  if (i === 9) { // Start
+    if (G.mode === 'play') setPaused(!G.paused);
+    else if (G.mode === 'title') titleStart();
+    else if (G.mode === 'between') beginP2();
+    else if (G.mode === 'over' && G.overT > 1.2) toTitle();
+  } else if (i === 8) { // Select / Back mutes
+    if (G.paused || G.mode === 'title') toggleMute();
+    else toggleMute();
+  } else if (i === 0) {
+    if (G.mode === 'title') titleStart();
+    else if (G.paused) setPaused(false);
+    else if (G.mode === 'between') beginP2();
+    else if (G.mode === 'over' && G.overT > 1.2) toTitle();
+  } else if (i === 5 || i === 1) { // RB / B shift up
+    if (G.mode === 'play' && !G.paused) G._shiftUp = true;
+    if (G.mode === 'title') nudgeMenu(1);
+  } else if (i === 4 || i === 2) { // LB / X shift down
+    if (G.mode === 'play' && !G.paused) G._shiftDown = true;
+    if (G.mode === 'title') nudgeMenu(-1);
+  } else if (i === 3) toggleMute();
+  else if (i === 12 && G.mode === 'title') menuMove(-1);
+  else if (i === 13 && G.mode === 'title') menuMove(1);
+  else if (i === 14 && G.mode === 'title') nudgeMenu(-1);
+  else if (i === 15 && G.mode === 'title') nudgeMenu(1);
+}
+
+// Touch / mouse gas was already folded into padGas via G._touchGas.
+
+let freeze = false, acc = 0, last = 0, frames = 0, fpsT = 0;
+function loop(now) {
+  if (!last) last = now;
+  const raw = Math.min(100, now - last);
+  last = now;
+  frames++;
+  if (now - fpsT >= 1000) { G.fps = frames * 1000 / (now - fpsT); frames = 0; fpsT = now; }
+  if (freeze) acc = 0;
+  else {
+    acc += raw;
+    while (acc >= STEP_MS) { step(); acc -= STEP_MS; }
+  }
+  // Clear the full canvas (letterbox), then draw the logical view
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  render();
+  requestAnimationFrame(loop);
+}
+
+function setFreeze(v) { freeze = !!v; if (v) acc = 0; }
+
+resize();
+cv.focus();
+requestAnimationFrame(loop);
+
+window.ND = {
+  setFreeze, G, keys, Snd, step, render, newGame, startGame, toTitle, setPaused,
+  getInput, crash, tow, recover, setGear, addScore, awardBonus, stepCar, curveAt,
+  widthAt, TRACKS, TRACK_IDS, GEARS, MENU, nudgeMenu, menuMove, onKeyPress, pollPad,
+  padButton, loadHi, saveHi, saveCfg, dispSpeed, rpmOf, autoShift, beginP2, endRun,
+  resetCar, tr, PPT, MULT, BONUS_AT, SCORE_WRAP, HARD_PPT, VMAX, CAR_HALF, CRASH_T, TOW_T,
+  TIMES, get freeze() { return freeze; }
+};
+</script>
+</body>
+</html>

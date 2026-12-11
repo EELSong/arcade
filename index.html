@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EELECTRIC AVENUE ARCADE</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#07041a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="EELECTRIC AVENUE ARCADE">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="img/icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="css/arcade.css">
+</head>
+<body>
+<div class="hall" id="hall">
+  <header class="wall">
+    <div class="lightbar"></div>
+    <h1 class="sign" aria-label="EELECTRIC AVENUE ARCADE"><span class="line">EELECTRIC AVENUE</span><span class="line accent"><span class="dead">AR</span>CADE</span></h1>
+    <p class="sub">Pick a machine <i>&#9679;</i> Insert coin</p>
+  </header>
+  <main class="floor" id="floor" aria-label="Arcade machines"></main>
+  <footer class="foot">
+    <span class="kbdhint"><kbd>&larr;</kbd><kbd>&rarr;</kbd><kbd>&uarr;</kbd><kbd>&darr;</kbd> choose &nbsp; <kbd>Enter</kbd> play &nbsp; <kbd>1</kbd>&ndash;<kbd>0</kbd> jump to a machine &nbsp;&middot;&nbsp; in a game: <kbd>Backspace</kbd> or the <b>&#9664; HALL</b> button</span>
+    <span class="touchhint">Tap a machine to play &middot; tap <b>&#9664; HALL</b> to come back</span>
+  </footer>
+</div>
+
+<div class="toolbar" id="toolbar">
+  <button class="tbtn" id="btnSound" aria-pressed="true" title="Sound effects" aria-label="Toggle hall sound effects">&#9835;</button>
+  <button class="tbtn" id="btnFull" title="Full screen" aria-label="Toggle full screen">&#9974;</button>
+</div>
+
+<div class="stage" id="stage" aria-live="polite">
+  <div class="crt" id="crt">
+    <div class="tube" id="tube">
+      <div class="vignette"></div>
+    </div>
+    <div class="boot" id="boot"></div>
+    <div class="loading">LOADING&hellip;</div>
+  </div>
+  <div class="hot" id="hot"></div>
+  <div class="hud" id="hud">
+    <button class="tbtn home" id="btnHome" aria-label="Back to the arcade hall"><span>&#9664;</span><span>HALL</span></button>
+    <span class="extra">
+      <button class="tbtn" id="btnTouch" aria-pressed="true" title="On-screen controls" aria-label="Toggle on-screen controls">&#127918;</button>
+      <button class="tbtn" id="btnFull2" title="Full screen" aria-label="Toggle full screen">&#9974;</button>
+    </span>
+  </div>
+  <div class="tpad" id="tpad">
+    <div class="dpad" id="dpad"><i data-d="ArrowUp">&#9650;</i><i data-d="ArrowDown">&#9660;</i><i data-d="ArrowLeft">&#9664;</i><i data-d="ArrowRight">&#9654;</i><div class="stick" id="stick"></div></div>
+    <div class="dpad aim" id="aim" hidden><i data-d="ArrowUp">&#9650;</i><i data-d="ArrowDown">&#9660;</i><i data-d="ArrowLeft">&#9664;</i><i data-d="ArrowRight">&#9654;</i><div class="stick" id="aimstick"></div><span class="aimlabel">FIRE</span></div>
+    <div class="abtns" id="abtns"></div>
+    <div class="sbtns"><button class="sbtn" data-k="Enter">START</button><button class="sbtn" data-k="KeyP">PAUSE</button></div>
+  </div>
+  <div class="toast" id="toast"></div>
+</div>
+
+<script src="js/games.js"></script>
+<script src="js/attract.js"></script>
+<script src="js/arcade.js"></script>
+</body>
+</html>

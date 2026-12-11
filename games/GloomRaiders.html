@@ -1,0 +1,1602 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GLOOM RAIDERS</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;outline:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  GLOOM RAIDERS - a 1-4 player co-op dungeon crawler that plays
+//  by the rules of Atari's 1985 arcade game Gauntlet.
+//  Every hero, monster, item, maze, sound and jingle is an original
+//  design drawn and synthesized in the browser. No ROMs, samples,
+//  images or network assets.
+// ============================================================
+const W = 960, H = 720, TAU = Math.PI * 2, TS = 32;            // logical screen, tile size
+const VW = 768, VH = 720;                                       // dungeon viewport (right 192px = player panels)
+const FONT = '"SF Mono", "Menlo", "Monaco", "Consolas", "Courier New", monospace';
+const START_HP = 2000;          // arcade: each credit buys life force (2000 on most cabinets / ports - Obsolete Gamer, gamesexplained)
+const FOOD_HP = 100;            // "Any form of food item restores 100 health" (arcadequartermaster.com, StrategyWiki Items)
+const INV_MAX = 12;             // keys + potions share 12 slots (StrategyWiki Items: Keys)
+const HOLLOW_DRAIN = 200;       // Death "saps HP ... until it reaches the limit of 200 health and disappears" (StrategyWiki Enemies)
+const DEATH_CYCLE = [1000, 2000, 1000, 4000, 2000, 6000, 8000];   // potion-kill value cycled by each shot (StrategyWiki Enemies)
+// ---- hero classes: numbers are the arcade's measured stats (StrategyWiki "Gauntlet/Statistics", final revision)
+//  armor = % damage removed, shot = damage (array = random pick), sspd = shot travel speed unit, box = shot collision size,
+//  magM/magG = potion vs monsters / generators, pmM/pmG = shot-potion values, melee = damage, mgen = melee miss chance vs generators, spd = run speed unit
+const CLASSES = [
+  { id: 'ironclad', name: 'IRONCLAD', hero: 'KORR', col: '#ff3b4e', col2: '#ffb0a0',
+    base: { armor: .2, shot: [2], sspd: 2, magM: 2, magG: 0, pmM: 1, pmG: 0, melee: [2, 3], mgen: .15, spd: 1 },
+    xtra: { armor: .3, shot: [2, 3], sspd: 3, magM: 3, magG: 1, pmM: 3, pmG: 1, melee: [3], mgen: 0, spd: 3 }, box: 9 },
+  { id: 'sentinel', name: 'SENTINEL', hero: 'ASHA', col: '#3d8bff', col2: '#b0d4ff',
+    base: { armor: .3, shot: [1], sspd: 3, magM: 2, magG: 0, pmM: 1, pmG: 0, melee: [2], mgen: .4, spd: 2, forgeBonus: 1 },
+    xtra: { armor: .4, shot: [2], sspd: 3.5, magM: 3, magG: 1, pmM: 3, pmG: 1, melee: [3], mgen: 0, spd: 3, forgeBonus: 1 }, box: 6 },
+  { id: 'arcanist', name: 'ARCANIST', hero: 'ZEPH', col: '#ffd23d', col2: '#fff3b0',
+    base: { armor: 0, shot: [1, 2], sspd: 3.5, magM: 3, magG: 3, pmM: 3, pmG: 2, melee: [1], mgen: 1, spd: 1 },
+    xtra: { armor: .1, shot: [2], sspd: 5, magM: 3, magG: 3, pmM: 3, pmG: 3, melee: [2], mgen: 1, spd: 3 }, box: 6 },
+  { id: 'ranger', name: 'RANGER', hero: 'LIRA', col: '#3dff8b', col2: '#b8ffd6',
+    base: { armor: .1, shot: [1], sspd: 3.5, magM: 3, magG: 2, pmM: 3, pmG: 1, melee: [1, 2], mgen: 1, spd: 3 },
+    xtra: { armor: .2, shot: [2], sspd: 5, magM: 3, magG: 3, pmM: 3, pmG: 2, melee: [2, 3], mgen: .75, spd: 5 }, box: 3 },
+];
+const runSpeed = u => 1.05 + 0.27 * u;      // arcade speed units 1/2/3/5 -> px per frame (our tuning)
+const shotSpeed = u => 2.6 + 1.5 * u;       // shot travel units 2..5 -> px per frame (our tuning)
+// ---- monsters: hit points = level, damage per hit by level (StrategyWiki Enemies; arcadequartermaster)
+//  pts: shot kill per level (GameFAQs FalkentyneDragon: ghosts 10/level, grunts 5/level), melee 25 per hit, magic 10, generator 10
+const MON = {
+  wisp:    { name: 'WISP', dmg: [10, 20, 30], spd: 1.25, shotPts: 10, melee: false },          // = ghost (kamikaze touch)
+  gnasher: { name: 'GNASHER', dmg: [5, 8, 10], spd: 0.95, shotPts: 5, melee: true },          // = grunt (club)
+  fiend:   { name: 'CINDERFIEND', dmg: [5, 8, 10], spd: 1.0, shotPts: 5, melee: true, fire: 10 }, // = demon (bite + fireball 10)
+  slinger: { name: 'PEBBLER', dmg: [0, 0, 0], spd: 1.05, shotPts: 5, melee: false, lob: 3 },  // = lobber (rocks over walls, 3)
+  flicker: { name: 'FLICKER', dmg: [5, 8, 10], spd: 0.95, shotPts: 5, melee: true, blink: true }, // = sorcerer (blinks out)
+  hollow:  { name: 'THE HOLLOW', dmg: [0, 0, 0], spd: 1.35, shotPts: 1, melee: false },       // = Death (drains, magic only)
+  pilfer:  { name: 'PILFER', dmg: [10, 10, 10], spd: 2.7, shotPts: 0, melee: true },          // = thief (steals)
+};
+const GEN_CHARS = { G: 'wisp', B: 'gnasher', I: 'fiend', L: 'slinger', O: 'flicker', X: 'hollow' };
+const MON_CHARS = { w: 'wisp', b: 'gnasher', i: 'fiend', l: 'slinger', o: 'flicker', H: 'hollow' };
+const ITEM_CHARS = { k: 'key', f: 'ration', j: 'tonic', p: 'flask', q: 'flaskx', $: 'cache', v: 'veil', r: 'mirror', u: 'upgrade', c: 'cider' };
+const ITEM_NAMES = { key: 'KEY', ration: 'RATION', tonic: 'TONIC JUG', flask: 'NOVA FLASK', flaskx: 'IRON FLASK', cache: 'CACHE', veil: 'VEIL CHARM', mirror: 'MIRROR TONIC', upgrade: 'POWER ELIXIR', bag: 'LOOT BAG', cider: 'SOUR CIDER' };
+const UPGRADES = ['armor', 'magic', 'shotPow', 'shotSpd', 'speed', 'fight'];
+const UP_NAMES = { armor: 'EXTRA ARMOR', magic: 'EXTRA MAGIC', shotPow: 'EXTRA SHOT POWER', shotSpd: 'EXTRA SHOT SPEED', speed: 'EXTRA SPEED', fight: 'EXTRA FIGHT POWER' };
+const UP_COL = { armor: '#9aa8ff', magic: '#ff5cf0', shotPow: '#ff7a3d', shotSpd: '#3dfcff', speed: '#c6ff3d', fight: '#ff3d6e' };
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * dpr); cv.height = Math.floor(innerHeight * dpr);
+  scale = Math.min(cv.width / W, cv.height / H);
+  offX = (cv.width - W * scale) / 2; offY = (cv.height - H * scale) / 2;
+}
+addEventListener('resize', resize); resize();
+const rand = (a, b) => a + Math.random() * (b - a);
+const irand = (a, b) => Math.floor(rand(a, b + 1));
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const sgn = v => v > 0 ? 1 : v < 0 ? -1 : 0;
+const d2 = (a, b) => (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
+const DIRS8 = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+
+// ---------- sound: Web Audio, all synthesized, all original ----------
+const Snd = {
+  ctx: null, master: null, muted: false, noiseBuf: null, last: {},
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      this.ctx = new AC(); this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.42; this.master.connect(this.ctx.destination);
+      const len = this.ctx.sampleRate * 2, b = this.ctx.createBuffer(1, len, this.ctx.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noiseBuf = b;
+    } catch (e) { this.ctx = null; }
+  },
+  setMuted(m) { this.muted = m; if (this.master) this.master.gain.value = m ? 0 : 0.42; if (m) Voice.stop(); },
+  ok(n, gap) { const t = performance.now(); if (this.last[n] && t - this.last[n] < gap) return false; this.last[n] = t; return true; },
+  tone(f0, f1, dur, type = 'square', vol = 0.1, delay = 0) {
+    if (!this.ctx || this.muted) return; const c = this.ctx, t = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(f1, 20), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.02);
+  },
+  noise(dur, vol, freq, f1, q = 1, delay = 0) {
+    if (!this.ctx || this.muted) return; const c = this.ctx, t = c.currentTime + delay;
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf; s.loop = true;
+    const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
+    f.frequency.exponentialRampToValueAtTime(Math.max(40, f1 || freq), t + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(this.master); s.start(t, Math.random()); s.stop(t + dur + 0.02);
+  },
+  notes(seq, step, type = 'square', vol = 0.08, base = 0) { seq.forEach((m, i) => { if (m == null) return; const f = 440 * Math.pow(2, (m - 69) / 12); this.tone(f, f, step * 0.95, type, vol, base + i * step); }); },
+  shot(ci) {
+    if (!this.ok('shot' + ci, 40)) return;
+    if (ci === 0) { this.tone(260, 120, 0.12, 'sawtooth', 0.07); this.noise(0.08, 0.06, 900, 400, 2); }
+    else if (ci === 1) this.tone(900, 380, 0.08, 'square', 0.06);
+    else if (ci === 2) { this.tone(520, 1040, 0.1, 'triangle', 0.08); this.tone(780, 300, 0.1, 'sine', 0.05); }
+    else this.tone(1600, 700, 0.06, 'triangle', 0.07);
+  },
+  hit() { if (this.ok('hit', 35)) this.tone(320, 140, 0.05, 'square', 0.06); },
+  kill(t) { if (!this.ok('kill', 30)) return; if (t === 'wisp') this.tone(1200, 300, 0.12, 'sine', 0.07); else { this.tone(380, 70, 0.1, 'square', 0.06); this.noise(0.08, 0.08, 1800, 500, 2); } },
+  melee() { if (this.ok('mel', 60)) { this.noise(0.05, 0.1, 600, 300, 3); this.tone(180, 90, 0.05, 'square', 0.05); } },
+  hurt() { if (this.ok('hurt', 90)) this.tone(150, 90, 0.08, 'sawtooth', 0.07); },
+  gen() { this.noise(0.4, 0.25, 700, 90, 1); this.tone(220, 40, 0.35, 'square', 0.08); },
+  spawn() { if (this.ok('spn', 120)) this.tone(90, 160, 0.08, 'triangle', 0.03); },
+  food() { this.notes([72, 76, 79, 84], 0.05, 'triangle', 0.1); },
+  foodLost() { this.notes([67, 63, 58], 0.09, 'sawtooth', 0.07); },
+  key() { this.tone(1760, 1760, 0.06, 'square', 0.06); this.tone(2637, 2637, 0.12, 'triangle', 0.06, 0.05); },
+  door() { this.noise(0.5, 0.2, 300, 120, 1); this.tone(110, 70, 0.45, 'sawtooth', 0.05); },
+  cache() { if (this.ok('cash', 40)) this.notes([84, 91], 0.05, 'square', 0.06); },
+  potion() { this.notes([60, 67, 72], 0.06, 'triangle', 0.08); },
+  magic() { this.noise(0.9, 0.35, 3000, 150, 0.7); for (let i = 0; i < 10; i++) this.tone(200 + i * 160, 60 + i * 40, 0.35, 'sawtooth', 0.04, i * 0.03); },
+  upgrade() { this.notes([67, 71, 74, 79, 83, 86], 0.06, 'square', 0.07); },
+  drain() { if (this.ok('drn', 110)) { this.tone(140, 70, 0.11, 'sawtooth', 0.07); this.tone(147, 74, 0.11, 'square', 0.04); } },
+  rock() { if (this.ok('rock', 80)) this.tone(500, 900, 0.12, 'triangle', 0.04); },
+  thud() { if (this.ok('thud', 60)) this.noise(0.1, 0.12, 400, 150, 2); },
+  fire() { if (this.ok('fb', 90)) this.noise(0.18, 0.1, 1200, 2400, 2); },
+  thief() { for (let i = 0; i < 8; i++) this.tone(i % 2 ? 2400 : 1900, i % 2 ? 2400 : 1900, 0.05, 'square', 0.05, i * 0.06); },
+  warn() { if (this.ok('warn', 900)) { this.tone(880, 880, 0.08, 'square', 0.06); this.tone(660, 660, 0.12, 'square', 0.06, 0.1); } },
+  join() { this.notes([64, 67, 71, 76], 0.07, 'square', 0.07); },
+  die() { this.noise(1.0, 0.3, 1400, 80, 0.8); this.notes([67, 64, 60, 55, 52, 48], 0.12, 'sawtooth', 0.07); },
+  teleport() { for (let i = 0; i < 6; i++) this.tone(300 + i * 200, 600 + i * 300, 0.06, 'sine', 0.05, i * 0.03); },
+  stun() { this.tone(1200, 200, 0.25, 'square', 0.05); },
+  trap() { this.notes([48, 55, 60, 63], 0.08, 'sawtooth', 0.06); },
+  wall() { if (this.ok('wall', 60)) this.noise(0.12, 0.12, 900, 300, 1.5); },
+  exit() { this.notes([60, 64, 67, 72, 67, 72, 76, 79, 84], 0.075, 'square', 0.08); this.notes([48, 55, 60], 0.22, 'triangle', 0.08); },
+  // original title theme: a minor-key march, two voices
+  jingle() { this.notes([57, 60, 64, 62, 60, 59, 60, 64, 69, 67, 65, 64, 65, 69, 72], 0.14, 'square', 0.06); this.notes([45, null, 45, null, 41, null, 43, null, 45, null, 41, null, 40, null, 45], 0.14, 'triangle', 0.08); },
+  levelIn() { this.notes([57, 64, 69, 72], 0.09, 'triangle', 0.08); },
+  over() { this.notes([69, 68, 67, 66, 65, 57], 0.2, 'triangle', 0.09); },
+};
+// ---------- optional narrator: browser speech synthesis with original lines (V toggles; M mutes everything) ----------
+const Voice = {
+  on: true, last: 0,
+  say(text, force) {
+    if (!this.on || Snd.muted || !('speechSynthesis' in window)) return;
+    const n = performance.now(); if (!force && n - this.last < 4000) return; this.last = n;
+    try { const u = new SpeechSynthesisUtterance(text); u.rate = 0.92; u.pitch = 0.55; u.volume = 0.8; speechSynthesis.cancel(); speechSynthesis.speak(u); } catch (e) { }
+  },
+  stop() { try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { } },
+};
+
+// ---------- input ----------
+const keys = {};
+// keyboard control sets. P1 is all left hand; P2 sits around the arrow keys.
+const KB = [
+  { id: 'kb1', up: ['KeyW'], down: ['KeyS'], left: ['KeyA'], right: ['KeyD'], fire: ['Space', 'KeyF'], magic: ['KeyE', 'KeyQ'] },
+  { id: 'kb2', up: ['ArrowUp'], down: ['ArrowDown'], left: ['ArrowLeft'], right: ['ArrowRight'], fire: ['ShiftRight', 'Enter', 'NumpadEnter', 'Period', 'Numpad0'], magic: ['Slash', 'NumpadDecimal'] },
+];
+const anyKey = list => list.some(k => keys[k]);
+// gamepads: standard mapping. A/RB fire, B/X/Y magic, Start = join (or pause once joined), D-pad or left stick move
+const PAD = { prev: [] };
+function readPads() {
+  let pads = [];
+  try { pads = navigator.getGamepads ? Array.from(navigator.getGamepads() || []) : []; } catch (e) { pads = []; }
+  const out = [];
+  for (let i = 0; i < pads.length; i++) {
+    const p = pads[i]; if (!p || !p.connected) continue;
+    const b = j => !!(p.buttons[j] && (p.buttons[j].pressed || p.buttons[j].value > 0.5));
+    const ax = p.axes[0] || 0, ay = p.axes[1] || 0;
+    const st = {
+      index: p.index != null ? p.index : i, up: b(12) || ay < -0.45, down: b(13) || ay > 0.45, left: b(14) || ax < -0.45, right: b(15) || ax > 0.45,
+      fire: b(0) || b(5) || b(7), magic: b(1) || b(2) || b(3) || b(4) || b(6), start: b(9), back: b(8),
+    };
+    const pv = PAD.prev[st.index] || {};
+    st.startP = st.start && !pv.start; st.fireP = st.fire && !pv.fire; st.magicP = st.magic && !pv.magic; st.backP = st.back && !pv.back;
+    st.leftP = st.left && !pv.left; st.rightP = st.right && !pv.right;
+    PAD.prev[st.index] = st; out.push(st);
+  }
+  return out;
+}
+// ---------- sprite factory: every sprite is drawn once (with glow) into an offscreen canvas ----------
+function mk(w, h, frames, fn) {
+  const out = [];
+  for (let f = 0; f < frames; f++) {
+    const pad = 12, c = document.createElement('canvas'); c.width = w + pad * 2; c.height = h + pad * 2;
+    const g = c.getContext('2d'); g.translate(c.width / 2, c.height / 2); g.lineCap = 'round'; g.lineJoin = 'round';
+    fn(g, f); out.push(c);
+  }
+  return out;
+}
+function gl(g, col, blur = 8) { g.shadowColor = col; g.shadowBlur = blur; }
+function poly(g, pts, close = true) { g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); if (close) g.closePath(); }
+function circ(g, x, y, r) { g.beginPath(); g.arc(x, y, r, 0, TAU); }
+function rgba(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; }
+const SPR = { hero: [], mon: {}, gen: {}, item: {}, shot: [] };
+const LVL_COLS = {
+  wisp: ['#6fc8ff', '#b49cff', '#f4f8ff'], gnasher: ['#c0622a', '#ff8a2a', '#ffc845'], fiend: ['#b8202c', '#ff3344', '#ff8a6a'],
+  slinger: ['#5f9a3a', '#93d13f', '#d4ff6a'], flicker: ['#7a3cc0', '#b064ff', '#e6b0ff'], hollow: ['#ff2fd0', '#ff2fd0', '#ff2fd0'], pilfer: ['#2ad8c0', '#2ad8c0', '#2ad8c0'],
+};
+function buildSprites() {
+  // ---- heroes: drawn facing "up"; rotated to the facing direction when drawn
+  const heroArt = [
+    (g, f, c, c2) => {   // KORR the Ironclad: broad plated body, horned-less dome helm, twin-headed maul held forward
+      const s = f ? 2 : -2;
+      g.fillStyle = rgba(c, .3); g.strokeStyle = c; g.lineWidth = 2.2; gl(g, c, 9);
+      poly(g, [[-5, 8 + s], [-3, 13 + s]], false); g.stroke(); poly(g, [[5, 8 - s], [3, 13 - s]], false); g.stroke();
+      poly(g, [[-12, -2], [-7, -7], [7, -7], [12, -2], [9, 9], [-9, 9]]); g.fill(); g.stroke();
+      g.strokeStyle = c2; poly(g, [[-12, -2], [-15, 3], [-10, 5]], false); g.stroke(); poly(g, [[12, -2], [15, 3], [10, 5]], false); g.stroke();
+      g.fillStyle = c2; circ(g, 0, -3, 5); g.fill(); g.strokeStyle = '#300'; g.lineWidth = 1.5; poly(g, [[-3, -4], [3, -4]], false); g.stroke();
+      g.strokeStyle = c2; g.lineWidth = 2.5; gl(g, c2, 10); poly(g, [[8, -4], [8, -16]], false); g.stroke();
+      g.fillStyle = c; poly(g, [[3, -17], [13, -17], [13, -13], [3, -13]]); g.fill(); g.stroke();
+    },
+    (g, f, c, c2) => {   // ASHA the Sentinel: round tower shield, crested helm, long glaive
+      const s = f ? 2 : -2;
+      g.strokeStyle = c; g.lineWidth = 2; gl(g, c, 9);
+      poly(g, [[-4, 7 + s], [-3, 13 + s]], false); g.stroke(); poly(g, [[4, 7 - s], [3, 13 - s]], false); g.stroke();
+      g.fillStyle = rgba(c, .3); g.beginPath(); g.ellipse(0, 1, 8, 9, 0, 0, TAU); g.fill(); g.stroke();
+      g.fillStyle = rgba(c2, .5); g.strokeStyle = c2; circ(g, -9, -2, 6.5); g.fill(); g.stroke(); circ(g, -9, -2, 2); g.stroke();
+      g.fillStyle = c2; circ(g, 0, -4, 4.5); g.fill(); g.strokeStyle = c; poly(g, [[0, -10], [0, 1]], false); g.stroke();
+      g.strokeStyle = c2; g.lineWidth = 2; poly(g, [[8, 6], [8, -18]], false); g.stroke(); poly(g, [[5, -14], [8, -21], [11, -14]]); g.stroke();
+    },
+    (g, f, c, c2) => {   // ZEPH the Arcanist: wide star-stitched mantle, hood, orb staff
+      const s = f ? 1.5 : -1.5;
+      g.strokeStyle = c; g.fillStyle = rgba(c, .28); g.lineWidth = 2; gl(g, c, 10);
+      poly(g, [[0, -9], [11 + s, 11], [-11 - s, 11]]); g.fill(); g.stroke();
+      g.fillStyle = c2; circ(g, 0, -5, 5); g.fill(); g.fillStyle = '#221'; circ(g, 0, -6, 2.3); g.fill();
+      g.strokeStyle = c2; poly(g, [[-4, 5], [0, 2], [4, 5], [0, 8]]); g.stroke();
+      g.strokeStyle = '#ffeebb'; g.lineWidth = 2; poly(g, [[-9, 6], [-9, -15]], false); g.stroke();
+      g.fillStyle = '#fff'; gl(g, '#fff6a0', 14); circ(g, -9, -17, 3.5); g.fill();
+    },
+    (g, f, c, c2) => {   // LIRA the Ranger: lean scout in a peaked cowl, recurve bow drawn forward
+      const s = f ? 2.5 : -2.5;
+      g.strokeStyle = c; g.lineWidth = 2; g.fillStyle = rgba(c, .3); gl(g, c, 9);
+      poly(g, [[-3, 6 + s], [-4, 13 + s]], false); g.stroke(); poly(g, [[3, 6 - s], [4, 13 - s]], false); g.stroke();
+      poly(g, [[0, -6], [7, 2], [4, 8], [-4, 8], [-7, 2]]); g.fill(); g.stroke();
+      g.fillStyle = c2; poly(g, [[0, -14], [5, -4], [0, -1], [-5, -4]]); g.fill();
+      g.strokeStyle = c2; g.lineWidth = 2; g.beginPath(); g.arc(0, -4, 12, -Math.PI * 0.85, -Math.PI * 0.15); g.stroke();
+      g.lineWidth = 1; poly(g, [[-10, -10], [0, -3], [10, -10]], false); g.stroke();
+    },
+  ];
+  CLASSES.forEach((cl, i) => { SPR.hero[i] = mk(36, 40, 2, (g, f) => heroArt[i](g, f, cl.col, cl.col2)); });
+  // ---- hero shots (drawn pointing up)
+  SPR.shot[0] = mk(22, 22, 2, (g, f) => { g.rotate(f * Math.PI / 4); g.strokeStyle = '#ffb0a0'; g.fillStyle = '#ff3b4e'; g.lineWidth = 2; gl(g, '#ff3b4e', 12); poly(g, [[0, -10], [4, -3], [10, 0], [4, 3], [0, 10], [-4, 3], [-10, 0], [-4, -3]]); g.fill(); g.stroke(); });
+  SPR.shot[1] = mk(10, 22, 1, g => { g.strokeStyle = '#b0d4ff'; g.lineWidth = 2.5; gl(g, '#3d8bff', 12); poly(g, [[0, 9], [0, -6]], false); g.stroke(); g.fillStyle = '#fff'; poly(g, [[-4, -4], [0, -11], [4, -4]]); g.fill(); });
+  SPR.shot[2] = mk(16, 16, 2, (g, f) => { gl(g, '#ffd23d', 16); g.fillStyle = f ? '#fff3b0' : '#ffd23d'; circ(g, 0, 0, 6); g.fill(); g.fillStyle = '#fff'; circ(g, 0, 0, 3); g.fill(); });
+  SPR.shot[3] = mk(6, 20, 1, g => { g.strokeStyle = '#b8ffd6'; g.lineWidth = 1.6; gl(g, '#3dff8b', 10); poly(g, [[0, 9], [0, -8]], false); g.stroke(); poly(g, [[-3, -5], [0, -9], [3, -5]], false); g.stroke(); poly(g, [[-2, 9], [0, 6], [2, 9]], false); g.stroke(); });
+  // ---- monsters: one sprite per level x 2 animation frames
+  const monArt = {
+    wisp: (g, f, c, L) => {   // a teardrop flame-spirit with trailing tendrils
+      g.strokeStyle = c; g.fillStyle = rgba(c, .35); g.lineWidth = 2; gl(g, c, 12);
+      const k = 0.8 + L * 0.1, t = f ? 3 : -3;
+      g.beginPath(); g.moveTo(0, -12 * k); g.quadraticCurveTo(11 * k, -2, 7 * k, 6 * k); g.quadraticCurveTo(0, 10 * k, -7 * k, 6 * k); g.quadraticCurveTo(-11 * k, -2, 0, -12 * k); g.fill(); g.stroke();
+      g.lineWidth = 1.6; for (let i = -1; i <= 1; i++) { g.beginPath(); g.moveTo(i * 5 * k, 7 * k); g.quadraticCurveTo(i * 5 * k + t, 12 * k, i * 4 * k - t, 15 * k); g.stroke(); }
+      g.fillStyle = '#fff'; circ(g, -3 * k, -1, 1.8); g.fill(); circ(g, 3 * k, -1, 1.8); g.fill();
+    },
+    gnasher: (g, f, c, L) => {   // squat shell-backed bruiser with tusks and a spiked cudgel
+      const k = 0.85 + L * 0.08, s = f ? 2 : -2;
+      g.strokeStyle = c; g.fillStyle = rgba(c, .32); g.lineWidth = 2; gl(g, c, 9);
+      poly(g, [[-10 * k, 2], [-6 * k, -8 * k], [6 * k, -8 * k], [10 * k, 2], [6 * k, 10 * k], [-6 * k, 10 * k]]); g.fill(); g.stroke();
+      poly(g, [[-6 * k, -8 * k], [-4 * k, -12 * k], [-2 * k, -8 * k]], false); g.stroke(); poly(g, [[2 * k, -8 * k], [4 * k, -12 * k], [6 * k, -8 * k]], false); g.stroke();
+      g.strokeStyle = '#fff'; g.lineWidth = 1.6; poly(g, [[-4, 2], [-3, 6]], false); g.stroke(); poly(g, [[4, 2], [3, 6]], false); g.stroke();
+      g.fillStyle = '#fff'; circ(g, -3.5, -2, 1.6); g.fill(); circ(g, 3.5, -2, 1.6); g.fill();
+      g.strokeStyle = c; g.lineWidth = 2.2; poly(g, [[11 * k, 4], [14 * k, -9 + s]], false); g.stroke(); circ(g, 14 * k, -10 + s, 3); g.stroke();
+    },
+    fiend: (g, f, c, L) => {   // ember-cored diamond with flared wings and a slit maw
+      const k = 0.85 + L * 0.08, w = f ? 3 : 0;
+      g.strokeStyle = c; g.fillStyle = rgba(c, .3); g.lineWidth = 2; gl(g, c, 11);
+      poly(g, [[-4, -3], [-14 * k, -9 * k - w], [-11 * k, 3], [-4, 2]]); g.fill(); g.stroke();
+      poly(g, [[4, -3], [14 * k, -9 * k - w], [11 * k, 3], [4, 2]]); g.fill(); g.stroke();
+      poly(g, [[0, -11 * k], [7 * k, 0], [0, 11 * k], [-7 * k, 0]]); g.fill(); g.stroke();
+      g.fillStyle = '#ffd27a'; gl(g, '#ffb030', 12); circ(g, 0, 1, 3); g.fill();
+      g.fillStyle = '#fff'; poly(g, [[-4, -5], [-1, -4], [-4, -3]]); g.fill(); poly(g, [[4, -5], [1, -4], [4, -3]]); g.fill();
+    },
+    slinger: (g, f, c, L) => {   // little one-eyed pebble hurler on stubby legs
+      const k = 0.8 + L * 0.08, a = f ? -0.6 : 0.4;
+      g.strokeStyle = c; g.fillStyle = rgba(c, .32); g.lineWidth = 2; gl(g, c, 9);
+      poly(g, [[-4, 6 * k], [-6, 11 * k]], false); g.stroke(); poly(g, [[4, 6 * k], [6, 11 * k]], false); g.stroke();
+      circ(g, 0, 0, 8 * k); g.fill(); g.stroke();
+      g.fillStyle = '#fff'; circ(g, 0, -1, 3.5); g.fill(); g.fillStyle = '#111'; circ(g, 0.8, -1, 1.6); g.fill();
+      g.strokeStyle = c; g.save(); g.rotate(a); poly(g, [[7 * k, 0], [13 * k, -7 * k]], false); g.stroke(); g.fillStyle = '#ddd'; circ(g, 13 * k, -8 * k, 2.6); g.fill(); g.restore();
+    },
+    flicker: (g, f, c, L) => {   // tall hooded phantom-caster with floating glowing hands
+      const k = 0.85 + L * 0.08, h = f ? 2 : -2;
+      g.strokeStyle = c; g.fillStyle = rgba(c, .3); g.lineWidth = 2; gl(g, c, 12);
+      poly(g, [[0, -13 * k], [8 * k, 10 * k], [3, 7 * k], [0, 11 * k], [-3, 7 * k], [-8 * k, 10 * k]]); g.fill(); g.stroke();
+      g.fillStyle = '#000'; g.beginPath(); g.ellipse(0, -4 * k, 3.5, 4.5, 0, 0, TAU); g.fill();
+      g.fillStyle = '#fff'; circ(g, -1.4, -4 * k, 1); g.fill(); circ(g, 1.4, -4 * k, 1); g.fill();
+      g.fillStyle = c; gl(g, '#fff', 10); circ(g, -11 * k, h, 2.6); g.fill(); circ(g, 11 * k, -h, 2.6); g.fill();
+    },
+    hollow: (g, f) => {   // THE HOLLOW: a void sphere ringed by a slow crown of eyes and spines
+      g.rotate(f * 0.4);
+      g.strokeStyle = '#ff2fd0'; g.lineWidth = 2; gl(g, '#ff2fd0', 16);
+      for (let i = 0; i < 8; i++) { const a = i / 8 * TAU; poly(g, [[Math.cos(a) * 10, Math.sin(a) * 10], [Math.cos(a + 0.2) * 16, Math.sin(a + 0.2) * 16]], false); g.stroke(); }
+      g.fillStyle = '#05000a'; circ(g, 0, 0, 10); g.fill(); g.stroke();
+      g.fillStyle = '#ffd0f6'; gl(g, '#ff9cf0', 8); for (let i = 0; i < 5; i++) { const a = i / 5 * TAU; circ(g, Math.cos(a) * 6, Math.sin(a) * 6, 1.5); g.fill(); }
+      g.fillStyle = '#fff'; circ(g, 0, 0, 2); g.fill();
+    },
+    pilfer: (g, f) => {   // PILFER: masked dart-runner with a loot sack
+      const s = f ? 3 : -3, c = '#2ad8c0';
+      g.strokeStyle = c; g.fillStyle = rgba(c, .3); g.lineWidth = 2; gl(g, c, 10);
+      poly(g, [[-3, 5], [-6 + s, 12]], false); g.stroke(); poly(g, [[3, 5], [6 - s, 12]], false); g.stroke();
+      poly(g, [[0, -10], [6, -2], [4, 6], [-4, 6], [-6, -2]]); g.fill(); g.stroke();
+      g.fillStyle = '#000'; poly(g, [[-6, -4], [6, -4], [6, -1], [-6, -1]]); g.fill(); g.fillStyle = '#fff'; circ(g, -2.5, -2.5, 1); g.fill(); circ(g, 2.5, -2.5, 1); g.fill();
+      g.strokeStyle = '#ffd23d'; g.fillStyle = rgba('#ffd23d', .4); circ(g, 9, 3, 4); g.fill(); g.stroke();
+    },
+  };
+  for (const t in monArt) SPR.mon[t] = [1, 2, 3].map(L => mk(34, 34, 2, (g, f) => monArt[t](g, f, LVL_COLS[t][L - 1], L)));
+  // ---- generators: wisp urns (bone-pile role) and rune forges (block role); level shown by rings/bars
+  for (const t of ['wisp', 'gnasher', 'fiend', 'slinger', 'flicker', 'hollow']) {
+    SPR.gen[t] = [1, 2, 3].map(L => mk(32, 32, 1, g => {
+      const c = LVL_COLS[t][2];
+      if (t === 'wisp') {
+        g.strokeStyle = c; g.fillStyle = rgba('#6fc8ff', .15 + L * .08); g.lineWidth = 2; gl(g, '#6fc8ff', 6 + L * 4);
+        g.beginPath(); g.moveTo(-6, -12); g.lineTo(6, -12); g.quadraticCurveTo(15, 0, 8, 12); g.lineTo(-8, 12); g.quadraticCurveTo(-15, 0, -6, -12); g.fill(); g.stroke();
+        g.lineWidth = 1.3; for (let i = 0; i < L; i++) { poly(g, [[-8 + i * 6, -4], [-5 + i * 6, 1], [-8 + i * 6, 6]], false); g.stroke(); }
+        g.fillStyle = '#fff'; circ(g, 0, -12, 2 + L * 0.6); g.fill();
+      } else {
+        const col = LVL_COLS[t][1];
+        g.strokeStyle = col; g.fillStyle = rgba(col, .12 + L * .07); g.lineWidth = 2; gl(g, col, 6 + L * 4);
+        poly(g, [[-13, -13], [13, -13], [13, 13], [-13, 13]]); g.fill(); g.stroke();
+        poly(g, [[-13, -13], [-8, -8], [8, -8], [13, -13]], false); g.stroke(); poly(g, [[-8, -8], [-8, 8], [8, 8], [8, -8]], false); g.stroke();
+        g.fillStyle = '#fff'; for (let i = 0; i < L; i++) { g.fillRect(-6 + i * 5, 2, 3, 5); }
+        g.strokeStyle = '#fff'; g.lineWidth = 1.4; poly(g, [[-4, -3], [0, -6], [4, -3]], false); g.stroke();
+      }
+    })[0]);
+  }
+  // ---- items
+  const it = SPR.item;
+  it.key = mk(26, 26, 1, g => { g.strokeStyle = '#ffd23d'; g.lineWidth = 2.5; gl(g, '#ffb000', 10); circ(g, -6, 0, 5); g.stroke(); poly(g, [[-1, 0], [11, 0], [11, 5]], false); g.stroke(); poly(g, [[7, 0], [7, 4]], false); g.stroke(); })[0];
+  it.ration = mk(28, 26, 1, g => { g.strokeStyle = '#ffae5c'; g.fillStyle = 'rgba(255,150,60,.35)'; g.lineWidth = 2; gl(g, '#ff9a3c', 10); g.beginPath(); g.ellipse(0, 3, 11, 7, 0, 0, TAU); g.fill(); g.stroke(); g.strokeStyle = '#fff2c0'; for (let i = -1; i <= 1; i++) { poly(g, [[i * 5 - 2, 0], [i * 5 + 2, 5]], false); g.stroke(); } g.strokeStyle = '#5cff7a'; poly(g, [[0, -4], [4, -10], [8, -8]], false); g.stroke(); })[0];
+  it.tonic = mk(24, 28, 1, g => { g.strokeStyle = '#ffe66a'; g.fillStyle = 'rgba(255,220,80,.3)'; g.lineWidth = 2; gl(g, '#ffd23d', 10); poly(g, [[-3, -12], [3, -12], [3, -7], [9, -2], [9, 11], [-9, 11], [-9, -2], [-3, -7]]); g.fill(); g.stroke(); g.strokeStyle = '#ff6a3d'; g.lineWidth = 1.6; poly(g, [[-6, 1], [-2, 5], [2, 1], [6, 5]], false); g.stroke(); poly(g, [[-6, 6], [-2, 10], [2, 6], [6, 10]], false); g.stroke(); })[0];
+  it.flask = mk(24, 28, 1, g => { g.strokeStyle = '#7ab8ff'; g.fillStyle = 'rgba(60,140,255,.4)'; g.lineWidth = 2; gl(g, '#3d8bff', 12); poly(g, [[-2.5, -12], [2.5, -12], [2.5, -5]], false); circ(g, 0, 3, 8.5); g.fill(); g.stroke(); poly(g, [[-2.5, -12], [-2.5, -5]], false); g.stroke(); poly(g, [[2.5, -12], [2.5, -5]], false); g.stroke(); g.fillStyle = '#fff'; for (let i = 0; i < 5; i++) { const a = -Math.PI / 2 + i * TAU / 5; circ(g, Math.cos(a) * 3.5, 3 + Math.sin(a) * 3.5, 1); g.fill(); } })[0];
+  it.flaskx = mk(24, 28, 1, g => { g.strokeStyle = '#ffa04a'; g.fillStyle = 'rgba(255,130,40,.45)'; g.lineWidth = 2; gl(g, '#ff8a2a', 12); circ(g, 0, 3, 8.5); g.fill(); g.stroke(); g.strokeRect(-3, -12, 6, 7); g.strokeStyle = '#ddd'; g.lineWidth = 2.5; poly(g, [[-8, 3], [8, 3]], false); g.stroke(); })[0];
+  it.cache = mk(28, 24, 1, g => { g.strokeStyle = '#ffd23d'; g.fillStyle = 'rgba(255,190,40,.25)'; g.lineWidth = 2; gl(g, '#ffc000', 10); g.strokeRect(-11, -4, 22, 13); g.fillRect(-11, -4, 22, 13); poly(g, [[-11, -4], [-8, -10], [8, -10], [11, -4]]); g.stroke(); g.fillStyle = '#3dfcff'; gl(g, '#3dfcff', 10); poly(g, [[0, -1], [4, 3], [0, 7], [-4, 3]]); g.fill(); })[0];
+  it.bag = mk(24, 26, 1, g => { g.strokeStyle = '#ffd23d'; g.fillStyle = 'rgba(255,190,40,.3)'; g.lineWidth = 2; gl(g, '#ffc000', 10); g.beginPath(); g.moveTo(-3, -8); g.quadraticCurveTo(-12, 10, 0, 11); g.quadraticCurveTo(12, 10, 3, -8); g.closePath(); g.fill(); g.stroke(); poly(g, [[-5, -10], [5, -10]], false); g.stroke(); g.fillStyle = '#fff'; g.font = 'bold 9px ' + FONT; g.textAlign = 'center'; g.fillText('$', 0, 6); })[0];
+  it.veil = mk(26, 22, 1, g => { g.strokeStyle = '#c0ffff'; g.lineWidth = 2; gl(g, '#3dfcff', 12); g.beginPath(); g.moveTo(-11, 0); g.quadraticCurveTo(0, -11, 11, 0); g.quadraticCurveTo(0, 11, -11, 0); g.stroke(); g.setLineDash([2, 3]); circ(g, 0, 0, 4); g.stroke(); })[0];
+  it.mirror = mk(24, 28, 1, g => { g.strokeStyle = '#e8e8ff'; g.fillStyle = 'rgba(220,220,255,.3)'; g.lineWidth = 2; gl(g, '#ffffff', 12); poly(g, [[0, -12], [9, 0], [0, 12], [-9, 0]]); g.fill(); g.stroke(); poly(g, [[-4, -2], [4, -2], [1, 4]], false); g.stroke(); })[0];
+  it.cider = mk(22, 28, 1, g => { g.strokeStyle = '#a0ff3d'; g.fillStyle = 'rgba(120,255,60,.3)'; g.lineWidth = 2; gl(g, '#7aff3d', 10); poly(g, [[-3, -12], [3, -12], [3, -5], [7, 0], [7, 11], [-7, 11], [-7, 0], [-3, -5]]); g.fill(); g.stroke(); })[0];
+  for (const u of UPGRADES) it['up_' + u] = mk(24, 30, 1, g => { const c = UP_COL[u]; g.strokeStyle = c; g.fillStyle = rgba(c, .35); g.lineWidth = 2; gl(g, c, 12); poly(g, [[-3, -13], [3, -13], [3, -6], [8, -1], [8, 12], [-8, 12], [-8, -1], [-3, -6]]); g.fill(); g.stroke(); g.fillStyle = '#fff'; g.font = 'bold 10px ' + FONT; g.textAlign = 'center'; g.fillText({ armor: 'A', magic: 'M', shotPow: 'P', shotSpd: 'S', speed: 'R', fight: 'F' }[u], 0, 8); })[0];
+  // ---- enemy missiles
+  SPR.fireball = mk(14, 14, 2, (g, f) => { gl(g, '#ff6a20', 14); g.fillStyle = f ? '#ffd27a' : '#ff8a3d'; circ(g, 0, 0, 5); g.fill(); g.fillStyle = '#fff'; circ(g, 0, 0, 2); g.fill(); });
+  SPR.rock = mk(10, 10, 1, g => { gl(g, '#d4ff6a', 8); g.fillStyle = '#e8e8d0'; poly(g, [[-4, -2], [-1, -4], [4, -2], [3, 3], [-2, 4]]); g.fill(); })[0];
+}
+// ---------- the dungeon: 20 hand-built levels (all original layouts) ----------
+// Legend  # wall  % crumbling wall (shoot it)  D door (key)  T trap plate  V wall removed by a trap plate  Z stun plate  P portal
+//         E exit (next level)  J jump exit (to level .jump)  S start   . floor
+// items   k key  f ration  j tonic jug (breakable food)  p nova flask (breakable)  q iron flask (unbreakable)  $ cache
+//         v veil charm (invisibility)  r mirror tonic (rebounding shots)  u power elixir (permanent upgrade)
+// spawners G wisp urn  B gnasher forge  I cinderfiend forge  L pebbler forge  O flicker forge  X hollow forge (rare)
+// monsters w wisp  b gnasher  i cinderfiend  l pebbler  o flicker  H the hollow
+// Every map is enclosed in a wall automatically; short rows are padded with floor.
+const LEVELS = [
+{ name: 'THE GATEHOUSE', hint: 'SHOOT THE WISP URNS TO STOP THE WISPS', gl: 1, jump: 4, map: [
+'S.........#.........#...........$...',
+'..........#....G....#...............',
+'...f......#.........#....w....w.....',
+'..........#..w...w..#...............',
+'..........D.........#......G........',
+'####..#####.........######...#######',
+'...#......#####..####...............',
+'.$.#..............................k.',
+'...#....w.....w.........w...........',
+'...#.........####.........#####D####',
+'...D.........#..#.........#.........',
+'####.........#G.#.........#...$.....',
+'.k...........#..#.........#....f....',
+'..G....p.....##.#.........#.........',
+'.........................w#.......J.',
+'######....................#D#.......',
+'.....#..########..######..#.........',
+'..f..#..#......#..#....#..##########',
+'.....#..#..$...#..#.E..#............',
+'..w.....#......D..#....#....G.......',
+'.....#..#......#..#....D............',
+'######..########..######......$...k.',
+'....................................']},
+{ name: 'GNASHER BARRACKS', hint: 'PUSH INTO A MONSTER TO FIGHT IT HAND TO HAND', gl: 1, map: [
+'S.......#..........#..........#.....',
+'........#....B.....#....B.....#..$..',
+'..f.....#..........#..........#.....',
+'........D....b..b..D...b..b...D.....',
+'#####.###..........#..........#.....',
+'....#.#.#####.######.####.#####..k..',
+'..$.#.#.....................b.......',
+'....#.#..b.....j.......b............',
+'....#.#####..######D######..######..',
+'..k.....#....#...........#..#.......',
+'........#..B.#..$..B..$..#..#..B....',
+'####D####....#...........#..#.......',
+'.............#.....f.....#..D.......',
+'....b........#...........#..#.......',
+'..B......b...######.######..###D####',
+'.......................b............',
+'##########.........................f',
+'....$.....#..####D####....#########.',
+'..........D..#.......#....#.......#.',
+'...f......#..#...E...#....#...$...#.',
+'..........#..#.......#....#.......#.',
+'####.######..#########....###D#####.',
+'....................b...............']},
+{ name: 'THE SPIRAL', hint: 'SOME WALLS CRUMBLE UNDER FIRE', gl: 2, jump: 6, map: [
+'S.................................G.',
+'.###############################....',
+'.#.............................#.w..',
+'.#.############.##############.#....',
+'.#.#.........................#.#....',
+'.#.#.#######################.#.#..f.',
+'.#.#.#.........G...........#.#.#....',
+'.#.#.#.###################.#.#.#....',
+'.#.#.#.#........$........#.#.#.#..k.',
+'.#.#.#.#.#######D#######.#.#.#.#....',
+'.#.#.#.#.#......E......#.#.#.#.#....',
+'.#.#.#.#.#.............#.#.#.#.#....',
+'.#.#.#.#.###############.#.#.#.#....',
+'.#.#.#.#.......w.........#.#.#.#.w..',
+'.#.#.#.############.######.#.#.#....',
+'.#.#.#.....................#.#.#....',
+'.#.#.##########.############.#.#....',
+'.#.#.........G...............#.#..p.',
+'.#.###########################.#....',
+'.#.......w.....................#....',
+'.##############%%###############.G..',
+'%%%.....j...........%%%%..........k.',
+'.J%...........w.....%..$...........$']},
+{ name: 'THE TREASURY', hint: 'TREASURE SCORES 100 POINTS', gl: 2, map: [
+'S..........#$$$#..........#$$$#.....',
+'...........#$$$#....w.....#$$$#..G..',
+'....f......##D##..........##D##.....',
+'....................................',
+'..G....k......w.......k.......w.....',
+'....................................',
+'######D######....B.....######D######',
+'#$$$$$$$$$$$#..........#$$$$$$$$$$$#',
+'#$$$$$$$$$$$#....j.....#$$$$$$$$$$$#',
+'#############..........#############',
+'....w..............b..........w.....',
+'.........k.....................k....',
+'.......####################.........',
+'..B....#$$$$$$$$$$$$$$$$$$#....B....',
+'.......#$$$$$$$$$$$$$$$$$$#.........',
+'.......#########D##########.........',
+'....f......................f........',
+'..........#####D#####D#####.........',
+'..G.......#.........#.....#....G....',
+'..........#....E....#..u..#.........',
+'..........#.........#.....#.........',
+'..........###########.....#.........',
+'.....................######.........']},
+{ name: 'EMBER GALLERIES', hint: 'CINDERFIENDS SPIT FIRE DOWN LONG HALLS', gl: 2, jump: 8, map: [
+'S...................................',
+'###########################.........',
+'.................................I..',
+'..I.............i.........i.........',
+'.........................######.####',
+'##########.##########...............',
+'..........f..........#...p..........',
+'.##################..#..............',
+'..............i......#######..######',
+'.......I.........................f..',
+'###########.###########.............',
+'.......................#####.#####..',
+'..k......i.......I.................J',
+'.........................###########',
+'#####.#############.................',
+'.....................i.........I....',
+'.....I..............................',
+'#####################.#######D######',
+'..............$.....#...............',
+'..j.................#.......E.......',
+'.........G..........D...............',
+'....................#..........$....']},
+{ name: 'PEBBLER RAMPARTS', hint: 'PEBBLERS THROW OVER WALLS - GET CLOSE', gl: 2, map: [
+'S.......#####..........#####........',
+'........#.L.#....w.....#.L.#....G...',
+'..f.....#...#..........#...#........',
+'........##.##..........##.##........',
+'....................................',
+'..####.........####...........####..',
+'..#L.#...b.....#$.#...b.......#L.#..',
+'..#..#.........#..#...........#..#..',
+'..##.#.........##D#...........#.##..',
+'.........B..............B...........',
+'.....k..............................',
+'###########..............###########',
+'.........#......####......#.........',
+'..L......#......#LL#......#.....L...',
+'.........#......#..#......#.........',
+'....j....D......####......D....q....',
+'.........#................#.........',
+'.....w...#.......B........#..w......',
+'###.######################.######.##',
+'....................................',
+'..G.......k........E.........k...G..',
+'....................................']},
+{ name: 'CRYPT OF THE HOLLOW', hint: 'ONLY MAGIC CAN BANISH THE HOLLOW', gl: 2, map: [
+'S.......#...........................',
+'........#...p.......G.........p.....',
+'..q.....#...........................',
+'........#.....##############.....q..',
+'........#.....#............#........',
+'#####.###.....#..H......H..#........',
+'..............#.....$$.....#........',
+'..............#..H......H..#........',
+'..w...........#............#....w...',
+'..............######DD######........',
+'.......G............................',
+'.............k..........k...........',
+'#############......w......##########',
+'...........#..............#.........',
+'..f........#...##########.#....f....',
+'...........#...#...H....#.#.........',
+'.....p.....D...#..$$$...#.D.....p...',
+'...........#...#........#.#.........',
+'...........#...####D#####.#.........',
+'..G........#..............#.....G...',
+'###########################D########',
+'........................E...........']},
+{ name: 'THE SPRING TRAP', hint: 'STEP ON A GLOWING PLATE TO MOVE THE WALLS', gl: 2, map: [
+'S.........................#.........',
+'..........w.......B.......#....G....',
+'....f.....................#.........',
+'..........................#.........',
+'#########.##########......VVVVVVVVVV',
+'........#.#........#................',
+'..G.....#.#...$....#.......b........',
+'........#.#........#................',
+'........#.#####.####...##########...',
+'..k.....#...............#.......#...',
+'........#######.........#...E...#...',
+'..............#.........#.......#...',
+'..B...........#.........####V####...',
+'..............#.....................',
+'##########.####......B.......I......',
+'.........#......##################..',
+'...T.....#.....j#................#..',
+'.........#......#.....$...$......#..',
+'.........D......#................#..',
+'....i....#......#####VVVVVV#######..',
+'.........#..........................',
+'.........#.....G..........f.........']},
+{ name: 'CRUMBLING HALLS', hint: 'BLAST THROUGH THE CRACKED WALLS', gl: 2, map: [
+'S.....%.......%.......%.......%.....',
+'......%...G...%...w...%...B...%..f..',
+'......%.......%.......%.......%.....',
+'%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%.%',
+'......%.......%...$...%.......%.....',
+'..b...%...B...%.......%...G...%..k..',
+'......%.......%...j...%.......%.....',
+'.%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%',
+'......#.......#.......#.......#.....',
+'..f...#...I...#...$...#...B...%.....',
+'......#.......#.......#.......#..p..',
+'%%%%%%#%%%%%%%#%%%%%%%#%%%%%%%#%%%%%',
+'......%.......%.......%.......%.....',
+'..G...%...w...%...L...%...w...%..G..',
+'......%.......%.......%.......%.....',
+'.%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%',
+'......%.......%.......%.......%.....',
+'..$...%...B...%...E...%...I...%..$..',
+'......%.......%.......%.......%.....']},
+{ name: 'PORTAL ISLES', hint: 'PORTALS JUMP YOU TO THE NEAREST PORTAL', gl: 2, map: [
+'S.......P..#........................',
+'...........#..........G.............',
+'..f........#.............P..........',
+'...........#........................',
+'#############......############.....',
+'...........#####.###...............',
+'..........P...#.#.........B.........',
+'..............#.#..................',
+'#######################.###########',
+'.................#.................',
+'..I....P.........#......P.....$....',
+'.................#.................',
+'..##########################.######',
+'..#.................................',
+'..#..P......B..........G.........k..',
+'..#.................................',
+'..##########.#######################',
+'...........#.#.........#...........',
+'....$......#.#....P....D.....E.....',
+'...........#.#.........#...........',
+'...........#.###########...........',
+'............P.......................']},
+{ name: 'PHANTOM CHAPEL', hint: 'FLICKERS FADE OUT - SHOTS PASS THROUGH THEM', gl: 3, map: [
+'S..................................',
+'....######.....######.....######...',
+'....#..O.#.....#.$..#.....#..O.#...',
+'....#....#.....#....#.....#....#...',
+'....##.###.....###D##.....###.##...',
+'...................................',
+'..f......o..........o..........f...',
+'...................................',
+'..#####################.#########..',
+'..#.............................#..',
+'..#..O.....$.....v.....$.....O..#..',
+'..#.............................#..',
+'..#######.###########.#######.###..',
+'.........................k.........',
+'..G.....o......j........o.......G..',
+'...................................',
+'###########.........################',
+'..........#####D#####..............',
+'..........#.........#..............',
+'..k.......#....E....#.......p......',
+'..........#.........#..............']},
+{ name: 'PILLAR FOREST', hint: 'SMALL SHOTS SLIP BETWEEN DIAGONAL PILLARS', gl: 2, map: [
+'S..................................',
+'...#.#.#.#.#.#.#.#.#.#.#.#.#.#.#...',
+'..#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#..',
+'...#.#.#.#.#.#.#.#.#.#.#.#.#.#.#...',
+'..f......B..........w........G.....',
+'...#.#.#.#.#.#.#.#.#.#.#.#.#.#.#...',
+'..#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#..',
+'...#.#.#.#.#.#.#.#.#.#.#.#.#.#.#...',
+'..G........$........i......B....k..',
+'...#.#.#.#.#.#.#.#.#.#.#.#.#.#.#...',
+'..#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#..',
+'...#.#.#.#.#.#.#.#.#.#.#.#.#.#.#...',
+'..j......I.........w.......G.......',
+'...#.#.#.#.#.#.#.#.#.#.#.#.#.#.#...',
+'..#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#..',
+'...#.#.#.#.#.#.#.#.#.#.#.#.#.#.#...',
+'..B.........u.......f.......E......']},
+{ name: 'THE MOAT', hint: 'THE KEEP IS LOCKED - FIND THE KEYS OUTSIDE', gl: 2, map: [
+'S..................................',
+'..G...........w........w.......G...',
+'...................................',
+'....###########################....',
+'....#.........................#....',
+'....#..#######################.....',
+'....#..#.....................#.....',
+'.k..#..#..#######D#######....#..k..',
+'....#..#..#.............#....#.....',
+'....#B.#..#....$...$....#....#.....',
+'..f.#..#..D......E......D....#..f..',
+'....#..#..#....$...$....#....#.....',
+'....#..#..#.............#....#.....',
+'....#..#..#######D#######....#.....',
+'....#..#.....................#.....',
+'....#..########.##############.....',
+'....#.....b..........b.........#...',
+'....############################...',
+'...................................',
+'..B.....p......j......p.........I..']},
+{ name: 'CHOOSE YOUR FATE', hint: 'EACH EXIT LEADS SOMEWHERE DIFFERENT', gl: 2, jump: 17, map: [
+'....................S...............',
+'....................................',
+'.....######..................######.',
+'.....#....#.......w..w.......#....#.',
+'..G..#.E..#..................#.J..#.',
+'.....#....#.....B......B.....#....#.',
+'.....###D##..................###D##.',
+'....................................',
+'..k......################......k....',
+'.........#$$$$$$$$$$$$$$#...........',
+'.........#$$$$$$$$$$$$$$#.......G...',
+'.........#######D########...........',
+'.....f.......................f......',
+'..I.......w............w........I...',
+'....................................',
+'####..########################..####',
+'....................................',
+'..J....................k......E.....']},
+{ name: 'SHOCK FLOOR', hint: 'STUN PLATES FREEZE YOU IN PLACE', gl: 3, map: [
+'S.......ZZZZ.........ZZZZ...........',
+'........ZZZZ...G.....ZZZZ.....B.....',
+'..f.....ZZZZ.........ZZZZ...........',
+'........ZZZZ.........ZZZZ...........',
+'ZZZZ....ZZZZ...ZZZZ..ZZZZ....ZZZZZZZ',
+'...........................b........',
+'..k.......ZZZ...$...ZZZ.............',
+'..........ZZZ.......ZZZ......j......',
+'#######.#########.##########.#######',
+'......Z.Z...........Z.Z.............',
+'..B...Z.Z...I.......Z.Z...G.....k...',
+'......Z.Z...........Z.Z.............',
+'.ZZZZZZ.ZZZZZZZZZ.ZZZ.ZZZZZZZZZZ.ZZZ',
+'....................................',
+'..G.......f.........ZZZZ.......p....',
+'..................ZZZZZZZZ..........',
+'######D#######################D#####',
+'....................................',
+'..$..........E.................$....']},
+{ name: 'GENERATOR NEST', hint: 'FLASKS CAN CLEAR A WHOLE ROOM', gl: 3, map: [
+'S.....#.....G.....G.....G.....#....',
+'......#.......................#....',
+'..q...#...G.....B.....G.....B.#.q..',
+'......#.......................#....',
+'......#.....B.....G.....B.....#....',
+'......###########D#############....',
+'..f................................',
+'...........p.........p.............',
+'###############.......#############',
+'.....I.....I...........I.....I.....',
+'..........................f........',
+'.....L.....I.....q.....I.....L.....',
+'...................................',
+'..#########################.#####..',
+'..#.......G........G.......k.....#.',
+'..#..k.......B.........B.........#.',
+'..#.......G........G.............#.',
+'..##################D#############.',
+'...................................',
+'..............E....................']},
+{ name: 'THE STAIRS', hint: 'KEEP MOVING - THE CLOCK IS YOUR HEALTH', gl: 3, map: [
+'S...#...............................',
+'.....#.........G.......w............',
+'..f...#.............................',
+'.......#................#...........',
+'........#................#.......B..',
+'.....b...#................#.........',
+'..........#................#........',
+'...........#....I...........#.......',
+'............#................#......',
+'.....G.......#........$.......#.....',
+'..............#................#....',
+'...............#.......j........#...',
+'...B............#................#..',
+'.................#.......L........#.',
+'.......k..........#.................',
+'...................#................',
+'.....................#........G.....',
+'..f.................#...............',
+'...................#................',
+'..I...............#.............E...']},
+{ name: 'THE LABYRINTH', hint: 'EVERY WRONG TURN COSTS LIFE', gl: 3, map: [
+'S.#.......#.......#...........#....',
+'..#.#####.#.#####.#.#########.#.##.',
+'..#.#...#...#...#...#.......#...#..',
+'..#.#.#.#####.#.#####.#####.#####.#',
+'....#.#.....G.#.......#.B.#........',
+'#####.#######.#########...#######.#',
+'.....f#.......#.......#.#.......#..',
+'.###.##.#####.#.#####.#.#.#####.##.',
+'.#k#..........#.#..$#...#.#..G#....',
+'.#.##########.#.#.###########.#.##.',
+'.#.....w......#.#.......w.....#.#..',
+'.#######.######.#######.#######.#.#',
+'.......#.#.....I#.....#.#.......#..',
+'.#####.#.#.######.###.#.#.#######..',
+'.#.B.#...#........#.j.#...#.....#..',
+'.#...#############.####.###.###.#.#',
+'.#...............#.........#.k.#...',
+'.###############.#########.#####.#.',
+'.........G.....#...........D...E#..']},
+{ name: 'HORDE HALL', hint: 'STAY TOGETHER AND SHARE THE FOOD', gl: 3, map: [
+'S..................................',
+'......G.....B.....I.....B.....G....',
+'...................................',
+'..b..w..b..w..b..w..b..w..b..w..b..',
+'...................................',
+'..f.....i.......o.......i.....f....',
+'...................................',
+'###.######.#######.#######.######.#',
+'......#.......#.......#.......#....',
+'..O...#...L...#.......#...L...#..O.',
+'......#.......#...q...#.......#....',
+'...............................k...',
+'..w..b..w..b..w..b..w..b..w..b..w..',
+'...................................',
+'.....G.....I.....j.....I.....G.....',
+'...................................',
+'#################D#################',
+'.......H.................H.........',
+'...$..........E.........u.....$....']},
+{ name: 'THE LONG RUN', hint: 'THE DEEPER DUNGEON NEVER ENDS', gl: 3, map: [
+'S...#.....................................',
+'....#....G.......B........I.......G.......',
+'.f..#.....................................',
+'....#####################################.',
+'..........................................',
+'.##################################.......',
+'.#.......o.....L.......o.....L....#...k...',
+'.#................................#.......',
+'.#####D############################.......',
+'..........................................',
+'....I.....b.....j.....b.....I.......q.....',
+'..........................................',
+'#######################################D##',
+'..........................................',
+'..H.......G........X........G.......H.....',
+'..........................................',
+'.f....................$..................E']},
+];
+// ---------- world state ----------
+const ZM = 1.25, VWW = VW / ZM, VHW = VH / ZM, MARGIN = 22;
+const T_FLOOR = 0, T_WALL = 1, T_BRK = 2, T_DOOR = 3, T_TRAP = 4, T_VWALL = 5, T_STUN = 6, T_PORTAL = 7, T_EXIT = 8, T_JUMP = 9;
+const SOLID = [false, true, true, true, false, true, false, false, false, false];
+const THEMES = ['#3dfcff', '#ff3dd8', '#ff9a3d', '#7dff3d', '#8a7dff', '#ff3d6e', '#3dffb8', '#ffe03d'];
+const G = {
+  state: 'title', paused: false, frame: 0, fps: 60, frameMs: 0, players: [null, null, null, null], lvlNum: 1, L: null,
+  cam: { x: 0, y: 0 }, msg: [], flash: 0, shake: 0, titleT: 0, levelT: 0, overT: 0, calmT: 0, idleT: 0, contT: 0, god: false, nextLevel: 0, hiNew: false,
+};
+let HI = 0; try { HI = parseInt(localStorage.getItem('gloomraiders.hi') || '0', 10) || 0; } catch (e) { }
+function saveHi() { let best = 0; for (const p of G.players) if (p && p.score > best) best = p.score; if (best > HI) { HI = best; G.hiNew = true; try { localStorage.setItem('gloomraiders.hi', String(HI)); } catch (e) { } } }
+function say(text, col = '#fff', t = 150) { G.msg.push({ text, col, t, t0: t }); if (G.msg.length > 4) G.msg.shift(); }
+
+// ---------- level building ----------
+function levelDef(n) {
+  if (n <= LEVELS.length) return { def: LEVELS[n - 1], fx: false, fy: false, tr: false, boost: 0 };
+  // past the hand-built set the arcade reused its maze pool in a random order; we reuse levels 6-20 with a random mirror/turn
+  let s = (Math.imul(n, 2654435761) ^ 0x5bd1e995) >>> 0; const r = () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; }; r(); r();
+  const idx = 5 + Math.floor(r() * (LEVELS.length - 5));
+  return { def: LEVELS[idx], fx: r() < 0.5, fy: r() < 0.5, tr: r() < 0.35, boost: 1 };
+}
+function parseMap(rows, fx, fy, tr) {
+  let w = 0; for (const r of rows) w = Math.max(w, r.length);
+  let g = rows.map(r => (r + '.'.repeat(w)).slice(0, w).split(''));
+  if (fx) g = g.map(r => r.slice().reverse());
+  if (fy) g = g.slice().reverse();
+  if (tr) { const t = []; for (let x = 0; x < w; x++) { t.push(g.map(r => r[x])); } g = t; }
+  const h = g.length; w = g[0].length;
+  const out = []; out.push('#'.repeat(w + 2).split(''));
+  for (const r of g) out.push(['#', ...r, '#']); out.push('#'.repeat(w + 2).split(''));
+  return out;
+}
+function loadLevel(n) {
+  const { def, fx, fy, tr, boost } = levelDef(n);
+  const rows = parseMap(def.map, fx, fy, tr), h = rows.length, w = rows[0].length;
+  const L = { num: n, name: def.name, hint: def.hint, jump: def.jump || n + 2, w, h, grid: new Uint8Array(w * h), brk: new Uint8Array(w * h), genAt: new Int16Array(w * h).fill(-1),
+    items: new Map(), gens: [], mons: [], shots: [], eshots: [], fx: [], start: { x: TS * 1.5, y: TS * 1.5 }, theme: THEMES[(n - 1) % THEMES.length], dirty: true, portals: [], hasUpgrade: false, thiefT: -1, doorsOpen: false };
+  const gl = Math.min(3, (def.gl || 1) + boost);
+  const carry = G.L && G.L.carry;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const ch = rows[y][x], i = y * w + x, cx = x * TS + TS / 2, cy = y * TS + TS / 2;
+    let t = T_FLOOR;
+    if (ch === '#') t = T_WALL; else if (ch === '%') { t = T_BRK; L.brk[i] = 2; } else if (ch === 'D') t = T_DOOR; else if (ch === 'T') t = T_TRAP;
+    else if (ch === 'V') t = T_VWALL; else if (ch === 'Z') t = T_STUN; else if (ch === 'P') { t = T_PORTAL; L.portals.push({ x, y }); }
+    else if (ch === 'E') t = T_EXIT; else if (ch === 'J') t = T_JUMP; else if (ch === 'S') L.start = { x: cx, y: cy };
+    else if (ITEM_CHARS[ch]) { let k = ITEM_CHARS[ch]; const it = { t: k, x, y }; if (k === 'upgrade') { it.up = pick(UPGRADES); L.hasUpgrade = true; } L.items.set(i, it); }
+    else if (GEN_CHARS[ch]) { const gt = GEN_CHARS[ch], lv = gt === 'hollow' ? 1 : gl; L.genAt[i] = L.gens.length; L.gens.push({ type: gt, x, y, hp: lv, cd: irand(30, 120), alive: true, flash: 0 }); }
+    else if (MON_CHARS[ch]) L.mons.push(makeMon(MON_CHARS[ch], cx, cy, MON_CHARS[ch] === 'hollow' ? 1 : gl));
+    L.grid[i] = t;
+  }
+  // a thief visits some later levels (arcade: "spawns once every few levels")
+  if (n >= 6 && Math.random() < 0.3) L.thiefT = 60 * irand(6, 14);
+  if (carry) { const i0 = Math.floor(L.start.y / TS) * w + Math.floor(L.start.x / TS); for (const d of [3, 4, 5, 6]) { const i = i0 + d; if (L.grid[i] === T_FLOOR && !L.items.has(i) && L.genAt[i] < 0) { L.items.set(i, { t: carry === 'key' ? 'key' : 'flask', x: i % w, y: Math.floor(i / w) }); break; } } }
+  G.L = L; G.lvlNum = n; G.calmT = 0; G.idleT = 0; G.levelT = 0;
+  placePlayers();
+  centerCam(true);
+  Snd.levelIn();
+  if (n > 1) Voice.say(pick(['Deeper we go', 'Onward, raiders', 'Mind the dark', 'Another vault awaits']));
+  return L;
+}
+function freeSpot(cx, cy, avoid) {
+  const L = G.L; const tx = Math.floor(cx / TS), ty = Math.floor(cy / TS);
+  for (let r = 0; r < 6; r++) for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+    if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+    const x = tx + dx, y = ty + dy; if (x < 1 || y < 1 || x >= L.w - 1 || y >= L.h - 1) continue;
+    const i = y * L.w + x; if (SOLID[L.grid[i]] || L.genAt[i] >= 0 || L.items.has(i) || L.grid[i] === T_EXIT || L.grid[i] === T_JUMP) continue;
+    const px = x * TS + TS / 2, py = y * TS + TS / 2;
+    if (avoid && avoid.some(a => Math.abs(a.x - px) < 20 && Math.abs(a.y - py) < 20)) continue;
+    if (G.L.mons.some(m => Math.abs(m.x - px) < 20 && Math.abs(m.y - py) < 20)) continue;
+    return { x: px, y: py };
+  }
+  return { x: cx, y: cy };
+}
+function placePlayers() {
+  const placed = [];
+  for (const p of G.players) if (p) { const s = freeSpot(G.L.start.x, G.L.start.y, placed); p.x = s.x; p.y = s.y; p.shot = null; placed.push(s); p.stun = 0; }
+}
+// ---------- tiles ----------
+const tileAt = (x, y) => { const L = G.L; const tx = Math.floor(x / TS), ty = Math.floor(y / TS); if (tx < 0 || ty < 0 || tx >= L.w || ty >= L.h) return T_WALL; return L.grid[ty * L.w + tx]; };
+const tidx = (x, y) => Math.floor(y / TS) * G.L.w + Math.floor(x / TS);
+function blockedTile(i, who) {
+  const L = G.L; if (SOLID[L.grid[i]] || L.genAt[i] >= 0) return true;
+  const it = L.items.get(i);
+  if (it) {
+    if (who === 'mon' && (it.t === 'key' || it.t === 'cache')) return true;           // "Monsters cannot pass through keys"; chests act as barricades
+    if (who && who.inv !== undefined && (it.t === 'key' || isPotion(it.t)) && invCount(who) >= INV_MAX) return true; // full inventory: can't take, can't pass
+  }
+  return false;
+}
+function hitsWall(x, y, r, who) {
+  const L = G.L;
+  const x0 = Math.floor((x - r) / TS), x1 = Math.floor((x + r - 0.01) / TS), y0 = Math.floor((y - r) / TS), y1 = Math.floor((y + r - 0.01) / TS);
+  for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
+    if (tx < 0 || ty < 0 || tx >= L.w || ty >= L.h) return true;
+    if (blockedTile(ty * L.w + tx, who)) return true;
+  }
+  return false;
+}
+// spatial hash of monsters (rebuilt every frame)
+let HASH = new Map();
+function rebuildHash() { HASH = new Map(); for (const m of G.L.mons) { const k = (Math.floor(m.y / TS) << 10) | Math.floor(m.x / TS); let a = HASH.get(k); if (!a) HASH.set(k, a = []); a.push(m); } }
+function monsNear(x, y, out) {
+  out.length = 0; const tx = Math.floor(x / TS), ty = Math.floor(y / TS);
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const a = HASH.get(((ty + dy) << 10) | (tx + dx)); if (a) for (const m of a) out.push(m); }
+  return out;
+}
+const NEAR = [];
+function monBlocking(x, y, r, self) {
+  monsNear(x, y, NEAR);
+  for (const m of NEAR) { if (m === self || m.dead) continue; const rr = r + m.r - 3; if ((m.x - x) * (m.x - x) + (m.y - y) * (m.y - y) < rr * rr) return m; }
+  return null;
+}
+function playerBlocking(x, y, r, self) {
+  for (const p of G.players) { if (!p || !p.alive || p.selecting || p === self) continue; const rr = r + p.r - 3; if ((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) < rr * rr) return p; }
+  return null;
+}
+// ---------- monsters ----------
+function makeMon(type, x, y, lvl) {
+  const d = MON[type];
+  return { type, x, y, lvl, hp: type === 'hollow' ? 999 : type === 'pilfer' ? 2 : lvl, r: type === 'pilfer' ? 10 : 11, cd: irand(0, 20), fcd: irand(60, 160), vis: true, visT: irand(60, 160), drained: 0, dIdx: 0,
+    face: [0, 1], anim: Math.random() * 10, dead: false, fromForge: type !== 'wisp', stolen: null, flee: 0, tgt: null, spd: d.spd, wander: [0, 0], hurtT: 0 };
+}
+function nearestPlayer(x, y, visibleOnly) {
+  let best = null, bd = 1e12;
+  for (const p of G.players) {
+    if (!p || !p.alive || p.selecting) continue;
+    if (visibleOnly && p.invis > 0 && p.revealT <= 0) continue;
+    const d = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y); if (d < bd) { bd = d; best = p; }
+  }
+  return best;
+}
+function inView(x, y, pad) { return x > G.cam.x - pad && x < G.cam.x + VWW + pad && y > G.cam.y - pad && y < G.cam.y + VHW + pad; }
+function tryMove(m, dx, dy, spd) {
+  const n = Math.hypot(dx, dy) || 1, nx = m.x + dx / n * spd, ny = m.y + dy / n * spd;
+  if (hitsWall(nx, ny, m.r - 1, 'mon')) return false;
+  if (monBlocking(nx, ny, m.r, m)) return false;
+  if (playerBlocking(nx, ny, m.r, null)) return false;
+  m.x = nx; m.y = ny; return true;
+}
+function chase(m, tx, ty, spd, away) {
+  let dx = tx - m.x, dy = ty - m.y; if (away) { dx = -dx; dy = -dy; }
+  const sx = Math.abs(dx) > 3 ? sgn(dx) : 0, sy = Math.abs(dy) > 3 ? sgn(dy) : 0;
+  if (!sx && !sy) return false;
+  // arcade-style: head straight for the target, zig-zagging along the axes when blocked
+  if (sx && sy && tryMove(m, sx, sy, spd)) { m.face = [sx, sy]; return true; }
+  const first = Math.abs(dx) > Math.abs(dy) ? [sx, 0] : [0, sy], second = Math.abs(dx) > Math.abs(dy) ? [0, sy] : [sx, 0];
+  for (const [ax, ay] of [first, second]) if ((ax || ay) && tryMove(m, ax, ay, spd)) { m.face = [ax, ay]; return true; }
+  // slide around obstacles: try the perpendicular directions
+  const px = first[0] ? 0 : 1, py = first[0] ? 1 : 0, s = (m.anim | 0) % 2 ? 1 : -1;
+  if (tryMove(m, px * s, py * s, spd * 0.8)) return true;
+  return false;
+}
+function hurtPlayer(p, dmg, useArmor = true) {
+  if (!p.alive || p.selecting || G.god) return;
+  const a = useArmor ? stat(p, 'armor') : 0;
+  const d = Math.max(1, Math.round(dmg * (1 - a)));
+  p.hp -= d; p.hurtT = 8; G.calmT = 0; Snd.hurt();
+  if (p.hp <= 0) killPlayer(p);
+}
+function updateMon(m) {
+  const d = MON[m.type], L = G.L;
+  m.anim += 0.08; if (m.hurtT > 0) m.hurtT--;
+  if (!inView(m.x, m.y, 2 * TS) && m.type !== 'pilfer') return;   // off-screen monsters wait (arcade only animates the area near the screen)
+  const spd = m.spd * (1 + Math.min(0.25, (G.lvlNum - 1) * 0.008));
+  if (d.blink) { if (--m.visT <= 0) { m.vis = !m.vis; m.visT = m.vis ? irand(70, 170) : irand(40, 100); } }
+  if (m.cd > 0) m.cd--; if (m.fcd > 0) m.fcd--;
+  if (m.type === 'pilfer') return updatePilfer(m, spd);
+  const p = nearestPlayer(m.x, m.y, true);
+  if (!p) { // nobody visible: keep drifting the way it was going
+    if (m.wander[0] || m.wander[1]) { if (!tryMove(m, m.wander[0], m.wander[1], spd * 0.6)) m.wander = pick(DIRS8); }
+    else m.wander = m.face.slice();
+    return;
+  }
+  m.wander = m.face.slice();
+  const dist = Math.hypot(p.x - m.x, p.y - m.y);
+  if (m.type === 'slinger') {
+    if (dist < TS * 3) chase(m, p.x, p.y, spd, true);                 // "once you get within about three tiles ... they will stop lobbing and start running"
+    else { if (dist > TS * 7) chase(m, p.x, p.y, spd); if (m.fcd <= 0 && dist < TS * 11) { lobRock(m, p); m.fcd = irand(80, 140); } }
+    return;
+  }
+  if (m.type === 'fiend' && m.fcd <= 0 && dist < TS * 10) {
+    const dx = p.x - m.x, dy = p.y - m.y, ax = Math.abs(dx), ay = Math.abs(dy);
+    if (ax < 10 || ay < 10 || Math.abs(ax - ay) < 12) { const sx = ax < 10 ? 0 : sgn(dx), sy = ay < 10 ? 0 : sgn(dy); const n = Math.hypot(sx, sy); L.eshots.push({ k: 'fire', x: m.x, y: m.y, vx: sx / n * 4.2, vy: sy / n * 4.2, life: 160 }); m.fcd = irand(70, 130); Snd.fire(); }
+  }
+  const touch = m.r + p.r + 2;
+  if (dist <= touch) {
+    if (m.type === 'wisp') { hurtPlayer(p, d.dmg[m.lvl - 1]); m.dead = true; burst(m.x, m.y, LVL_COLS.wisp[m.lvl - 1], 10); return; }  // ghosts kamikaze, no points
+    if (m.type === 'hollow') { if (!G.god) { const k = Math.min(2, p.hp); p.hp -= k; m.drained += 2; p.hurtT = 4; G.calmT = 0; Snd.drain(); if (p.hp <= 0) killPlayer(p); }
+      if (m.drained >= HOLLOW_DRAIN) { m.dead = true; burst(m.x, m.y, '#ff2fd0', 18); } return; }
+    if (d.melee && m.cd <= 0 && (m.vis || m.type !== 'flicker')) { hurtPlayer(p, d.dmg[m.lvl - 1]); m.cd = 22; }
+    return;
+  }
+  chase(m, p.x, p.y, spd);
+}
+function updatePilfer(m, spd) {
+  const L = G.L;
+  if (m.flee > 0) { m.flee--; const p = nearestPlayer(m.x, m.y, false); if (p) chase(m, p.x, p.y, spd, true); if (m.flee <= 0 || (!inView(m.x, m.y, 4 * TS) && m.flee < 240)) { m.dead = true; m.escaped = true; if (m.stolen) G.L.carry = m.stolen; } return; }
+  // chase the richest raider (arcade: "follows the path of the richest character")
+  let best = null, bv = -1; for (const p of G.players) if (p && p.alive && !p.selecting) { const v = p.inv.length * 3 + p.ups.size * 5 + p.score / 5000; if (v > bv) { bv = v; best = p; } }
+  if (!best) return;
+  if (Math.hypot(best.x - m.x, best.y - m.y) <= m.r + best.r + 2) {
+    hurtPlayer(best, 10);
+    // steals an upgrade first, then a flask, then a key
+    if (best.ups.size) { const u = [...best.ups][best.ups.size - 1]; best.ups.delete(u); m.stolen = 'flask'; say(best.cls.hero + ' LOST ' + UP_NAMES[u], '#ff5c5c'); }
+    else { const pi = best.inv.findIndex(x => x !== 'key'); const ki = best.inv.indexOf('key'); const j = pi >= 0 ? pi : ki; if (j >= 0) { m.stolen = best.inv[j]; best.inv.splice(j, 1); say('PILFER STOLE A ' + (m.stolen === 'key' ? 'KEY' : 'FLASK') + '!', '#ff5c5c'); } }
+    m.flee = 420; Voice.say('Thief! After him!');
+    return;
+  }
+  if (!chase(m, best.x, best.y, spd)) chase(m, best.x, best.y, spd * 0.5);
+}
+function lobRock(m, p) {
+  // aims where the raider will be (simple lead that ignores walls, like the arcade's)
+  const t = 50, tx = p.x + (p.vx || 0) * t * 0.6, ty = p.y + (p.vy || 0) * t * 0.6;
+  G.L.eshots.push({ k: 'rock', x: m.x, y: m.y, sx: m.x, sy: m.y, tx, ty, t: 0, T: t }); Snd.rock();
+}
+function spawnFromGen(gn) {
+  const L = G.L; if (L.mons.length >= 220) return;
+  const order = DIRS8.slice().sort(() => Math.random() - 0.5);
+  for (const [dx, dy] of order) {
+    const x = gn.x + dx, y = gn.y + dy, i = y * L.w + x; if (blockedTile(i, 'mon') || L.items.has(i) || L.grid[i] === T_EXIT || L.grid[i] === T_JUMP) continue;
+    const cx = x * TS + TS / 2, cy = y * TS + TS / 2;
+    if (monBlocking(cx, cy, 11, null) || playerBlocking(cx, cy, 11, null)) continue;
+    const m = makeMon(gn.type, cx, cy, gn.type === 'hollow' ? 1 : gn.hp); m.fromForge = gn.type !== 'wisp'; L.mons.push(m); Snd.spawn(); return;
+  }
+}
+function updateGens() {
+  const L = G.L, pace = Math.max(0.55, 1 - (G.lvlNum - 1) * 0.012);
+  for (const gn of L.gens) {
+    if (!gn.alive) continue; if (gn.flash > 0) gn.flash--;
+    const cx = gn.x * TS + TS / 2, cy = gn.y * TS + TS / 2; if (!inView(cx, cy, 3 * TS)) continue;
+    if (--gn.cd <= 0) { spawnFromGen(gn); gn.cd = Math.round(irand(45, 120) * pace * (gn.type === 'hollow' ? 4 : 1)); }
+  }
+}
+function damageGen(gn, dmg, p) {
+  if (!gn.alive || dmg <= 0) return;
+  gn.hp -= dmg; gn.flash = 6; G.calmT = 0;
+  if (gn.hp <= 0) { gn.alive = false; G.L.genAt[gn.y * G.L.w + gn.x] = -1; if (p) addScore(p, 10); burst(gn.x * TS + 16, gn.y * TS + 16, gn.type === 'wisp' ? '#6fc8ff' : LVL_COLS[gn.type][1], 22); Snd.gen(); }
+  else Snd.hit();
+}
+function killMon(m, p, how) {
+  if (m.dead) return; m.dead = true; G.calmT = 0;
+  const d = MON[m.type];
+  if (p) {
+    if (m.type === 'hollow') addScore(p, how === 'magic' ? DEATH_CYCLE[m.dIdx % DEATH_CYCLE.length] : 0);
+    else if (m.type === 'pilfer') { }
+    else if (how === 'magic') addScore(p, 10);
+    else if (how === 'shot') addScore(p, d.shotPts * m.lvl);
+  }
+  if (m.type === 'pilfer') { const L = G.L, i = tidx(m.x, m.y); const t = m.stolen ? (m.stolen === 'key' ? 'key' : 'flask') : 'bag'; if (!L.items.has(i) && !SOLID[L.grid[i]]) L.items.set(i, { t, x: i % L.w, y: Math.floor(i / L.w) }); say('PILFER DROPPED HIS LOOT', '#2ad8c0'); }
+  burst(m.x, m.y, LVL_COLS[m.type][Math.max(0, m.lvl - 1)], m.type === 'hollow' ? 24 : 10); Snd.kill(m.type);
+}
+function damageMon(m, dmg, p, how) {
+  if (m.dead) return;
+  if (m.type === 'hollow') { if (how === 'magic') killMon(m, p, how); else { if (p) addScore(p, 1); m.dIdx = (m.dIdx + 1) % DEATH_CYCLE.length; m.hurtT = 6; Snd.hit(); } return; }
+  m.hp -= dmg; m.hurtT = 6; G.calmT = 0;
+  if (m.hp <= 0) killMon(m, p, how);
+  else { if (m.type !== 'pilfer') m.lvl = Math.max(1, Math.min(m.lvl, m.hp)); Snd.hit(); }   // a wounded monster drops to the matching level
+}
+// ---------- players ----------
+function makePlayer(slot, src) {
+  return { slot, src, cls: null, ci: -1, selecting: true, sel: firstFreeClass(0), alive: true, x: 0, y: 0, vx: 0, vy: 0, r: 11, face: [0, 1], hp: START_HP, score: 0, inv: [], ups: new Set(),
+    shot: null, mcd: 0, hurtT: 0, invis: 0, revealT: 0, mirror: 0, stun: 0, stunCd: 0, tele: 0, drainT: 0, credits: 1, anim: 0, deadT: 0, warned: false, joinT: 0, firing: false };
+}
+const invCount = p => p.inv.length;
+const isPotion = t => t === 'flask' || t === 'flaskx';
+function classTaken(ci) { return G.players.some(p => p && !p.selecting && p.ci === ci); }
+function firstFreeClass(start) { for (let k = 0; k < 4; k++) { const c = (start + k) % 4; if (!classTaken(c)) return c; } return 0; }
+function stat(p, k) {
+  const cl = p.cls; if (!cl) return 0;
+  const map = { armor: 'armor', shot: 'shotPow', sspd: 'shotSpd', magM: 'magic', magG: 'magic', pmM: 'magic', pmG: 'magic', melee: 'fight', mgen: 'fight', spd: 'speed', forgeBonus: 'magic' };
+  const up = p.ups.has(map[k]);
+  const v = (up ? cl.xtra : cl.base)[k];
+  return Array.isArray(v) ? pick(v) : (v || 0);
+}
+function addScore(p, n) { if (!p || n <= 0) return; p.score += n; }
+function readInput(src) {
+  if (src.startsWith('kb')) { const k = KB[src === 'kb1' ? 0 : 1]; return { up: anyKey(k.up), down: anyKey(k.down), left: anyKey(k.left), right: anyKey(k.right), fire: anyKey(k.fire), magic: anyKey(k.magic) }; }
+  const pi = parseInt(src.slice(3), 10); const s = PADS.find(q => q.index === pi);
+  return s ? s : { up: false, down: false, left: false, right: false, fire: false, magic: false };
+}
+const PREV = {};
+function edges(src, inp) { const pv = PREV[src] || {}; const e = { fireP: inp.fire && !pv.fire, magicP: inp.magic && !pv.magic, leftP: inp.left && !pv.left, rightP: inp.right && !pv.right, upP: inp.up && !pv.up, downP: inp.down && !pv.down }; PREV[src] = { fire: inp.fire, magic: inp.magic, left: inp.left, right: inp.right, up: inp.up, down: inp.down }; return e; }
+function join(src) {
+  if (G.state === 'over') G.players = [null, null, null, null];
+  if (G.players.some(p => p && p.src === src)) return null;
+  const slot = G.players.indexOf(null); if (slot < 0) return null;
+  const p = makePlayer(slot, src); G.players[slot] = p; Snd.join();
+  if (G.state === 'title' || G.state === 'over') startGame();
+  return p;
+}
+function confirmClass(p) {
+  if (classTaken(p.sel)) { p.sel = firstFreeClass(p.sel); return; }
+  p.ci = p.sel; p.cls = CLASSES[p.sel]; p.selecting = false;
+  for (const q of G.players) if (q && q.selecting && q.sel === p.ci) q.sel = firstFreeClass(q.sel); p.hp = START_HP; p.joinT = 90;
+  const anchor = G.players.find(q => q && q !== p && q.alive && !q.selecting);
+  const s = freeSpot(anchor ? anchor.x : G.L.start.x, anchor ? anchor.y : G.L.start.y, G.players.filter(q => q && q !== p && !q.selecting));
+  p.x = s.x; p.y = s.y; Snd.potion(); say(p.cls.hero + ' THE ' + p.cls.name + ' JOINS', p.cls.col);
+  Voice.say(p.cls.name.toLowerCase() + ' has entered the dungeon', true);
+}
+function killPlayer(p) {
+  p.hp = 0; p.alive = false; p.deadT = 0; p.shot = null; burst(p.x, p.y, p.cls.col, 30); Snd.die(); say(p.cls.hero + ' HAS FALLEN', p.cls.col);
+  Voice.say(p.cls.name.toLowerCase() + ' has fallen', true); saveHi();
+}
+function revive(p) {
+  const anchor = G.players.find(q => q && q !== p && q.alive && !q.selecting);
+  const s = anchor ? freeSpot(anchor.x, anchor.y, [anchor]) : freeSpot(p.x, p.y);
+  p.x = s.x; p.y = s.y; p.alive = true; p.hp = START_HP; p.credits++; p.joinT = 90; p.warned = false; Snd.join(); say(p.cls.hero + ' RETURNS', p.cls.col);
+}
+function canStand(p, nx, ny) {
+  if (hitsWall(nx, ny, p.r - 1, p)) return false;
+  if (playerBlocking(nx, ny, p.r, p)) return false;
+  // the camera must keep every raider on screen
+  let x0 = nx, x1 = nx, y0 = ny, y1 = ny;
+  for (const q of G.players) if (q && q !== p && q.alive && !q.selecting) { x0 = Math.min(x0, q.x); x1 = Math.max(x1, q.x); y0 = Math.min(y0, q.y); y1 = Math.max(y1, q.y); }
+  if (x1 - x0 > VWW - MARGIN * 2 && Math.abs(nx - (x0 + x1) / 2) > Math.abs(p.x - (x0 + x1) / 2) - 0.01) return false;
+  if (y1 - y0 > VHW - MARGIN * 2 && Math.abs(ny - (y0 + y1) / 2) > Math.abs(p.y - (y0 + y1) / 2) - 0.01) return false;
+  return true;
+}
+function updatePlayer(p) {
+  const inp = readInput(p.src), e = edges(p.src, inp);
+  if (p.selecting) {
+    if (e.leftP || e.upP) { let c = p.sel; for (let k = 0; k < 4; k++) { c = (c + 3) % 4; if (!classTaken(c)) break; } p.sel = c; Snd.cache(); }
+    if (e.rightP || e.downP) { let c = p.sel; for (let k = 0; k < 4; k++) { c = (c + 1) % 4; if (!classTaken(c)) break; } p.sel = c; Snd.cache(); }
+    if (e.fireP || e.magicP) confirmClass(p);
+    return;
+  }
+  if (!p.alive) { p.deadT++; if (p.deadT > 30 && (e.fireP || e.magicP)) revive(p); return; }
+  p.anim++; if (p.hurtT > 0) p.hurtT--; if (p.mcd > 0) p.mcd--; if (p.joinT > 0) p.joinT--; if (p.stunCd > 0) p.stunCd--; if (p.tele > 0) p.tele--;
+  if (p.invis > 0) p.invis--; if (p.revealT > 0) p.revealT--; if (p.mirror > 0) p.mirror--;
+  // life force drains one point per second: the arcade's clock
+  if (++p.drainT >= 60) { p.drainT = 0; if (!G.god) { p.hp -= 1; if (p.hp <= 0) { killPlayer(p); return; } } }
+  if (p.hp < 200 && !p.warned) { p.warned = true; Snd.warn(); say(p.cls.hero + ' IS FADING - FIND FOOD', '#ff5c5c'); Voice.say(pick([p.cls.name.toLowerCase() + ' is fading fast', p.cls.name.toLowerCase() + ' needs a meal, quickly', 'your light is guttering, ' + p.cls.name.toLowerCase()]), true); }
+  if (p.hp >= 200) p.warned = false;
+  if (p.hp < 200 && G.frame % 60 === 0) Snd.warn();
+  let dx = (inp.right ? 1 : 0) - (inp.left ? 1 : 0), dy = (inp.down ? 1 : 0) - (inp.up ? 1 : 0);
+  if (dx || dy) { p.face = [dx, dy]; G.idleT = 0; }
+  p.vx = 0; p.vy = 0;
+  if (inp.fire) G.idleT = 0;
+  // firing: the raider plants their feet while the fire button is held (as in the arcade) and throws one missile at a time
+  p.firing = inp.fire;
+  if (inp.fire && !p.shot && p.stun <= 0) fireShot(p);
+  if (e.magicP) useMagic(p, false);
+  if (p.stun > 0) { p.stun--; return; }
+  if ((dx || dy) && !inp.fire) {
+    const sp = runSpeed(stat(p, 'spd')) * ((dx && dy) ? Math.SQRT1_2 : 1);
+    let moved = false;
+    for (let s = 0; s < 2; s++) {
+      const st = sp / 2, nx = p.x + dx * st, ny = p.y + dy * st;
+      // walking into a monster = hand-to-hand fighting
+      const mb = monBlocking(nx, ny, p.r, null);
+      if (mb) { melee(p, mb); break; }
+      if (dx && canStand(p, p.x + dx * st, p.y)) { p.x += dx * st; p.vx = dx * sp; moved = true; }
+      else if (dx && !dy) { const cy = Math.floor(p.y / TS) * TS + TS / 2, off = cy - p.y; if (Math.abs(off) < 12 && Math.abs(off) > 0.1 && canStand(p, p.x, p.y + sgn(off) * Math.min(st, Math.abs(off)))) p.y += sgn(off) * Math.min(st, Math.abs(off)); }
+      if (dy && canStand(p, p.x, p.y + dy * st)) { p.y += dy * st; p.vy = dy * sp; moved = true; }
+      else if (dy && !dx) { const cx = Math.floor(p.x / TS) * TS + TS / 2, off = cx - p.x; if (Math.abs(off) < 12 && Math.abs(off) > 0.1 && canStand(p, p.x + sgn(off) * Math.min(st, Math.abs(off)), p.y)) p.x += sgn(off) * Math.min(st, Math.abs(off)); }
+      // touching a generator also fights it
+      const gx = Math.floor((p.x + dx * (p.r + 4)) / TS), gy = Math.floor((p.y + dy * (p.r + 4)) / TS), gi = gy * G.L.w + gx;
+      if (G.L.genAt[gi] >= 0) { meleeGen(p, G.L.gens[G.L.genAt[gi]]); break; }
+      tryDoor(p, dx, dy);
+    }
+  }
+  touchTiles(p);
+}
+function melee(p, m) {
+  if (p.mcd > 0) return; p.mcd = 14; G.calmT = 0; Snd.melee();
+  if (m.type === 'wisp') return;                       // ghosts can't be fought hand to hand
+  if (m.type === 'flicker' && !m.vis) return;
+  const dmg = stat(p, 'melee');
+  if (m.type !== 'hollow') addScore(p, 25);            // 25 points per hand-to-hand hit (arcadequartermaster)
+  damageMon(m, dmg, p, 'melee');
+}
+function meleeGen(p, gn) { if (p.mcd > 0) return; p.mcd = 16; Snd.melee(); if (Math.random() >= stat(p, 'mgen')) damageGen(gn, 1, p); }
+function tryDoor(p, dx, dy) {
+  const L = G.L, tx = Math.floor((p.x + dx * (p.r + 3)) / TS), ty = Math.floor((p.y + dy * (p.r + 3)) / TS);
+  if (L.grid[ty * L.w + tx] !== T_DOOR) return;
+  const ki = p.inv.indexOf('key'); if (ki < 0) return;
+  p.inv.splice(ki, 1); openDoorGroup(tx, ty); G.calmT = 0;
+}
+function openDoorGroup(tx, ty) {
+  const L = G.L, st = [[tx, ty]];
+  while (st.length) { const [x, y] = st.pop(), i = y * L.w + x; if (L.grid[i] !== T_DOOR) continue; L.grid[i] = T_FLOOR; burst(x * TS + 16, y * TS + 16, '#3dfcff', 4); st.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]); }
+  L.dirty = true; Snd.door();
+}
+function touchTiles(p) {
+  const L = G.L, i = tidx(p.x, p.y), t = L.grid[i];
+  // pick up items whose tile we overlap near its center
+  for (const [dx, dy] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const tx = Math.floor(p.x / TS) + dx, ty = Math.floor(p.y / TS) + dy, j = ty * L.w + tx, it = L.items.get(j); if (!it) continue;
+    if (Math.abs(p.x - (tx * TS + 16)) < 22 && Math.abs(p.y - (ty * TS + 16)) < 22) pickup(p, it, j);
+  }
+  if (t === T_EXIT || t === T_JUMP) { exitLevel(t === T_JUMP ? L.jump : L.num + 1, p); return; }
+  if (t === T_TRAP) { let n = 0; for (let k = 0; k < L.grid.length; k++) if (L.grid[k] === T_VWALL) { L.grid[k] = T_FLOOR; n++; if (n % 3 === 0) burst((k % L.w) * TS + 16, Math.floor(k / L.w) * TS + 16, L.theme, 3); } L.grid[i] = T_FLOOR; L.dirty = true; if (n) { Snd.trap(); say('THE WALLS SHIFT', L.theme); } }
+  if (t === T_STUN && p.stunCd <= 0) { p.stun = 50; p.stunCd = 110; Snd.stun(); }
+  if (t === T_PORTAL && p.tele <= 0) teleport(p, Math.floor(p.x / TS), Math.floor(p.y / TS));
+}
+function teleport(p, tx, ty) {
+  const L = G.L; let best = null, bd = 1e9;
+  for (const q of L.portals) { if (q.x === tx && q.y === ty) continue; const d = Math.hypot(q.x - tx, q.y - ty); if (d < bd) { bd = d; best = q; } }
+  if (!best) return;
+  // you land on the side of the portal you are pushing toward
+  const dirs = [p.face, ...DIRS8];
+  for (const [dx, dy] of dirs) { const nx = (best.x + dx) * TS + 16, ny = (best.y + dy) * TS + 16; if (!hitsWall(nx, ny, p.r - 1, p) && L.grid[(best.y + dy) * L.w + best.x + dx] !== T_PORTAL) { p.x = nx; p.y = ny; break; } }
+  p.tele = 40; Snd.teleport(); burst(p.x, p.y, '#ffffff', 10);
+}
+function pickup(p, it, j) {
+  const L = G.L;
+  if ((it.t === 'key' || isPotion(it.t)) && invCount(p) >= INV_MAX) return;
+  L.items.delete(j); G.idleT = 0;
+  switch (it.t) {
+    case 'key': p.inv.push('key'); addScore(p, 100); Snd.key(); break;                   // keys are worth 100 (StrategyWiki)
+    case 'cache': addScore(p, 100); Snd.cache(); break;                                  // treasure 100
+    case 'bag': addScore(p, 500); Snd.cache(); say('LOOT BAG +500', '#ffd23d'); break;   // thief's bag 500
+    case 'ration': case 'tonic': p.hp += FOOD_HP; Snd.food(); say(p.cls.hero + ' +100 HEALTH', p.cls.col, 70); break;
+    case 'cider': p.hp = Math.max(1, p.hp - 100); Snd.foodLost(); break;
+    case 'flask': case 'flaskx': p.inv.push(it.t); Snd.potion(); break;
+    case 'veil': p.invis = 60 * 20; Snd.upgrade(); say(p.cls.hero + ' FADES FROM SIGHT', '#3dfcff'); break;     // ~20 s of invisibility
+    case 'mirror': p.mirror = 60 * 30; Snd.upgrade(); say('REBOUNDING SHOTS', '#e8e8ff'); break;
+    case 'upgrade':
+      if (p.ups.has(it.up)) { p.inv.length < INV_MAX && p.inv.push('flask'); say('ALREADY HAVE IT - TAKES A FLASK', '#aaa'); }   // duplicate = plain potion
+      else { p.ups.add(it.up); say(p.cls.hero + ': ' + UP_NAMES[it.up], UP_COL[it.up], 200); Voice.say(UP_NAMES[it.up].toLowerCase(), true); }
+      Snd.upgrade(); break;
+  }
+}
+function fireShot(p) {
+  const [fx, fy] = p.face, n = Math.hypot(fx, fy) || 1, sp = shotSpeed(stat(p, 'sspd'));
+  p.shot = { x: p.x + fx / n * 8, y: p.y + fy / n * 8, vx: fx / n * sp, vy: fy / n * sp, box: p.cls.box, life: Math.round(TS * 16 / sp), bounce: p.mirror > 0 ? 4 : 0, spin: 0 };
+  if (p.invis > 0) p.revealT = 60;           // shooting gives away an invisible raider's position
+  Snd.shot(p.ci);
+}
+function shotWall(s) {
+  if (s.box >= 9) { const o = 6; return SOLID[tileAt(s.x - o, s.y - o)] || SOLID[tileAt(s.x + o, s.y - o)] || SOLID[tileAt(s.x - o, s.y + o)] || SOLID[tileAt(s.x + o, s.y + o)]; }  // a large shot can't squeeze between diagonal blocks
+  return SOLID[tileAt(s.x, s.y)];
+}
+function updateShot(p) {
+  const s = p.shot, L = G.L; s.spin++;
+  const steps = Math.ceil(Math.hypot(s.vx, s.vy) / 6);
+  for (let k = 0; k < steps; k++) {
+    const ox = s.x, oy = s.y; s.x += s.vx / steps; s.y += s.vy / steps;
+    if (shotWall(s)) {
+      const i = tidx(s.x, s.y);
+      if (L.grid[i] === T_BRK) { if (--L.brk[i] <= 0) { L.grid[i] = T_FLOOR; L.dirty = true; burst(s.x, s.y, '#ff9a3d', 8); } Snd.wall(); p.shot = null; return; }
+      if (s.bounce > 0) { s.bounce--; const hx = SOLID[tileAt(s.x, oy)], hy = SOLID[tileAt(ox, s.y)]; s.x = ox; s.y = oy; if (hx || !hy) s.vx = -s.vx; if (hy || !hx) s.vy = -s.vy; continue; }
+      p.shot = null; return;
+    }
+    const i = tidx(s.x, s.y);
+    if (L.genAt[i] >= 0) { damageGen(L.gens[L.genAt[i]], stat(p, 'shot'), p); p.shot = null; return; }
+    const it = L.items.get(i);
+    if (it) {
+      if (it.t === 'cache') { p.shot = null; return; }
+      if (it.t === 'tonic') { L.items.delete(i); burst(s.x, s.y, '#ffe66a', 10); Snd.foodLost(); say(p.cls.hero + ' SMASHED A TONIC JUG', '#ff5c5c'); Voice.say(pick(['that tonic was precious', 'you just smashed your supper']), true); p.shot = null; return; }
+      if (it.t === 'flask' || it.t === 'upgrade') { L.items.delete(i); useMagic(p, true); p.shot = null; return; }   // shot potion = weaker blast
+    }
+    monsNear(s.x, s.y, NEAR);
+    const hr = 9 + s.box;
+    for (const m of NEAR) {
+      if (m.dead || (m.type === 'flicker' && !m.vis)) continue;
+      if ((m.x - s.x) * (m.x - s.x) + (m.y - s.y) * (m.y - s.y) < hr * hr) { damageMon(m, stat(p, 'shot'), p, 'shot'); p.shot = null; return; }
+    }
+  }
+  if (--s.life <= 0 || !inView(s.x, s.y, 8)) p.shot = null;
+}
+function useMagic(p, fromShot) {
+  let ti = -1;
+  if (!fromShot) { ti = p.inv.findIndex(isPotion); if (ti < 0) return; p.inv.splice(ti, 1); }
+  const mm = stat(p, fromShot ? 'pmM' : 'magM'), mg = stat(p, fromShot ? 'pmG' : 'magG'), fb = stat(p, 'forgeBonus');
+  G.flash = 18; G.shake = 10; Snd.magic(); G.calmT = 0;
+  for (const m of G.L.mons) { if (m.dead || !inView(m.x, m.y, 0)) continue; damageMon(m, mm + (m.fromForge ? fb : 0), p, 'magic'); }
+  for (const gn of G.L.gens) { if (!gn.alive) continue; const cx = gn.x * TS + 16, cy = gn.y * TS + 16; if (!inView(cx, cy, 0)) continue; damageGen(gn, mg + (gn.type !== 'wisp' ? (fb && !fromShot ? 1 : 0) : 0), p); }
+}
+function exitLevel(to, p) {
+  if (G.state !== 'play') return;
+  G.state = 'exit'; G.nextLevel = Math.max(G.lvlNum + 1, to); G.levelT = 0; Snd.exit();
+  say((p ? p.cls.hero + ' FOUND THE ' : '') + (to > G.lvlNum + 1 ? 'JUMP RIFT TO LEVEL ' + to : 'EXIT'), '#fff', 120);
+}
+// ---------- enemy missiles ----------
+function updateEShots() {
+  const L = G.L;
+  for (const s of L.eshots) {
+    if (s.k === 'fire') {
+      s.x += s.vx; s.y += s.vy; if (--s.life <= 0) { s.dead = true; continue; }
+      if (SOLID[tileAt(s.x, s.y)]) { const i = tidx(s.x, s.y); if (L.grid[i] === T_BRK && --L.brk[i] <= 0) { L.grid[i] = T_FLOOR; L.dirty = true; } s.dead = true; continue; }
+      const i = tidx(s.x, s.y);
+      if (L.genAt[i] >= 0) { const gn = L.gens[L.genAt[i]]; if (gn.type === 'wisp') damageGen(gn, 1, null); else if (gn.hp > 1) damageGen(gn, 1, null); s.dead = true; continue; }  // fireballs destroy urns but only weaken forges
+      const it = L.items.get(i); if (it && (it.t === 'tonic' || it.t === 'flask' || it.t === 'upgrade')) { L.items.delete(i); burst(s.x, s.y, '#ffae5c', 8); s.dead = true; continue; }
+      for (const p of G.players) if (p && p.alive && !p.selecting && Math.abs(p.x - s.x) < 13 && Math.abs(p.y - s.y) < 13) { hurtPlayer(p, MON.fiend.fire); s.dead = true; break; }
+      if (s.dead) continue;
+      monsNear(s.x, s.y, NEAR); for (const m of NEAR) if (!m.dead && m.type !== 'fiend' && m.type !== 'hollow' && Math.abs(m.x - s.x) < 11 && Math.abs(m.y - s.y) < 11) { damageMon(m, 1, null, 'fire'); s.dead = true; break; }
+    } else {
+      s.t++; const k = s.t / s.T; s.x = s.sx + (s.tx - s.sx) * k; s.y = s.sy + (s.ty - s.sy) * k; s.z = Math.sin(k * Math.PI) * 40;
+      if (s.t >= s.T) {
+        s.dead = true; Snd.thud(); burst(s.x, s.y, '#d4ff6a', 5);
+        for (const p of G.players) if (p && p.alive && !p.selecting && Math.abs(p.x - s.x) < 18 && Math.abs(p.y - s.y) < 18) hurtPlayer(p, MON.slinger.lob);
+        const i = tidx(s.x, s.y), it = L.items.get(i); if (it && (it.t === 'tonic' || it.t === 'flask' || it.t === 'upgrade')) L.items.delete(i);
+        monsNear(s.x, s.y, NEAR); for (const m of NEAR) if (!m.dead && m.type !== 'slinger' && m.type !== 'hollow' && Math.abs(m.x - s.x) < 14 && Math.abs(m.y - s.y) < 14) { damageMon(m, 1, null, 'rock'); break; }
+      }
+    }
+  }
+  L.eshots = L.eshots.filter(s => !s.dead);
+}
+function burst(x, y, col, n) { const L = G.L; if (!L || L.fx.length > 500) return; for (let i = 0; i < n; i++) { const a = Math.random() * TAU, s = rand(0.6, 3.2); L.fx.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, t: irand(14, 30), col }); } }
+// ---------- camera: centred on the party, always keeping every raider on screen ----------
+function centerCam(snap) {
+  const L = G.L; const ps = G.players.filter(p => p && p.alive && !p.selecting);
+  let tx, ty;
+  if (!ps.length) { tx = L.start.x; ty = L.start.y; ps.push(L.start); }
+  else { tx = ps.reduce((a, p) => a + p.x, 0) / ps.length; ty = ps.reduce((a, p) => a + p.y, 0) / ps.length; }
+  let cx = tx - VWW / 2, cy = ty - VHW / 2;
+  const x0 = Math.min(...ps.map(p => p.x)), x1 = Math.max(...ps.map(p => p.x)), y0 = Math.min(...ps.map(p => p.y)), y1 = Math.max(...ps.map(p => p.y));
+  cx = clamp(cx, x1 + MARGIN - VWW, x0 - MARGIN); cy = clamp(cy, y1 + MARGIN - VHW, y0 - MARGIN);
+  cx = clamp(cx, 0, Math.max(0, L.w * TS - VWW)); cy = clamp(cy, 0, Math.max(0, L.h * TS - VHW));
+  if (L.w * TS < VWW) cx = (L.w * TS - VWW) / 2; if (L.h * TS < VHW) cy = (L.h * TS - VHW) / 2;
+  if (snap) { G.cam.x = cx; G.cam.y = cy; } else { G.cam.x += (cx - G.cam.x) * 0.25; G.cam.y += (cy - G.cam.y) * 0.25; }
+}
+// ---------- one 60 Hz tick ----------
+let PADS = [];
+const PAD_LATCH = {};   // pad presses are latched until a game tick sees them (a render frame may run zero ticks)
+function handleJoins() {
+  for (const k of KB) { const inp = readInput(k.id); const pv = PREV['j' + k.id] || {}; const pressed = (inp.fire && !pv.fire) || (inp.magic && !pv.magic); PREV['j' + k.id] = { fire: inp.fire, magic: inp.magic }; if (pressed && !G.players.some(p => p && p.src === k.id)) { const p = join(k.id); if (p) edges(k.id, inp); } }
+  for (const s of PADS) { const src = 'pad' + s.index, lt = PAD_LATCH[s.index]; if (lt && lt.join && !G.players.some(p => p && p.src === src)) { const p = join(src); if (p) edges(src, s); } }
+  for (const k in PAD_LATCH) PAD_LATCH[k].join = false;
+}
+function update() {
+  G.frame++;
+  for (const m of G.msg) m.t--; G.msg = G.msg.filter(m => m.t > 0);
+  if (G.flash > 0) G.flash--; if (G.shake > 0) G.shake--;
+  if (G.state === 'title') { G.titleT++; handleJoins(); return; }
+  if (G.state === 'over') { G.overT++; if (G.overT > 90) handleJoins(); if (G.overT > 60 * 15) { G.state = 'title'; G.titleT = 0; } return; }
+  const L = G.L;
+  if (G.state === 'exit') { G.levelT++; for (const f of L.fx) { f.x += f.vx; f.y += f.vy; f.t--; } L.fx = L.fx.filter(f => f.t > 0); if (G.levelT >= 100) { loadLevel(G.nextLevel); G.state = 'play'; } return; }
+  handleJoins();
+  G.levelT++; G.calmT++; G.idleT++;
+  rebuildHash();
+  const active = G.players.filter(p => p && p.alive && !p.selecting);
+  for (const p of G.players) if (p) { updatePlayer(p); if (G.state !== 'play') return; }
+  for (const p of G.players) if (p && p.shot) updateShot(p);
+  if (active.length) {
+    updateGens();
+    for (const m of L.mons) if (!m.dead) updateMon(m);
+    updateEShots();
+    // the thief makes his entrance
+    if (L.thiefT > 0 && --L.thiefT === 0) { const far = freeSpot(clamp(G.cam.x + (Math.random() < .5 ? -40 : VWW + 40), TS * 1.5, L.w * TS - TS * 1.5), clamp(G.cam.y + VHW / 2, TS * 1.5, L.h * TS - TS * 1.5)); L.mons.push(makeMon('pilfer', far.x, far.y, 1)); Snd.thief(); say('A PILFER SNEAKS IN!', '#2ad8c0'); }
+  }
+  if (G.frame % 30 === 0 || L.mons.some(m => m.dead)) L.mons = L.mons.filter(m => !m.dead);
+  for (const f of L.fx) { f.x += f.vx; f.y += f.vy; f.vx *= 0.94; f.vy *= 0.94; f.t--; } L.fx = L.fx.filter(f => f.t > 0);
+  // arcade stall rules: doors give way after 18 s without a fight (36 s if someone carries a key); walls become exits after a long idle
+  const keyHeld = G.players.some(p => p && p.inv.includes('key'));
+  if (!L.doorsOpen && G.calmT > 60 * (keyHeld ? 36 : 18) && active.length) { let n = 0; for (let k = 0; k < L.grid.length; k++) if (L.grid[k] === T_DOOR) { L.grid[k] = T_FLOOR; n++; } L.doorsOpen = true; if (n) { L.dirty = true; Snd.door(); say('THE DOORS GROAN OPEN', '#3dfcff'); } }
+  if (G.idleT > 60 * 180 && active.length) { for (let k = 0; k < L.grid.length; k++) if (L.grid[k] === T_WALL || L.grid[k] === T_VWALL || L.grid[k] === T_BRK) L.grid[k] = T_EXIT; L.dirty = true; G.idleT = -1e9; say('THE WALLS TURN TO EXITS', '#fff', 200); }
+  centerCam(false);
+  // game over when nobody is alive and nobody continues within 10 s
+  const anyAlive = G.players.some(p => p && (p.alive || p.selecting));
+  if (!anyAlive && G.players.some(p => p)) { G.contT++; if (G.contT > 600) gameOver(); } else G.contT = 0;
+}
+function startGame() {
+  G.state = 'play'; G.paused = false; G.frame = 0; G.msg = []; G.hiNew = false; G.contT = 0;
+  loadLevel(1); say('LEVEL 1', '#fff', 120);
+  Snd.jingle();
+}
+function gameOver() { saveHi(); G.state = 'over'; G.overT = 0; Snd.over(); Voice.say('the dungeon claims another party', true); }
+function resetToTitle() { G.players = [null, null, null, null]; G.state = 'title'; G.titleT = 0; }
+// ---------- rendering ----------
+let MAPC = null;
+function renderMap() {
+  const L = G.L; L.dirty = false;
+  if (!MAPC || MAPC.width !== L.w * TS || MAPC.height !== L.h * TS) { MAPC = document.createElement('canvas'); MAPC.width = L.w * TS; MAPC.height = L.h * TS; }
+  const g = MAPC.getContext('2d'), th = L.theme;
+  g.fillStyle = '#05030b'; g.fillRect(0, 0, MAPC.width, MAPC.height);
+  const wallish = t => t === T_WALL || t === T_BRK || t === T_VWALL || t === T_DOOR;
+  const at = (x, y) => (x < 0 || y < 0 || x >= L.w || y >= L.h) ? T_WALL : L.grid[y * L.w + x];
+  g.strokeStyle = rgba(th, 0.07); g.lineWidth = 1;
+  for (let y = 0; y < L.h; y++) for (let x = 0; x < L.w; x++) { if (wallish(at(x, y))) continue; g.strokeRect(x * TS + 0.5, y * TS + 0.5, TS - 1, TS - 1); g.fillStyle = rgba(th, 0.12); g.fillRect(x * TS + 15, y * TS + 15, 2, 2); }
+  for (let y = 0; y < L.h; y++) for (let x = 0; x < L.w; x++) {
+    const t = at(x, y), X = x * TS, Y = y * TS;
+    if (t === T_WALL || t === T_VWALL) {
+      g.fillStyle = t === T_VWALL ? '#140a22' : '#0d0b1a'; g.fillRect(X, Y, TS, TS);
+      g.fillStyle = rgba(th, 0.06); g.fillRect(X + 4, Y + 4, TS - 8, TS - 8);
+    } else if (t === T_BRK) {
+      g.fillStyle = '#140b08'; g.fillRect(X, Y, TS, TS); g.strokeStyle = '#ff9a3d'; g.lineWidth = 1.2; g.shadowColor = '#ff7a20'; g.shadowBlur = 6;
+      g.strokeRect(X + 3, Y + 3, TS - 6, TS - 6); g.beginPath(); g.moveTo(X + 3, Y + 16); g.lineTo(X + 29, Y + 16); g.moveTo(X + 16, Y + 3); g.lineTo(X + 16, Y + 16); g.moveTo(X + 10, Y + 16); g.lineTo(X + 10, Y + 29); g.moveTo(X + 22, Y + 16); g.lineTo(X + 18, Y + 22); g.stroke(); g.shadowBlur = 0;
+    } else if (t === T_DOOR) {
+      g.fillStyle = '#04141a'; g.fillRect(X, Y, TS, TS); g.strokeStyle = '#3dfcff'; g.lineWidth = 2; g.shadowColor = '#3dfcff'; g.shadowBlur = 8;
+      g.strokeRect(X + 2, Y + 2, TS - 4, TS - 4); g.beginPath(); for (let k = 1; k < 4; k++) { g.moveTo(X + k * 8, Y + 3); g.lineTo(X + k * 8, Y + TS - 3); } g.stroke(); g.shadowBlur = 0;
+    } else if (t === T_STUN) {
+      g.strokeStyle = 'rgba(255,230,60,.6)'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(X + 4, Y + 10); for (let k = 0; k < 4; k++) { g.lineTo(X + 8 + k * 6, Y + (k % 2 ? 10 : 22)); } g.stroke();
+    }
+  }
+  // neon outlines on wall edges that face open floor
+  g.strokeStyle = th; g.lineWidth = 2; g.shadowColor = th; g.shadowBlur = 9; g.beginPath();
+  for (let y = 0; y < L.h; y++) for (let x = 0; x < L.w; x++) {
+    const t = at(x, y); if (t !== T_WALL && t !== T_VWALL) continue; const X = x * TS, Y = y * TS, isW = (a, b) => { const q = at(a, b); return q === T_WALL || q === T_VWALL; };
+    if (!isW(x, y - 1)) { g.moveTo(X, Y + 1); g.lineTo(X + TS, Y + 1); }
+    if (!isW(x, y + 1)) { g.moveTo(X, Y + TS - 1); g.lineTo(X + TS, Y + TS - 1); }
+    if (!isW(x - 1, y)) { g.moveTo(X + 1, Y); g.lineTo(X + 1, Y + TS); }
+    if (!isW(x + 1, y)) { g.moveTo(X + TS - 1, Y); g.lineTo(X + TS - 1, Y + TS); }
+  }
+  g.stroke(); g.shadowBlur = 0;
+  // shifting walls get a dashed inner rune so sharp eyes can spot them
+  g.strokeStyle = rgba(th, 0.5); g.setLineDash([3, 4]); g.lineWidth = 1;
+  for (let y = 0; y < L.h; y++) for (let x = 0; x < L.w; x++) if (at(x, y) === T_VWALL) g.strokeRect(x * TS + 8, y * TS + 8, TS - 16, TS - 16);
+  g.setLineDash([]);
+}
+function spr(c, x, y, a) { if (a) { ctx.save(); ctx.translate(x, y); ctx.rotate(a); ctx.drawImage(c, -c.width / 2, -c.height / 2); ctx.restore(); } else ctx.drawImage(c, x - c.width / 2, y - c.height / 2); }
+function txt(s, x, y, size, col, align = 'center', glow = 0) { ctx.font = `bold ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillStyle = col; if (glow) { ctx.shadowColor = col; ctx.shadowBlur = glow; } ctx.fillText(s, x, y); ctx.shadowBlur = 0; }
+function drawWorld() {
+  const L = G.L; if (L.dirty || !MAPC) renderMap();
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, VW, VH); ctx.clip();
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, VW, VH);
+  let sx = 0, sy = 0; if (G.shake > 0) { sx = rand(-3, 3); sy = rand(-3, 3); }
+  ctx.scale(ZM, ZM); ctx.translate(Math.round(-G.cam.x + sx), Math.round(-G.cam.y + sy));
+  const cx0 = Math.max(0, Math.floor(G.cam.x / TS) - 1), cy0 = Math.max(0, Math.floor(G.cam.y / TS) - 1), cx1 = Math.min(L.w - 1, Math.ceil((G.cam.x + VWW) / TS) + 1), cy1 = Math.min(L.h - 1, Math.ceil((G.cam.y + VHW) / TS) + 1);
+  ctx.drawImage(MAPC, 0, 0);
+  const t = G.frame;
+  // animated tiles
+  for (let y = cy0; y <= cy1; y++) for (let x = cx0; x <= cx1; x++) {
+    const k = L.grid[y * L.w + x], X = x * TS + 16, Y = y * TS + 16;
+    if (k === T_EXIT || k === T_JUMP) {
+      ctx.save(); ctx.translate(X, Y); ctx.shadowColor = k === T_JUMP ? '#ff3dd8' : '#ffffff'; ctx.shadowBlur = 14; ctx.lineWidth = 2;
+      for (let r = 0; r < 3; r++) { ctx.strokeStyle = k === T_JUMP ? ['#ff3dd8', '#ffd23d', '#fff'][r] : ['#3dfcff', '#8a7dff', '#fff'][r]; ctx.beginPath(); ctx.arc(0, 0, 13 - r * 4, t * 0.08 * (r % 2 ? -1 : 1) + r, t * 0.08 * (r % 2 ? -1 : 1) + r + 4.4); ctx.stroke(); }
+      ctx.restore();
+      txt(k === T_JUMP ? String(L.jump) : 'EXIT', X, Y + (k === T_JUMP ? 0 : 0), k === T_JUMP ? 12 : 7, '#fff');
+    } else if (k === T_TRAP) { const a = 0.3 + 0.3 * Math.sin(t * 0.15); ctx.strokeStyle = `rgba(255,255,255,${a})`; ctx.lineWidth = 1.5; ctx.strokeRect(X - 11, Y - 11, 22, 22); ctx.beginPath(); ctx.moveTo(X - 6, Y); ctx.lineTo(X, Y - 6); ctx.lineTo(X + 6, Y); ctx.lineTo(X, Y + 6); ctx.closePath(); ctx.stroke(); }
+    else if (k === T_PORTAL) { ctx.save(); ctx.translate(X, Y); ctx.rotate(t * 0.05); ctx.strokeStyle = '#ffffff'; ctx.shadowColor = '#3dfcff'; ctx.shadowBlur = 12; ctx.lineWidth = 2; ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.arc(0, 0, 12, 0, TAU); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = 'rgba(61,252,255,.25)'; ctx.beginPath(); ctx.arc(0, 0, 7 + Math.sin(t * 0.1) * 2, 0, TAU); ctx.fill(); ctx.restore(); }
+  }
+  // items
+  for (const [i, it] of L.items) {
+    const x = it.x, y = it.y; if (x < cx0 || x > cx1 || y < cy0 || y > cy1) continue;
+    const c = it.t === 'upgrade' ? SPR.item['up_' + it.up] : SPR.item[it.t]; if (!c) continue;
+    const bob = (it.t === 'flask' || it.t === 'flaskx' || it.t === 'upgrade' || it.t === 'veil' || it.t === 'mirror' || it.t === 'key') ? Math.sin(t * 0.08 + i) * 1.5 : 0;
+    spr(c, x * TS + 16, y * TS + 16 + bob);
+  }
+  // generators
+  for (const gn of L.gens) { if (!gn.alive || gn.x < cx0 || gn.x > cx1 || gn.y < cy0 || gn.y > cy1) continue; if (gn.flash > 0) ctx.globalAlpha = 0.5; spr(SPR.gen[gn.type][gn.hp - 1], gn.x * TS + 16, gn.y * TS + 16); ctx.globalAlpha = 1; }
+  // monsters
+  for (const m of L.mons) {
+    if (m.dead || m.x < G.cam.x - 30 || m.x > G.cam.x + VWW + 30 || m.y < G.cam.y - 30 || m.y > G.cam.y + VHW + 30) continue;
+    const frames = SPR.mon[m.type][Math.max(0, Math.min(2, m.lvl - 1))]; const c = frames[(m.anim | 0) % 2];
+    if (m.type === 'flicker' && !m.vis) ctx.globalAlpha = 0.12; else if (m.hurtT > 0 && (m.hurtT & 2)) ctx.globalAlpha = 0.45;
+    spr(c, m.x, m.y + (m.type === 'wisp' ? Math.sin(m.anim * 2) * 2 : 0)); ctx.globalAlpha = 1;
+  }
+  // enemy missiles
+  for (const s of L.eshots) { if (s.k === 'fire') spr(SPR.fireball[(t >> 2) & 1], s.x, s.y); else { ctx.fillStyle = 'rgba(0,0,0,.4)'; ctx.beginPath(); ctx.ellipse(s.x, s.y, 4, 2, 0, 0, TAU); ctx.fill(); spr(SPR.rock, s.x, s.y - s.z); } }
+  // raiders and their shots
+  for (const p of G.players) {
+    if (!p || p.selecting) continue;
+    if (p.shot) { const s = p.shot, a = Math.atan2(s.vy, s.vx) + Math.PI / 2; spr(SPR.shot[p.ci][(s.spin >> 2) % SPR.shot[p.ci].length], s.x, s.y, p.ci === 0 ? s.spin * 0.35 : a); }
+    if (!p.alive) continue;
+    let alpha = 1; if (p.invis > 0) alpha = (p.invis < 180 ? ((p.invis >> 3) & 1 ? 0.6 : 0.2) : 0.35); if (p.joinT > 0 && (p.joinT >> 2) & 1) alpha *= 0.5; if (p.hurtT > 0) alpha *= 0.6;
+    ctx.globalAlpha = alpha; const a = Math.atan2(p.face[1], p.face[0]) + Math.PI / 2;
+    spr(SPR.hero[p.ci][(p.vx || p.vy) ? ((p.anim >> 3) & 1) : 0], p.x, p.y, a); ctx.globalAlpha = 1;
+    if (p.stun > 0) { ctx.strokeStyle = '#ffe63c'; ctx.lineWidth = 1.5; for (let k = 0; k < 3; k++) { const aa = t * 0.2 + k * 2.1; ctx.beginPath(); ctx.arc(p.x + Math.cos(aa) * 12, p.y - 14 + Math.sin(aa) * 3, 2, 0, TAU); ctx.stroke(); } }
+    if (p.mirror > 0) { ctx.strokeStyle = 'rgba(232,232,255,.35)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(p.x, p.y, 17, 0, TAU); ctx.stroke(); }
+    txt(String(p.slot + 1), p.x, p.y - 22, 9, p.cls.col);
+  }
+  // sparks
+  for (const f of L.fx) { ctx.globalAlpha = Math.min(1, f.t / 14); ctx.fillStyle = f.col; ctx.fillRect(f.x - 1.5, f.y - 1.5, 3, 3); } ctx.globalAlpha = 1;
+  ctx.restore();
+  if (G.flash > 0) { ctx.fillStyle = `rgba(255,255,255,${G.flash / 30})`; ctx.fillRect(0, 0, VW, VH); }
+  // top line: level, high score; messages
+  ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(0, 0, VW, 26);
+  txt('LEVEL ' + G.lvlNum, 10, 13, 15, L.theme, 'left', 8); txt(L.name, VW / 2, 13, 13, '#ddd'); txt('HI ' + Math.max(HI, ...G.players.map(p => p ? p.score : 0)), VW - 10, 13, 13, '#ffd23d', 'right');
+  G.msg.forEach((m, k) => { ctx.globalAlpha = Math.min(1, m.t / 30); txt(m.text, VW / 2, VH - 30 - (G.msg.length - 1 - k) * 22, 15, m.col, 'center', 8); ctx.globalAlpha = 1; });
+  if (G.levelT < 200 && G.state === 'play') { const a = Math.min(1, (200 - G.levelT) / 40); ctx.globalAlpha = a; ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(VW / 2 - 300, 70, 600, L.hasUpgrade ? 92 : 70); txt('LEVEL ' + G.lvlNum + '  ' + L.name, VW / 2, 92, 20, L.theme, 'center', 12); txt(L.hint, VW / 2, 120, 13, '#ccc'); if (L.hasUpgrade) txt('A POWER ELIXIR IS HIDDEN HERE', VW / 2, 146, 13, '#ffd23d', 'center', 8); ctx.globalAlpha = 1; }
+  if (G.state === 'exit') { ctx.fillStyle = `rgba(0,0,0,${Math.min(0.85, G.levelT / 60)})`; ctx.fillRect(0, 0, VW, VH); txt(G.nextLevel > G.lvlNum + 1 ? 'JUMPING TO LEVEL ' + G.nextLevel : 'LEVEL ' + G.lvlNum + ' CLEARED', VW / 2, VH / 2, 30, '#fff', 'center', 16); }
+  if (G.players.some(p => p && p.selecting)) drawClassSelect();
+  const allDead = G.players.some(p => p) && !G.players.some(p => p && (p.alive || p.selecting));
+  if (allDead && G.state === 'play') { ctx.fillStyle = 'rgba(0,0,0,.5)'; ctx.fillRect(0, VH / 2 - 60, VW, 120); txt('ALL RAIDERS HAVE FALLEN', VW / 2, VH / 2 - 22, 26, '#ff5c5c', 'center', 12); txt('PRESS FIRE TO CONTINUE   ' + Math.max(0, Math.ceil((600 - G.contT) / 60)), VW / 2, VH / 2 + 20, 16, '#fff'); }
+}
+function statBars(ci) {
+  const b = CLASSES[ci].base, avg = a => a.reduce((x, y) => x + y, 0) / a.length;
+  return [['ARMOR', b.armor / 0.4], ['SHOTS', avg(b.shot) / 3], ['MAGIC', (b.magM + b.magG) / 6], ['FIGHT', avg(b.melee) / 3], ['SPEED', b.spd / 5]];
+}
+function drawClassSelect() {
+  if (G.players.some(p => p && p.alive && !p.selecting)) {   // mid-game join: a compact strip so the others can keep playing
+    const y = VH - 150, cw = (VW - 40) / 4; ctx.fillStyle = 'rgba(0,0,0,.8)'; ctx.fillRect(10, y, VW - 20, 116);
+    txt('NEW RAIDER: LEFT / RIGHT TO PICK, FIRE TO ENTER', VW / 2, y + 14, 12, '#fff');
+    CLASSES.forEach((cl, i) => { const x = 20 + i * cw, taken = classTaken(i); ctx.globalAlpha = taken ? 0.3 : 1; ctx.strokeStyle = cl.col; ctx.lineWidth = 1.5; ctx.strokeRect(x + 4, y + 28, cw - 8, 80);
+      spr(SPR.hero[i][0], x + 30, y + 68); txt(cl.hero, x + 56, y + 56, 15, cl.col, 'left', 6); txt(cl.name, x + 56, y + 76, 10, cl.col2, 'left'); txt(taken ? 'TAKEN' : ['BRAWN', 'ARMOR', 'MAGIC', 'SPEED'][i], x + 56, y + 94, 9, '#aaa', 'left'); ctx.globalAlpha = 1;
+      G.players.forEach(p => { if (p && p.selecting && p.sel === i) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.strokeRect(x + 1, y + 25, cw - 2, 86); txt('P' + (p.slot + 1), x + cw - 12, y + 40, 11, '#fff', 'right'); } }); });
+    return;
+  }
+  ctx.fillStyle = 'rgba(0,0,0,.78)'; ctx.fillRect(20, 150, VW - 40, 380);
+  txt('CHOOSE YOUR RAIDER', VW / 2, 178, 22, '#fff', 'center', 10);
+  txt('LEFT / RIGHT TO PICK  -  FIRE TO ENTER', VW / 2, 204, 12, '#aaa');
+  const cw = (VW - 80) / 4;
+  CLASSES.forEach((cl, i) => {
+    const x = 40 + i * cw, y = 222, taken = classTaken(i);
+    ctx.globalAlpha = taken ? 0.3 : 1;
+    ctx.strokeStyle = cl.col; ctx.lineWidth = 1.5; ctx.strokeRect(x + 6, y, cw - 12, 290);
+    spr(SPR.hero[i][(G.frame >> 4) & 1], x + cw / 2, y + 44);
+    txt(cl.hero, x + cw / 2, y + 86, 18, cl.col, 'center', 8); txt('THE ' + cl.name, x + cw / 2, y + 106, 12, cl.col2);
+    statBars(i).forEach(([n, v], k) => { const yy = y + 130 + k * 24; txt(n, x + 16, yy, 11, '#bbb', 'left'); ctx.fillStyle = '#222'; ctx.fillRect(x + 76, yy - 5, cw - 96, 10); ctx.fillStyle = cl.col; ctx.fillRect(x + 76, yy - 5, (cw - 96) * clamp(v, 0.06, 1), 10); });
+    txt(taken ? 'TAKEN' : ['BEST HAND-TO-HAND', 'BEST ARMOR', 'BEST MAGIC', 'FASTEST'][i], x + cw / 2, y + 268, 11, '#ddd');
+    ctx.globalAlpha = 1;
+    G.players.forEach(p => { if (p && p.selecting && p.sel === i) { const off = p.slot * 6; ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.strokeRect(x + 2 - off * 0 + off / 2, y - 4 + off / 2, cw - 4 - off, 298 - off); txt('P' + (p.slot + 1), x + 14 + p.slot * 26, y + 12, 12, '#fff', 'left'); } });
+  });
+}
+const SLOT_HINT = ['SPACE / E', 'R-SHIFT / ENTER', 'GAMEPAD START', 'GAMEPAD START'];
+function drawPanels() {
+  ctx.fillStyle = '#07050d'; ctx.fillRect(VW, 0, W - VW, H);
+  ctx.strokeStyle = '#222'; ctx.beginPath(); ctx.moveTo(VW + 0.5, 0); ctx.lineTo(VW + 0.5, H); ctx.stroke();
+  for (let s = 0; s < 4; s++) {
+    const p = G.players[s], x = VW + 8, y = 6 + s * 178, w = W - VW - 16, col = p && p.cls ? p.cls.col : ['#ff3b4e', '#3d8bff', '#ffd23d', '#3dff8b'][s];
+    ctx.strokeStyle = rgba(col.length === 7 ? col : '#888888', 0.6); ctx.lineWidth = 1.5; ctx.strokeRect(x, y, w, 170);
+    if (!p) { txt('PLAYER ' + (s + 1), x + w / 2, y + 40, 15, col, 'center', 6); txt('PRESS FIRE', x + w / 2, y + 80, 12, '#ccc'); txt('OR START TO JOIN', x + w / 2, y + 98, 12, '#ccc'); if ((G.frame >> 5) & 1) txt('FREE PLAY', x + w / 2, y + 132, 11, '#777'); continue; }
+    if (p.selecting) { txt('PLAYER ' + (p.slot + 1), x + w / 2, y + 30, 15, '#fff'); txt('CHOOSING...', x + w / 2, y + 60, 13, '#ccc'); txt('< ' + CLASSES[p.sel].name + ' >', x + w / 2, y + 96, 14, CLASSES[p.sel].col, 'center', 8); continue; }
+    txt(p.cls.hero, x + 8, y + 16, 16, col, 'left', 6); txt(p.cls.name, x + w - 8, y + 16, 10, p.cls.col2, 'right');
+    txt('SCORE', x + 8, y + 40, 10, '#999', 'left'); txt(String(p.score), x + w - 8, y + 40, 15, '#fff', 'right');
+    txt('HEALTH', x + 8, y + 64, 10, '#999', 'left'); txt(p.alive ? String(Math.max(0, p.hp)) : '----', x + w - 8, y + 64, 20, p.hp < 200 && (G.frame >> 4) & 1 ? '#ff3b3b' : col, 'right', 8);
+    if (!p.alive) { txt('FALLEN', x + w / 2, y + 100, 15, '#ff5c5c'); if ((G.frame >> 4) & 1) txt('FIRE TO CONTINUE', x + w / 2, y + 124, 11, '#fff'); continue; }
+    // inventory: keys and flasks (12 slots)
+    p.inv.forEach((it, k) => { const ix = x + 14 + (k % 6) * 27, iy = y + 96 + Math.floor(k / 6) * 26; const c = SPR.item[it === 'key' ? 'key' : it]; ctx.save(); ctx.translate(ix, iy); ctx.scale(0.7, 0.7); ctx.drawImage(c, -c.width / 2, -c.height / 2); ctx.restore(); });
+    let ux = x + 8; for (const u of UPGRADES) if (p.ups.has(u)) { txt({ armor: 'A', magic: 'M', shotPow: 'P', shotSpd: 'S', speed: 'R', fight: 'F' }[u], ux, y + 154, 12, UP_COL[u], 'left', 6); ux += 14; }
+    let st = ''; if (p.invis > 0) st += 'VEIL ' + Math.ceil(p.invis / 60) + ' '; if (p.mirror > 0) st += 'MIRROR ' + Math.ceil(p.mirror / 60); txt(st, x + w - 8, y + 154, 10, '#3dfcff', 'right');
+    if (p.credits > 1) txt('x' + p.credits, x + w - 8, y + 132, 9, '#666', 'right');
+  }
+}
+function drawTitle() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  const t = G.titleT;
+  ctx.strokeStyle = 'rgba(138,125,255,.08)'; ctx.lineWidth = 1; for (let x = 0; x < W; x += 32) { ctx.beginPath(); ctx.moveTo(x + ((t * 0.3) % 32), 0); ctx.lineTo(x + ((t * 0.3) % 32), H); ctx.stroke(); } for (let y = 0; y < H; y += 32) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  txt('GLOOM RAIDERS', W / 2, 78, 64, '#ff3dd8', 'center', 28); txt('GLOOM RAIDERS', W / 2, 78, 64, '#ffe0fa', 'center', 0);
+  txt('A NEON DUNGEON CRAWL FOR 1 - 4 RAIDERS', W / 2, 124, 15, '#3dfcff', 'center', 8);
+  CLASSES.forEach((cl, i) => { const x = 150 + i * 220; spr(SPR.hero[i][(t >> 4) & 1], x, 182); txt(cl.hero, x, 220, 16, cl.col, 'center', 8); txt('THE ' + cl.name, x, 240, 11, cl.col2); txt(['BRAWN', 'ARMOR', 'MAGIC', 'SPEED'][i], x, 258, 10, '#888'); });
+  const mons = [['wisp', 'WISP', 'TOUCH HURTS - SHOOT IT'], ['gnasher', 'GNASHER', 'CLUBS UP CLOSE'], ['fiend', 'CINDERFIEND', 'SPITS FIRE'], ['slinger', 'PEBBLER', 'LOBS ROCKS'], ['flicker', 'FLICKER', 'FADES OUT'], ['hollow', 'THE HOLLOW', 'MAGIC ONLY']];
+  mons.forEach(([k, n, d], i) => { const x = 110 + (i % 3) * 300, y = 310 + Math.floor(i / 3) * 52; spr(SPR.mon[k][2][(t >> 4) & 1], x, y); txt(n, x + 26, y - 8, 13, LVL_COLS[k][1], 'left'); txt(d, x + 26, y + 9, 10, '#999', 'left'); });
+  const items = [['ration', 'FOOD +100'], ['tonic', 'BREAKABLE FOOD'], ['flask', 'NOVA FLASK'], ['key', 'KEY'], ['cache', 'CACHE 100']];
+  items.forEach(([k, n], i) => { const x = 120 + i * 175; spr(SPR.item[k], x, 428); txt(n, x + 20, 428, 11, '#ccc', 'left'); });
+  txt('P1  WASD MOVE  SPACE FIRE  E MAGIC        P2  ARROWS MOVE  R-SHIFT / ENTER FIRE  / MAGIC', W / 2, 482, 12, '#ddd');
+  txt('P3 / P4  GAMEPAD: STICK MOVE  A FIRE  B MAGIC  START JOINS  -  HOLD FIRE TO STAND AND SHOOT', W / 2, 504, 12, '#ddd');
+  txt('PUSH INTO MONSTERS TO FIGHT  -  P / ESC PAUSE  -  M MUTE  -  V NARRATOR ' + (Voice.on ? 'ON' : 'OFF'), W / 2, 526, 12, '#999');
+  txt('HEALTH DRAINS EVERY SECOND - EAT, FIND THE EXIT, NEVER SHOOT THE TONIC', W / 2, 552, 12, '#ff9a3d');
+  if ((t >> 5) & 1) txt('PRESS SPACE, ENTER OR GAMEPAD START TO JOIN', W / 2, 610, 20, '#fff', 'center', 12);
+  txt('HIGH SCORE ' + HI, W / 2, 656, 16, '#ffd23d', 'center', 8);
+  txt('FREE PLAY  -  JOIN ANY TIME', W / 2, 690, 11, '#666');
+}
+function drawOver() {
+  drawWorld(); drawPanels();
+  ctx.fillStyle = 'rgba(0,0,0,.72)'; ctx.fillRect(0, 0, VW, VH);
+  txt('GAME OVER', VW / 2, 230, 56, '#ff3b4e', 'center', 22);
+  txt('REACHED LEVEL ' + G.lvlNum, VW / 2, 300, 18, '#fff');
+  G.players.forEach((p, i) => { if (p && p.cls) txt(p.cls.hero + '  ' + p.score, VW / 2, 340 + i * 26, 16, p.cls.col); });
+  if (G.hiNew) txt('NEW HIGH SCORE ' + HI, VW / 2, 460, 20, '#ffd23d', 'center', 10);
+  if (G.overT > 90) txt('PRESS FIRE OR START TO PLAY AGAIN', VW / 2, 520, 15, '#ccc');
+}
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(scale, 0, 0, scale, offX, offY);
+  if (G.state === 'title') drawTitle();
+  else if (G.state === 'over') drawOver();
+  else { drawWorld(); drawPanels(); }
+  if (G.paused) { ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(0, 0, W, H); txt('PAUSED', W / 2, H / 2 - 20, 48, '#fff', 'center', 18); txt('P, ESC OR CLICK TO RESUME', W / 2, H / 2 + 30, 15, '#ccc'); }
+}
+// ---------- input events, pause, main loop ----------
+function togglePause(on) { if (G.state !== 'play' && G.state !== 'exit') return; G.paused = on; for (const k in keys) keys[k] = false; if (on) Voice.stop(); else Snd.init(); }
+addEventListener('keydown', e => {
+  const c = e.code;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Slash', 'Quote', 'Enter'].includes(c)) e.preventDefault();
+  Snd.init();
+  if (c === 'KeyM' && !e.repeat) { Snd.setMuted(!Snd.muted); say(Snd.muted ? 'SOUND OFF' : 'SOUND ON', '#aaa', 60); return; }
+  if (c === 'KeyV' && !e.repeat) { Voice.on = !Voice.on; if (!Voice.on) Voice.stop(); say(Voice.on ? 'NARRATOR ON' : 'NARRATOR OFF', '#aaa', 60); return; }
+  if (G.paused) { if (!e.repeat && (c === 'KeyP' || c === 'Escape')) togglePause(false); return; }
+  if ((G.state === 'play' || G.state === 'exit') && (c === 'KeyP' || c === 'Escape') && !e.repeat) { togglePause(true); return; }
+  if (G.state === 'over' && c === 'Escape') { resetToTitle(); return; }
+  if ((G.state === 'title' || G.state === 'play' || (G.state === 'over' && G.overT > 90)) && !e.repeat) { if (c === 'Digit1') join('kb1'); if (c === 'Digit2') join('kb2'); }
+  keys[c] = true; SEEN[c] = false;
+});
+// a tap shorter than one frame still registers: release is deferred until the game has seen the press
+const SEEN = {}, PENDING_UP = new Set();
+addEventListener('keyup', e => { if (SEEN[e.code] === false) PENDING_UP.add(e.code); else keys[e.code] = false; });
+function settleKeys() { for (const k in SEEN) SEEN[k] = true; for (const k of PENDING_UP) keys[k] = false; PENDING_UP.clear(); }
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; PENDING_UP.clear(); });                 // losing focus only clears held keys
+document.addEventListener('visibilitychange', () => { if (document.hidden) togglePause(true); });   // auto-pause only when the page is hidden
+cv.addEventListener('mousedown', () => { Snd.init(); cv.focus(); if (G.paused) togglePause(false); });
+cv.addEventListener('touchstart', e => { Snd.init(); if (G.paused) togglePause(false); else if (G.state === 'title') join('kb1'); }, { passive: true });
+function padSystem() {
+  PADS = readPads();
+  for (const s of PADS) {
+    if (s.startP || s.fireP) (PAD_LATCH[s.index] = PAD_LATCH[s.index] || {}).join = true;
+    const p = G.players.find(q => q && q.src === 'pad' + s.index);
+    if (p && s.startP && !p.selecting && (G.state === 'play' || G.state === 'exit')) togglePause(!G.paused);
+    else if (G.paused && p && s.fireP) { }
+  }
+}
+let last = performance.now(), acc = 0, fpsT = 0, fpsN = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  let dt = now - last; last = now; if (dt > 250) dt = 250;
+  fpsN++; fpsT += dt; if (fpsT >= 500) { G.fps = Math.round(fpsN * 1000 / fpsT); fpsN = 0; fpsT = 0; }
+  const t0 = performance.now();
+  padSystem();
+  if (!G.paused && !G.hold) { acc += dt; let n = 0; while (acc >= 1000 / 60 && n < 4) { update(); settleKeys(); acc -= 1000 / 60; n++; } if (n === 4) acc = 0; } else acc = 0;
+  draw();
+  G.frameMs = G.frameMs * 0.9 + (performance.now() - t0) * 0.1;
+}
+buildSprites();
+requestAnimationFrame(loop);
+cv.focus();
+// test / debug hook
+window.GR = { G, update, settleKeys, draw, loadLevel, join, confirmClass, makeMon, makePlayer, useMagic, keys, CLASSES, MON, LEVELS, stat, Snd, Voice, togglePause, killPlayer, revive, hurtPlayer, pickup, damageMon, damageGen, startGame, gameOver, readPads, parseMap, levelDef, runSpeed, shotSpeed, DEATH_CYCLE, T: { T_FLOOR, T_WALL, T_DOOR, T_EXIT, T_JUMP, T_TRAP, T_VWALL, T_PORTAL, T_STUN }, get HI() { return HI; } };
+</script>
+</body>
+</html>

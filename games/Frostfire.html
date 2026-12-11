@@ -1,0 +1,1603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>FROSTFIRE — Siege of the North Pole</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+  canvas{display:block;outline:none;cursor:default;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  FROSTFIRE: SIEGE OF THE NORTH POLE
+//  An original 1-4 player co-op fire-and-ice tower defense.
+//  Elves build frost towers, players steer reindeer heroes, Santa calls
+//  in sleigh runs and blizzards, and Mrs. Claus pours cocoa while
+//  BLAZE BARON and his Scorchlings try to melt the North Pole.
+//  Every character, map, sound and tune is an original design drawn and
+//  synthesized in the browser. No images, samples, ROMs or network.
+// ============================================================
+const W = 960, H = 720, TS = 40, COLS = 24, ROWS = 16, MY = 40, TAU = Math.PI * 2, DT = 1 / 60;
+const FONT = '"Avenir Next","Trebuchet MS","Segoe UI",Helvetica,sans-serif';
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * DPR); cv.height = Math.floor(innerHeight * DPR);
+  cv.style.width = innerWidth + 'px'; cv.style.height = innerHeight + 'px';
+  scale = Math.min(cv.width / W, cv.height / H);
+  offX = (cv.width - W * scale) / 2; offY = (cv.height - H * scale) / 2;
+}
+addEventListener('resize', resize); resize();
+const rand = (a, b) => a + Math.random() * (b - a);
+const irand = (a, b) => Math.floor(rand(a, b + 1));
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist2 = (ax, ay, bx, by) => (ax - bx) * (ax - bx) + (ay - by) * (ay - by);
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+
+// ---------------- sound: Web Audio only, everything synthesized ----------------
+const SFX = {
+  ac: null, master: null, sfxBus: null, musBus: null, muted: false, noiseBuf: null, last: {},
+  init() {
+    if (this.ac) { if (this.ac.state === 'suspended') this.ac.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      const c = this.ac = new AC();
+      this.master = c.createGain(); this.master.gain.value = this.muted ? 0 : 0.5; this.master.connect(c.destination);
+      this.sfxBus = c.createGain(); this.sfxBus.gain.value = 0.8; this.sfxBus.connect(this.master);
+      this.musBus = c.createGain(); this.musBus.gain.value = 0.32; this.musBus.connect(this.master);
+      const len = c.sampleRate * 2, b = c.createBuffer(1, len, c.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noiseBuf = b;
+      Music.start();
+    } catch (e) { this.ac = null; }
+  },
+  setMuted(m) { this.muted = m; if (this.master) { this.master.gain.cancelScheduledValues(this.ac.currentTime); this.master.gain.value = m ? 0 : 0.5; } },
+  ok(n, gap) { const t = performance.now(); if (this.last[n] && t - this.last[n] < gap) return false; this.last[n] = t; return true; },
+  tone(f0, f1, dur, type = 'square', vol = 0.1, delay = 0, bus) {
+    if (!this.ac || this.muted) return; const c = this.ac, t = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(f1, 20), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(bus || this.sfxBus); o.start(t); o.stop(t + dur + 0.03);
+  },
+  noise(dur, vol, freq, f1, q = 1, delay = 0, type = 'bandpass', bus) {
+    if (!this.ac || this.muted) return; const c = this.ac, t = c.currentTime + delay;
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf; s.loop = true;
+    const f = c.createBiquadFilter(); f.type = type; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
+    f.frequency.exponentialRampToValueAtTime(Math.max(40, f1 || freq), t + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(bus || this.sfxBus); s.start(t, Math.random()); s.stop(t + dur + 0.03);
+  },
+  notes(seq, step, type = 'square', vol = 0.08, base = 0) { seq.forEach((m, i) => { if (m == null) return; const f = mtof(m); this.tone(f, f, step * 0.95, type, vol, base + i * step); }); },
+  bells(n = 4, vol = 0.05) { for (let i = 0; i < n; i++) { this.noise(0.07, vol, 9000, 7000, 2, i * 0.055, 'highpass'); this.tone(2637 + (i & 1) * 500, 2400, 0.08, 'sine', vol * 0.5, i * 0.055); } },
+  frost() { if (this.ok('fr', 45)) { this.tone(1400, 700, 0.09, 'triangle', 0.05); this.noise(0.05, 0.03, 6000, 3000, 2); } },
+  icicle() { if (this.ok('ic', 60)) { this.tone(2400, 1200, 0.12, 'sine', 0.05); this.tone(3200, 2600, 0.06, 'triangle', 0.03, 0.02); } },
+  fan() { if (this.ok('fan', 400)) this.noise(0.35, 0.025, 1200, 700, 0.7); },
+  mortar() { if (this.ok('mo', 80)) { this.tone(160, 60, 0.18, 'sine', 0.12); this.noise(0.1, 0.06, 500, 200, 1); } },
+  boom(big) { if (!this.ok('bm', big ? 40 : 70)) return; this.noise(big ? 0.6 : 0.3, big ? 0.3 : 0.14, 900, 80, 0.8); this.tone(big ? 110 : 160, 40, big ? 0.5 : 0.25, 'sine', big ? 0.2 : 0.1); },
+  hit() { if (this.ok('hit', 30)) this.tone(500, 260, 0.04, 'square', 0.03); },
+  freeze() { if (this.ok('fz', 70)) { this.tone(1800, 2600, 0.15, 'sine', 0.05); this.tone(2700, 3600, 0.15, 'sine', 0.035, 0.04); } },
+  shatter() { if (!this.ok('sh', 40)) return; this.noise(0.25, 0.1, 7000, 3000, 3); [3100, 3900, 4700].forEach((f, i) => this.tone(f, f * 0.8, 0.12, 'triangle', 0.035, i * 0.025)); },
+  kill() { if (this.ok('kl', 35)) { this.noise(0.12, 0.06, 2000, 400, 1.5); this.tone(420, 90, 0.1, 'sawtooth', 0.035); } },
+  steam() { if (this.ok('st', 260)) this.noise(0.45, 0.05, 4000, 2000, 0.6, 0, 'highpass'); },
+  build() { this.notes([79, 84, 88], 0.06, 'triangle', 0.08); this.bells(2, 0.03); },
+  upgrade() { this.notes([76, 79, 84, 91], 0.055, 'square', 0.06); this.bells(3, 0.035); },
+  sell() { this.notes([84, 79, 72], 0.06, 'triangle', 0.07); },
+  coin() { if (this.ok('cn', 50)) { this.tone(1568, 1568, 0.05, 'square', 0.04); this.tone(2093, 2093, 0.09, 'square', 0.04, 0.045); } },
+  deny() { this.tone(200, 150, 0.15, 'square', 0.06); },
+  click() { this.tone(900, 900, 0.03, 'square', 0.04); },
+  crate() { this.notes([72, 76, 79, 84, 88], 0.045, 'triangle', 0.08); this.bells(4, 0.04); },
+  combo(n) { if (this.ok('cb', 80)) this.tone(600 + n * 40, 900 + n * 50, 0.08, 'square', 0.04); },
+  leak() { this.tone(330, 220, 0.25, 'sawtooth', 0.09); this.tone(311, 200, 0.25, 'square', 0.05, 0.12); },
+  roar() { this.noise(1.2, 0.25, 300, 60, 0.7); this.tone(90, 45, 1.1, 'sawtooth', 0.12); this.tone(70, 40, 1.1, 'square', 0.06); },
+  lightning() { this.noise(0.5, 0.25, 5000, 300, 0.5); this.tone(1800, 80, 0.3, 'sawtooth', 0.08); },
+  charge() { this.noise(0.4, 0.12, 800, 3000, 1); this.tone(200, 700, 0.35, 'sawtooth', 0.07); this.bells(3, 0.04); },
+  aurora() { [72, 76, 79, 83, 86].forEach((m, i) => this.tone(mtof(m), mtof(m), 0.6, 'sine', 0.04, i * 0.06)); },
+  flurry() { this.noise(1.0, 0.1, 600, 2500, 0.6); this.tone(500, 900, 0.5, 'triangle', 0.05); },
+  sleigh() { this.bells(10, 0.06); this.notes([79, 81, 83, 86], 0.09, 'square', 0.06); this.tone(196, 196, 0.6, 'triangle', 0.08); },
+  blizzard() { this.noise(2.2, 0.22, 400, 4000, 0.4); this.notes([84, 79, 76, 72], 0.15, 'triangle', 0.07); },
+  fireball() { if (this.ok('fb', 120)) { this.noise(0.3, 0.08, 1200, 300, 1); this.tone(300, 120, 0.2, 'sawtooth', 0.04); } },
+  hurt() { if (this.ok('hu', 200)) this.tone(260, 130, 0.12, 'square', 0.06); },
+  waveStart(boss) { if (boss) this.roar(); this.notes(boss ? [57, 60, 64, 69] : [67, 72, 76, 79], 0.1, 'square', 0.07); },
+  waveClear() { this.notes([72, 76, 79, 84, 79, 84], 0.08, 'square', 0.07); this.bells(5, 0.04); },
+  win() { this.notes([72, 76, 79, 84, 0, 84, 88, 91, 96], 0.12, 'square', 0.08); this.bells(12, 0.05); },
+  lose() { this.notes([67, 63, 60, 55, 51, 48], 0.22, 'sawtooth', 0.08); },
+};
+
+// ---------------- music: original festive chiptune (lead, bass, arps, sleigh bells) ----------------
+// 8 steps per bar (eighth notes). 0 = hold previous note, null = rest. Melody and harmony are original.
+const SONGS = {
+  day: { bpm: 144, lead: 'square', bars: [
+    // A section
+    [[72,0,76,79,81,79,76,0], 'C'], [[77,0,76,74,72,0,69,0], 'Am'], [[69,72,77,0,76,74,72,0], 'F'], [[74,0,71,74,79,0,0,0], 'G'],
+    [[72,0,76,79,84,83,81,79], 'C'], [[81,0,77,76,74,72,76,0], 'Am'], [[77,76,74,72,74,0,71,0], 'G'], [[72,0,0,0,67,71,74,0], 'C'],
+    // B section
+    [[81,0,81,79,77,0,72,0], 'F'], [[79,0,79,77,74,0,71,0], 'G'], [[76,79,83,0,81,79,76,0], 'Em'], [[81,0,84,0,81,0,76,0], 'Am'],
+    [[77,0,81,84,86,0,84,81], 'F'], [[83,0,79,0,74,76,77,79], 'G'], [[84,0,79,76,72,76,79,84], 'C'], [[84,0,0,0,null,null,79,0], 'C'] ] },
+  night: { bpm: 112, lead: 'triangle', bars: [
+    [[69,0,72,76,0,74,72,0], 'Am'], [[71,0,74,77,0,76,74,0], 'Dm'], [[72,0,0,76,79,0,77,76], 'F'], [[74,0,0,0,71,0,0,0], 'E'],
+    [[69,0,72,76,81,0,79,76], 'Am'], [[77,0,76,74,72,0,74,0], 'Dm'], [[76,0,74,72,71,0,68,0], 'E'], [[69,0,0,0,null,null,null,null], 'Am'] ] },
+  boss: { bpm: 156, lead: 'sawtooth', bars: [
+    [[69,null,69,72,null,69,75,74], 'Am'], [[72,null,69,null,67,0,69,0], 'Am'], [[65,null,65,69,null,65,72,71], 'F'], [[68,0,71,0,76,0,75,0], 'E'],
+    [[81,null,81,84,null,81,87,86], 'Am'], [[84,null,81,null,79,0,81,0], 'Am'], [[77,0,76,0,74,0,72,0], 'F'], [[71,0,68,0,64,0,0,0], 'E'] ] },
+  title: { bpm: 132, lead: 'square', bars: null },
+};
+SONGS.title.bars = SONGS.day.bars;
+const CHORDS = { C: [48, 52, 55], Am: [45, 48, 52], F: [41, 45, 48], G: [43, 47, 50], Em: [40, 43, 47], Dm: [38, 41, 45], E: [40, 44, 47] };
+const Music = {
+  song: 'title', step: 0, next: 0, timer: null, want: 'title', on: true,
+  start() { if (this.timer || !SFX.ac) return; this.next = SFX.ac.currentTime + 0.1; this.timer = setInterval(() => this.tick(), 30); },
+  set(name) { if (this.want === name) return; this.want = name; },
+  tick() {
+    const c = SFX.ac; if (!c || c.state !== 'running') return;
+    while (this.next < c.currentTime + 0.12) {
+      if (this.step % 8 === 0 && this.want !== this.song) { this.song = this.want; this.step = 0; }
+      const S = SONGS[this.song]; const sl = 60 / S.bpm / 2;
+      if (this.on && !SFX.muted && !(typeof G !== 'undefined' && G.paused)) this.play(S, this.step, this.next, sl);
+      this.next += sl; this.step = (this.step + 1) % (S.bars.length * 8);
+    }
+  },
+  play(S, st, t, sl) {
+    const bar = S.bars[st >> 3], i = st & 7, mel = bar[0], ch = CHORDS[bar[1]];
+    const m = mel[i];
+    if (m) { let len = 1; while (i + len < 8 && mel[i + len] === 0) len++; this.voice(mtof(m), t, sl * len * 0.92, S.lead, S.lead === 'sawtooth' ? 0.05 : S.lead === 'triangle' ? 0.13 : 0.07); }
+    const root = ch[0] - 12 + 12 * (this.song === 'boss' ? 0 : 0);
+    if (this.song === 'boss') this.voice(mtof(root + (i & 1 ? 12 : 0)), t, sl * 0.8, 'square', 0.06);
+    else if (i % 2 === 0) this.voice(mtof(i % 4 === 0 ? root : root + 7), t, sl * 1.6, 'triangle', 0.16);
+    // arpeggio sparkle
+    if (this.song !== 'night' || i % 2 === 0) this.voice(mtof(ch[i % 3] + 24), t, sl * 0.4, 'square', this.song === 'night' ? 0.018 : 0.022);
+    // sleigh bells + kick
+    if (this.song !== 'night') { this.bell(t, i % 2 === 1 ? 0.05 : 0.025); if (i % 4 === 0) this.kick(t); }
+    else if (i === 0) this.bell(t, 0.03);
+  },
+  voice(f, t, dur, type, vol) { const c = SFX.ac, o = c.createOscillator(), g = c.createGain(); o.type = type; o.frequency.setValueAtTime(f, t); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur); o.connect(g); g.connect(SFX.musBus); o.start(t); o.stop(t + dur + 0.02); },
+  bell(t, vol) { const c = SFX.ac, s = c.createBufferSource(); s.buffer = SFX.noiseBuf; const f = c.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 7500; const g = c.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06); s.connect(f); f.connect(g); g.connect(SFX.musBus); s.start(t, Math.random()); s.stop(t + 0.08); },
+  kick(t) { const c = SFX.ac, o = c.createOscillator(), g = c.createGain(); o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.12); g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.14); o.connect(g); g.connect(SFX.musBus); o.start(t); o.stop(t + 0.16); },
+};
+
+// ---------------- input ----------------
+const keys = {}, kp = {};                       // held, pressed-this-frame
+const SEEN = {}, PENDING_UP = new Set();
+const PREVENT = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Enter', 'Tab', 'ShiftLeft', 'ShiftRight'];
+// player keyboard bindings
+const KB = [
+  { up: ['ArrowUp'], down: ['ArrowDown'], left: ['ArrowLeft'], right: ['ArrowRight'], special: ['Space'], build: ['Enter', 'NumpadEnter'] },
+  { up: ['KeyW'], down: ['KeyS'], left: ['KeyA'], right: ['KeyD'], special: ['KeyE'], build: ['KeyQ'] },
+];
+const anyK = l => l.some(k => keys[k]);
+const anyP = l => l.some(k => kp[k]);
+function settleKeys() { for (const k in kp) kp[k] = false; for (const k in SEEN) SEEN[k] = true; for (const k of PENDING_UP) keys[k] = false; PENDING_UP.clear(); }
+addEventListener('keyup', e => { if (SEEN[e.code] === false) PENDING_UP.add(e.code); else keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; PENDING_UP.clear(); });     // focus loss only clears held keys
+
+// gamepads (standard mapping): stick/d-pad move, A special, X build, B back, Y sleigh run, LB/RB blizzard, Start join/pause, Back = next wave
+const PAD = { prev: [] };
+function readPads() {
+  let pads = [];
+  try { pads = navigator.getGamepads ? Array.from(navigator.getGamepads() || []) : []; } catch (e) { pads = []; }
+  const out = [];
+  for (let i = 0; i < pads.length; i++) {
+    const p = pads[i]; if (!p || !p.connected) continue;
+    const b = j => !!(p.buttons[j] && (p.buttons[j].pressed || p.buttons[j].value > 0.5));
+    let ax = p.axes[0] || 0, ay = p.axes[1] || 0; if (Math.hypot(ax, ay) < 0.25) ax = ay = 0;
+    const st = { index: p.index != null ? p.index : i, ax, ay,
+      up: b(12) || ay < -0.5, down: b(13) || ay > 0.5, left: b(14) || ax < -0.5, right: b(15) || ax > 0.5,
+      special: b(0), build: b(2), back: b(1), sleigh: b(3), blizzard: b(4) || b(5), start: b(9), select: b(8) };
+    if (b(12)) st.ay = -1; if (b(13)) st.ay = 1; if (b(14)) st.ax = -1; if (b(15)) st.ax = 1;
+    const pv = PAD.prev[st.index] || {};
+    for (const k of ['up', 'down', 'left', 'right', 'special', 'build', 'back', 'sleigh', 'blizzard', 'start', 'select']) st[k + 'P'] = st[k] && !pv[k];
+    PAD.prev[st.index] = st; out.push(st);
+  }
+  return out;
+}
+
+// pointer (mouse + touch) in logical coords
+const PTR = { x: -99, y: -99, over: false, isTouch: false };
+function toLogical(cx, cy) { const r = cv.getBoundingClientRect(); return { x: ((cx - r.left) * DPR - offX) / scale, y: ((cy - r.top) * DPR - offY) / scale }; }
+// ---------------- game data ----------------
+// Maps: 24x16 grid of 40px tiles. Paths are waypoint lists (axis-aligned runs); first point may sit just off the grid.
+const MAPS = [
+  { name: "SANTA'S WORKSHOP", sub: 'Hold the line at the toy bench', acc: '#3dd8ff', waves: 15, ground: '#0b1a30', theme: 'workshop',
+    paths: [[[-1, 3], [6, 3], [6, 11], [12, 11], [12, 4], [18, 4], [18, 12], [21, 12], [21, 8]]],
+    block: [[22, 6], [23, 6], [22, 7], [23, 7], [22, 9], [23, 9], [22, 10], [23, 10]], decor: 'workshop' },
+  { name: 'THE REINDEER STABLES', sub: 'Two trails converge on the hay loft', acc: '#ffd23d', waves: 15, ground: '#121a2a', theme: 'stables',
+    paths: [[[-1, 2], [8, 2], [8, 7], [15, 7], [15, 13], [22, 13], [22, 9]], [[-1, 13], [5, 13], [5, 10], [11, 10], [11, 7], [15, 7], [15, 13], [22, 13], [22, 9]]],
+    block: [[20, 3], [21, 3], [20, 4], [21, 4], [1, 7], [2, 7]], decor: 'stables' },
+  { name: 'CANDY CANE FOREST', sub: 'A long and winding peppermint trail', acc: '#ff4a6e', waves: 15, ground: '#0d1d24', theme: 'candy',
+    paths: [[[3, -1], [3, 12], [8, 12], [8, 2], [13, 2], [13, 12], [18, 12], [18, 2], [21, 2], [21, 8]]],
+    block: [[1, 2], [5, 6], [6, 14], [10, 6], [11, 14], [15, 8], [16, 14], [20, 11], [0, 9], [23, 13], [10, 0]], decor: 'candy' },
+  { name: 'THE FROZEN LAKE', sub: 'Bats skim straight across the ice', acc: '#7fe8ff', waves: 15, ground: '#0a1828', theme: 'lake',
+    paths: [[[24, 8], [20, 8], [20, 2], [4, 2], [4, 13], [7, 13], [7, 11]]],
+    lake: [8, 5, 16, 10], block: [], decor: 'lake' },
+  { name: 'THE TOY FACTORY', sub: 'Assault from both loading docks', acc: '#b06bff', waves: 15, ground: '#141428', theme: 'factory',
+    paths: [[[-1, 3], [7, 3], [7, 9], [12, 9], [12, 13]], [[24, 3], [16, 3], [16, 9], [12, 9], [12, 13]]],
+    block: [[11, 14], [13, 14], [11, 15], [12, 15], [13, 15], [2, 12], [3, 12], [20, 12], [21, 12]], decor: 'factory' },
+  { name: 'THE ICE PALACE', sub: 'A spiral hall to the crystal throne', acc: '#9fd8ff', waves: 15, ground: '#0c1630', theme: 'palace',
+    paths: [[[-1, 1], [22, 1], [22, 14], [1, 14], [1, 4], [19, 4], [19, 11], [4, 11], [4, 7], [14, 7]]],
+    block: [[16, 8], [16, 9], [17, 8], [17, 9]], decor: 'palace' },
+  { name: 'AURORA RIDGE', sub: 'Eternal night - the lights favor the ice', acc: '#3dff9e', waves: 15, ground: '#08131f', theme: 'ridge', alwaysNight: true,
+    paths: [[[-1, 2], [6, 2], [6, 8], [12, 8], [18, 8], [18, 4], [21, 4]], [[-1, 13], [6, 13], [6, 8], [12, 8], [18, 8], [18, 4], [21, 4]], [[12, 16], [12, 8], [18, 8], [18, 4], [21, 4]]],
+    block: [[22, 1], [23, 1], [9, 4], [10, 4], [15, 12], [16, 12], [2, 6]], decor: 'ridge' },
+  { name: "BLAZE BARON'S VOLCANO", sub: 'Storm the crater - end this siege', acc: '#ff6a2a', waves: 20, ground: '#1a0e14', theme: 'volcano',
+    paths: [[[10, 2], [3, 2], [3, 13], [11, 13], [11, 9]], [[13, 2], [20, 2], [20, 13], [11, 13], [11, 9]]],
+    block: [[10, 0], [11, 0], [12, 0], [13, 0], [11, 1], [12, 1], [10, 1], [13, 1], [11, 2], [12, 2]], vents: [[6, 6], [17, 6], [8, 11], [15, 10], [11, 5]], decor: 'volcano' },
+];
+const DIFFS = [
+  { name: 'COZY', col: '#7dffb0', hp: 0.72, lives: 30, candy: 320, reward: 1.15 },
+  { name: 'MERRY', col: '#ffd23d', hp: 1.0, lives: 20, candy: 260, reward: 1.0 },
+  { name: 'BLIZZARD', col: '#ff5a5a', hp: 1.38, lives: 12, candy: 220, reward: 0.9 },
+];
+// Towers. cost[0] = build, cost[1..2] = upgrade tiers. ice:true towers melt.
+const TOWERS = {
+  frost:  { name: 'FROST CANNON', short: 'FROST', col: '#5fe3ff', ice: true, cost: [50, 65, 95], range: [112, 126, 142], rate: [0.85, 0.7, 0.55], dmg: [13, 22, 36], chill: [1, 1, 2], air: true,
+            desc: 'Snowball cannon. Chills.', tierName: ['FROST CANNON', 'HAIL CANNON', 'GLACIER GUN'] },
+  icicle: { name: 'ICICLE LAUNCHER', short: 'ICICLE', col: '#a8f0ff', ice: true, cost: [70, 85, 125], range: [150, 166, 186], rate: [1.55, 1.35, 1.15], dmg: [24, 40, 62], pierce: [3, 5, 8], chill: [1, 1, 1], air: true,
+            desc: 'Piercing icicles.', tierName: ['ICICLE LAUNCHER', 'SPIKE BALLISTA', 'CRYSTAL LANCE'] },
+  fan:    { name: 'SNOW-BLOWER FAN', short: 'FAN', col: '#d8f6ff', ice: true, cost: [60, 70, 105], range: [88, 98, 112], dps: [7, 11, 17], push: [20, 30, 42], chillT: [0.7, 0.55, 0.42], air: true,
+            desc: 'Cone pushback + slow.', tierName: ['SNOW-BLOWER FAN', 'GALE BLOWER', 'POLAR VORTEX'] },
+  mortar: { name: 'PEPPERMINT MORTAR', short: 'MORTAR', col: '#ff5a7a', ice: false, cost: [80, 95, 135], range: [175, 195, 220], rate: [2.3, 2.0, 1.7], dmg: [38, 62, 98], splash: [46, 54, 66], chill: [0, 0, 1], air: false,
+            desc: 'Splash, ground only.', tierName: ['PEPPERMINT MORTAR', 'CANDY HOWITZER', 'ICE-MINT BOMBARD'] },
+  canteen:{ name: 'COCOA CANTEEN', short: 'COCOA', col: '#ffb36b', ice: false, cost: [90, 80, 110], range: [100, 120, 140], buff: [0.15, 0.22, 0.3], regen: [8, 12, 17], heal: [3, 5, 8],
+            desc: "Mrs. Claus heals + buffs.", tierName: ['COCOA CANTEEN', 'COCOA CAFE', 'GRAND COCOA HALL'] },
+};
+const TOWER_KEYS = ['frost', 'icicle', 'fan', 'mortar', 'canteen'];
+const TINSEL_COST = 40, SNOWMAN_COST = 30, MAX_SNOWMEN = 8, MAX_CANTEENS = 2;
+// Enemies. heat = melt aura strength, lava = hot-ground trail per second, lives = cheer lost on leak
+const ENEMIES = {
+  scorch: { name: 'SCORCHLING', hp: 30, spd: 54, r: 9, reward: 4, score: 20, heat: 0.45, lava: 0, lives: 1, fire: true, melee: 10, col: '#ff7a1a' },
+  bat:    { name: 'EMBER BAT', hp: 22, spd: 64, r: 9, reward: 6, score: 30, heat: 0.25, lava: 0, lives: 1, fire: true, fly: true, melee: 0, col: '#ffb02a' },
+  golem:  { name: 'MAGMA GOLEM', hp: 250, spd: 25, r: 16, reward: 18, score: 120, heat: 1.0, lava: 0.55, lives: 3, fire: true, melee: 30, armor: 0.2, col: '#ff4a12' },
+  tank:   { name: 'FURNACE TANK', hp: 190, spd: 30, r: 15, reward: 20, score: 140, heat: 0.7, lava: 0.15, lives: 3, fire: true, melee: 25, lob: { range: 160, cd: 3.0, dmg: 22, melt: 28 }, armor: 0.15, col: '#ff6030' },
+  smoke:  { name: 'SMOKE SPRITE', hp: 70, spd: 42, r: 11, reward: 10, score: 60, heat: 0.15, lava: 0, lives: 1, fire: false, melee: 6, cloak: 82, col: '#9a8aa8' },
+  // bosses
+  cindermaw: { name: 'CINDERMAW', boss: true, hp: 2300, spd: 20, r: 26, reward: 150, score: 2500, heat: 1.3, lava: 0.8, lives: 8, fire: true, melee: 70, spawn: { type: 'scorch', cd: 3.5, n: 3 }, armor: 0.1, col: '#ff5a1a' },
+  wyrm:      { name: 'THE FORGE WYRM', boss: true, hp: 3900, spd: 25, r: 24, reward: 220, score: 4000, heat: 2.2, lava: 1.6, lives: 10, fire: true, melee: 80, meltR: 130, armor: 0.15, col: '#ff3a3a' },
+  colossus:  { name: 'PYRE COLOSSUS', boss: true, hp: 6200, spd: 16, r: 30, reward: 300, score: 6000, heat: 1.6, lava: 1.0, lives: 12, fire: true, melee: 100, lob: { range: 230, cd: 2.4, dmg: 26, melt: 35, n: 3 }, armor: 0.25, col: '#ff7a10' },
+  baron:     { name: 'BLAZE BARON', boss: true, hp: 12000, spd: 18, r: 32, reward: 1000, score: 20000, heat: 2.4, lava: 1.4, lives: 99, fire: true, melee: 140, lob: { range: 240, cd: 2.2, dmg: 34, melt: 40, n: 3 }, spawn: { type: 'scorch', cd: 4, n: 4 }, meltR: 120, armor: 0.25, col: '#ff2a1a' },
+};
+const BOSS_ORDER = ['cindermaw', 'wyrm', 'colossus', 'baron'];
+// Reindeer heroes. Comet + Blitzen from the 1823 poem (public domain); Aurora + Flurry are originals.
+const HEROES = [
+  { id: 'comet', name: 'COMET', col: '#ffe066', col2: '#fff6c8', special: 'COMET CHARGE', sdesc: 'Dash down the lane, ramming fire', cd: 8 },
+  { id: 'blitzen', name: 'BLITZEN', col: '#c28bff', col2: '#efe0ff', special: 'THUNDER CALL', sdesc: 'Lightning strikes 6 foes, ignores smoke', cd: 10 },
+  { id: 'aurora', name: 'AURORA', col: '#4dffb8', col2: '#d0fff0', special: 'AURORA VEIL', sdesc: 'Refreeze towers, cool ground, heal', cd: 14 },
+  { id: 'flurry', name: 'FLURRY', col: '#7fd4ff', col2: '#e6f8ff', special: 'FLURRY STORM', sdesc: 'Snow cyclone that chills + pushes', cd: 12 },
+];
+const PCOL = ['#ff4a5a', '#3dff8b', '#3db8ff', '#ffd23d'];
+const POWERUPS = [
+  { id: 'candy', name: 'CANDY CANE RAIN', col: '#ff6a8a' },
+  { id: 'overcharge', name: 'FROST OVERCHARGE', col: '#5fe3ff' },
+  { id: 'overtime', name: 'ELF OVERTIME: HALF-PRICE', col: '#7dff7d' },
+  { id: 'barrage', name: 'PEPPERMINT BARRAGE', col: '#ff4a6e' },
+  { id: 'globe', name: 'SNOW GLOBE FREEZE', col: '#bfefff' },
+  { id: 'santa', name: 'SANTA RECHARGE', col: '#ff3a3a' },
+  { id: 'tinsel', name: 'FREE TINSEL FOR ALL', col: '#ffd700' },
+  { id: 'rally', name: 'REINDEER RALLY', col: '#ffe066' },
+  { id: 'cookies', name: 'COOKIES FOR SANTA: +3 CHEER', col: '#ffb36b' },
+];
+const SANTA_CD = { sleigh: 35, blizzard: 50 };
+
+// ---------- save data ----------
+const SAVE_KEY = 'frostfire.save.v1';
+let SAVE = { unlocked: 1, best: {}, stars: {}, diff: 1, ckpt: null };
+try { const s = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); if (s && typeof s === 'object') SAVE = Object.assign(SAVE, s); } catch (e) { }
+function writeSave() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(SAVE)); } catch (e) { } }
+
+// ---------- map compilation ----------
+function compileMap(mi) {
+  const M = MAPS[mi];
+  const grid = new Uint8Array(COLS * ROWS);           // 0 ground, 1 path, 2 blocked, 3 lake, 4 vent
+  const pathDist = [];                                 // per path: array of {c,r,d}
+  const paths = M.paths.map(wp => {
+    const pts = wp.map(([c, r]) => ({ x: c * TS + TS / 2, y: MY + r * TS + TS / 2 }));
+    // extend the off-grid spawn so enemies walk in from outside
+    const segs = []; let L = 0;
+    for (let i = 0; i < pts.length - 1; i++) { const a = pts[i], b = pts[i + 1], len = Math.hypot(b.x - a.x, b.y - a.y); segs.push({ a, b, len, d0: L }); L += len; }
+    const cells = [];
+    for (let i = 0; i < wp.length - 1; i++) {
+      const [c0, r0] = wp[i], [c1, r1] = wp[i + 1]; const n = Math.max(Math.abs(c1 - c0), Math.abs(r1 - r0)); const dc = Math.sign(c1 - c0), dr = Math.sign(r1 - r0);
+      for (let k = (i === 0 ? 0 : 1); k <= n; k++) { const c = c0 + dc * k, r = r0 + dr * k; cells.push({ c, r, d: segs[i].d0 + k * TS }); if (c >= 0 && c < COLS && r >= 0 && r < ROWS) grid[r * COLS + c] = 1; }
+    }
+    return { pts, segs, len: L, cells };
+  });
+  for (const [c, r] of (M.block || [])) if (grid[r * COLS + c] === 0) grid[r * COLS + c] = 2;
+  if (M.lake) { const [c0, r0, c1, r1] = M.lake; for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) if (grid[r * COLS + c] === 0) grid[r * COLS + c] = 3; }
+  for (const [c, r] of (M.vents || [])) grid[r * COLS + c] = 4;
+  const goalWp = M.paths[0][M.paths[0].length - 1];
+  const goal = { c: goalWp[0], r: goalWp[1], x: goalWp[0] * TS + TS / 2, y: MY + goalWp[1] * TS + TS / 2 };
+  const spawns = paths.map(p => p.pts[0]);
+  return { grid, paths, goal, spawns };
+}
+function posAt(path, d) {
+  if (d <= 0) { const s = path.segs[0]; return { x: s.a.x, y: s.a.y, ang: Math.atan2(s.b.y - s.a.y, s.b.x - s.a.x) }; }
+  for (const s of path.segs) if (d <= s.d0 + s.len) { const t = (d - s.d0) / s.len; return { x: s.a.x + (s.b.x - s.a.x) * t, y: s.a.y + (s.b.y - s.a.y) * t, ang: Math.atan2(s.b.y - s.a.y, s.b.x - s.a.x) }; }
+  const s = path.segs[path.segs.length - 1]; return { x: s.b.x, y: s.b.y, ang: Math.atan2(s.b.y - s.a.y, s.b.x - s.a.x) };
+}
+
+// ---------- wave generation ----------
+// Budget-based: new foes unlock as waves climb (earlier on later maps); boss on every 5th wave.
+function isNight(mi, w) { return !!MAPS[mi].alwaysNight || (w % 4 === 3 || w % 4 === 0); }
+function makeWave(mi, w) {
+  const groups = []; const unlockShift = Math.floor(mi / 2);
+  const un = { scorch: 1, bat: Math.max(2, 3 - unlockShift), golem: Math.max(2, 4 - unlockShift), smoke: Math.max(3, 7 - unlockShift), tank: Math.max(3, 6 - unlockShift) };
+  const types = Object.keys(un).filter(k => w >= un[k]);
+  const cost = { scorch: 1, bat: 2, golem: 6, tank: 7, smoke: 4 };
+  let budget = Math.round((8 + w * 5.5 + w * w * 0.2) * (1 + mi * 0.06));
+  const boss = w % 5 === 0;
+  if (boss) {
+    let b = BOSS_ORDER[Math.min(2, w / 5 - 1)]; if (MAPS[mi].waves === 20 && w === 20) b = 'baron';
+    groups.push({ type: b, n: 1, gap: 1, at: 4 }); budget = Math.round(budget * 0.55);
+  }
+  let t = 0;
+  // themed opening rush of scorchlings, then mixed groups
+  const rush = Math.max(4, Math.round(budget * 0.25)); groups.push({ type: 'scorch', n: rush, gap: 0.45, at: t }); budget -= rush; t += rush * 0.45 + 1.2;
+  let guard = 0;
+  while (budget > 0 && guard++ < 40) {
+    const ty = pick(types); const n = Math.max(1, Math.min(Math.floor(budget / cost[ty]), ty === 'scorch' ? 14 : ty === 'bat' ? 8 : ty === 'golem' || ty === 'tank' ? 3 : 4));
+    const gap = { scorch: 0.4, bat: 0.55, golem: 2.2, tank: 2.4, smoke: 1.4 }[ty];
+    groups.push({ type: ty, n, gap, at: t }); budget -= n * cost[ty]; t += n * gap + rand(0.6, 1.6);
+  }
+  return { groups, boss, night: isNight(mi, w), heavySnow: w % 5 === 2 || w % 7 === 6 };
+}
+// ---------------- game state ----------------
+const G = {
+  state: 'title', paused: false, t: 0, titleT: 0, fps: 60, frameMs: 0, sel: 0, mapSel: 0, diff: SAVE.diff | 0, msRow: 0,
+  lobby: null, useCkpt: true, players: [null, null, null, null], towers: [], enemies: [], projs: [], parts: [], texts: [], crates: [], snowmen: [], effects: [],
+  shake: 0, banner: null, flash: 0, menuOwnerPtr: null, hover: null, overT: 0, noEnd: false, debug: false,
+};
+let NEXT_ID = 1;
+const tileAt = (x, y) => ({ c: Math.floor(x / TS), r: Math.floor((y - MY) / TS) });
+const inGrid = (c, r) => c >= 0 && c < COLS && r >= 0 && r < ROWS;
+const tileCenter = (c, r) => ({ x: c * TS + TS / 2, y: MY + r * TS + TS / 2 });
+const towerAt = (c, r) => G.towers.find(t => t.c === c && t.r === r);
+const snowmanAt = (c, r) => G.snowmen.find(s => s.c === c && s.r === r);
+const costMul = () => (G.buffs && G.buffs.overtime > 0 ? 0.5 : 1);
+const priceOf = base => Math.ceil(base * costMul());
+function banner(text, col = '#fff', t = 2.2, sub) { G.banner = { text, col, t, max: t, sub }; }
+function ftext(x, y, s, col = '#fff', size = 13) { G.texts.push({ x, y, s, col, t: 1.1, size }); }
+function part(x, y, o) { if (G.parts.length > 1100) return; G.parts.push(Object.assign({ x, y, vx: 0, vy: 0, life: 0.6, max: 0.6, col: '#fff', size: 3, kind: 'glow', g: 0 }, o)); }
+function burst(x, y, n, col, spd = 120, life = 0.6, size = 3, kind = 'glow') { for (let i = 0; i < n; i++) { const a = rand(0, TAU), s = rand(0.2, 1) * spd; part(x, y, { vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.5, 1) * life, max: life, col, size: rand(0.6, 1.3) * size, kind }); } }
+function steam(x, y, n = 3) { for (let i = 0; i < n; i++) part(x + rand(-8, 8), y + rand(-6, 6), { vx: rand(-10, 10), vy: rand(-45, -20), life: rand(0.7, 1.2), max: 1.2, col: '#e8f4ff', size: rand(5, 9), kind: 'steam' }); }
+function shards(x, y, n = 12, col = '#bff4ff') { for (let i = 0; i < n; i++) { const a = rand(0, TAU), s = rand(60, 220); part(x, y, { vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.4, 0.9), max: 0.9, col, size: rand(3, 6), kind: 'shard', rot: rand(0, TAU), vr: rand(-12, 12) }); } }
+function addShake(v) { G.shake = Math.min(14, G.shake + v); }
+
+// ---------- setup ----------
+function newPlayer(slot, src, hero, pad) {
+  const g = G.M.goal;
+  const padIdx = pad != null ? pad : (typeof src === 'string' && src.startsWith('pad') ? +src.slice(3) : null);
+  return { slot, src, hero, pad: Number.isInteger(padIdx) ? padIdx : null, x: g.x - 30 + slot * 20, y: g.y + (slot < 2 ? -30 : 30), face: 0, hp: 120, maxHp: 120, down: 0, cd: 2, atkT: 0, menu: null, dash: null, moveTo: null, hurtT: 0, anim: rand(0, 10) };
+}
+function startMap(mi, diff, lobby, ckpt) {
+  const D = DIFFS[diff];
+  Object.assign(G, { state: 'play', mi, diffIdx: diff, M: compileMap(mi), wave: 0, phase: 'build', buildT: 25, candy: D.candy, lives: D.lives, maxLives: D.lives, score: 0,
+    towers: [], enemies: [], projs: [], parts: [], texts: [], crates: [], snowmen: [], effects: [], spawnQ: [], heat: new Float32Array(COLS * ROWS),
+    combo: 0, comboT: 0, bestCombo: 0, santa: { sleigh: SANTA_CD.sleigh * 0.5, blizzard: SANTA_CD.blizzard * 0.5 }, sleighRun: null, blizzT: 0,
+    night: false, nightAmt: MAPS[mi].alwaysNight ? 1 : 0, heavySnow: false, buffs: { overcharge: 0, overtime: 0 }, barrage: [], waveT: 0, shake: 0, banner: null,
+    leaksThisWave: 0, paused: false, overT: 0, pmenu: null, waveInfo: null, bossRef: null, flash: 0, killCount: 0, shatterCount: 0, t: 0 });
+  G.M.flyPaths = G.M.spawns.map(s => { const a = { x: s.x, y: s.y }, b = { x: G.M.goal.x, y: G.M.goal.y }, len = Math.hypot(b.x - a.x, b.y - a.y); return { segs: [{ a, b, len, d0: 0 }], len, pts: [a, b] }; });
+  for (const [c, r] of (MAPS[mi].vents || [])) G.heat[r * COLS + c] = 1;
+  G.players = [null, null, null, null];
+  lobby.forEach((L, i) => { if (L && L.joined) G.players[i] = newPlayer(i, L.src, L.hero, L.pad); });
+  if (ckpt) restoreCkpt(ckpt);
+  else banner(MAPS[mi].name, MAPS[mi].acc, 3, 'BUILD YOUR DEFENSES - PRESS N OR START THE WAVE');
+  G.bgCache = null; Music.set(G.nightAmt > 0.5 ? 'night' : 'day');
+  saveCkpt();
+}
+function saveCkpt() {
+  if (G.state !== 'play') return;
+  SAVE.ckpt = { mi: G.mi, diff: G.diffIdx, wave: G.wave, candy: G.candy, lives: G.lives, score: G.score,
+    towers: G.towers.filter(t => t.built >= 1).map(t => [t.type, t.tier, t.c, t.r, t.tinsel ? 1 : 0, t.invested]), snowmen: G.snowmen.map(s => [s.c, s.r]) };
+  writeSave();
+}
+function restoreCkpt(k) {
+  G.wave = k.wave; G.candy = k.candy; G.lives = k.lives; G.score = k.score;
+  for (const [type, tier, c, r, tin, inv] of k.towers) { const t = makeTower(type, c, r); t.tier = tier; t.tinsel = !!tin; t.built = 1; t.invested = inv || TOWERS[type].cost[0]; t.maxHp = t.hp = 140 + 40 * tier; G.towers.push(t); }
+  for (const [c, r] of k.snowmen) placeSnowman(c, r, true);
+  banner('CHECKPOINT: WAVE ' + (G.wave + 1), '#7dffb0', 2.5, MAPS[G.mi].name);
+}
+
+// ---------- towers ----------
+function makeTower(type, c, r) { const p = tileCenter(c, r); return { id: NEXT_ID++, type, tier: 0, c, r, x: p.x, y: p.y, hp: 140, maxHp: 140, frost: 100, tinsel: false, cd: 0.3, ang: -Math.PI / 2, built: 0, invested: TOWERS[type].cost[0], rateMul: 1, regen: 0, heal: 0, chillAcc: 0, kills: 0, melting: 0, spin: 0, recoil: 0 }; }
+function canBuildAt(c, r) { return inGrid(c, r) && G.M.grid[r * COLS + c] === 0 && !towerAt(c, r); }
+function canSnowmanAt(c, r) {
+  if (!inGrid(c, r) || G.M.grid[r * COLS + c] !== 1 || snowmanAt(c, r)) return false;
+  if (c === G.M.goal.c && r === G.M.goal.r) return false;
+  for (const p of G.M.paths) { const i = p.cells.findIndex(q => q.c === c && q.r === r); if (i >= 0 && i < 2 && p.cells[0].c >= 0 && p.cells[0].r >= 0 && p.cells[0].r < ROWS && p.cells[0].c < COLS) return false; }
+  return true;
+}
+function buildTower(type, c, r) {
+  const cost = priceOf(TOWERS[type].cost[0]);
+  if (!canBuildAt(c, r) || G.candy < cost) { SFX.deny(); return false; }
+  if (type === 'canteen' && G.towers.filter(t => t.type === 'canteen').length >= MAX_CANTEENS) { SFX.deny(); ftext(tileCenter(c, r).x, tileCenter(c, r).y, 'MAX 2 CANTEENS', '#ffb36b'); return false; }
+  G.candy -= cost; const t = makeTower(type, c, r); t.invested = cost; G.towers.push(t); SFX.build();
+  burst(t.x, t.y, 14, TOWERS[type].col, 90, 0.5); return t;
+}
+function upgradeTower(t) {
+  if (t.tier >= 2) return false; const cost = priceOf(TOWERS[t.type].cost[t.tier + 1]);
+  if (G.candy < cost) { SFX.deny(); return false; }
+  G.candy -= cost; t.invested += cost; t.tier++; t.maxHp = 140 + 40 * t.tier; t.hp = Math.min(t.maxHp, t.hp + 50); t.frost = 100; t.built = Math.min(t.built, 0.5);
+  SFX.upgrade(); burst(t.x, t.y, 22, '#ffe066', 130, 0.7); ftext(t.x, t.y - 20, TOWERS[t.type].tierName[t.tier], '#ffe066'); return true;
+}
+function tinselTower(t) {
+  if (t.tinsel) return false; const cost = priceOf(TINSEL_COST); if (G.candy < cost) { SFX.deny(); return false; }
+  G.candy -= cost; t.invested += cost; t.tinsel = true; SFX.upgrade(); burst(t.x, t.y, 18, '#ffd700', 100, 0.6); ftext(t.x, t.y - 20, 'TINSEL ARMOR', '#ffd700'); return true;
+}
+function sellTower(t) { const v = Math.floor(t.invested * 0.6); G.candy += v; G.towers.splice(G.towers.indexOf(t), 1); SFX.sell(); ftext(t.x, t.y, '+' + v, '#ff9ab0'); burst(t.x, t.y, 12, '#ffffff', 80, 0.5); }
+function destroyTower(t) { const i = G.towers.indexOf(t); if (i < 0) return; G.towers.splice(i, 1); SFX.boom(true); burst(t.x, t.y, 30, '#ff8a3a', 160, 0.8); steam(t.x, t.y, 8); addShake(5); ftext(t.x, t.y - 10, 'TOWER MELTED!', '#ff6a3a', 14); }
+function placeSnowman(c, r, free) {
+  if (!canSnowmanAt(c, r)) { SFX.deny(); return false; }
+  if (G.snowmen.length >= MAX_SNOWMEN) { SFX.deny(); ftext(tileCenter(c, r).x, tileCenter(c, r).y, 'MAX ' + MAX_SNOWMEN + ' SNOWMEN', '#fff'); return false; }
+  const cost = priceOf(SNOWMAN_COST); if (!free && G.candy < cost) { SFX.deny(); return false; }
+  if (!free) G.candy -= cost;
+  const p = tileCenter(c, r), hp = 160 + 14 * G.wave;
+  const s = { id: NEXT_ID++, c, r, x: p.x, y: p.y, hp, maxHp: hp, on: [] };
+  G.M.paths.forEach((P, pi) => { const cell = P.cells.find(q => q.c === c && q.r === r); if (cell) s.on.push({ pi, d: cell.d }); });
+  G.snowmen.push(s); if (!free) { SFX.build(); burst(p.x, p.y, 16, '#ffffff', 90, 0.6); } return s;
+}
+
+// ---------- enemies ----------
+function waveScale(w) { return 1 + 0.11 * (w - 1) + 0.012 * (w - 1) * (w - 1); }
+function makeEnemy(type, pi, d0 = 0, x, y) {
+  const def = ENEMIES[type], D = DIFFS[G.diffIdx], w = Math.max(1, G.wave);
+  const hp = def.boss ? def.hp * D.hp * (1 + G.mi * 0.08) * (w <= 5 ? 0.75 : 1) : def.hp * D.hp * waveScale(w) * (1 + G.mi * 0.07);
+  const path = def.fly ? G.M.flyPaths[pi] : G.M.paths[pi];
+  const e = { id: NEXT_ID++, type, def, hp, maxHp: hp, pi, path, d: d0, x: 0, y: 0, ang: 0, chill: 0, chillT: 0, frozen: 0, immune: 0, stun: 0, fanT: 0, cloaked: false, block: null,
+    lobT: def.lob ? rand(1, def.lob.cd) : 0, spawnT: def.spawn ? def.spawn.cd : 0, flash: 0, dead: false, anim: rand(0, 10), phase: 0, enrage: 1, revealed: 0 };
+  const p = posAt(path, e.d); e.x = x != null ? x : p.x; e.y = y != null ? y : p.y; e.ang = p.ang;
+  G.enemies.push(e);
+  if (def.boss) { G.bossRef = e; SFX.roar(); addShake(8); banner(def.name, '#ff5a2a', 3, type === 'baron' ? 'THE BARON HIMSELF HAS COME TO MELT CHRISTMAS!' : 'BOSS INCOMING'); }
+  return e;
+}
+const CHILL_MAX = 5;
+function addChill(e, n) {
+  if (e.dead || n <= 0) return;
+  const need = e.def.boss ? 12 : CHILL_MAX;
+  e.chill = Math.min(need, e.chill + n * (G.night ? 1.25 : 1)); e.chillT = 0;
+  if (e.chill >= need && e.frozen <= 0 && e.immune <= 0) { e.frozen = e.def.boss ? 0.8 : 1.7; e.chill = 0; SFX.freeze(); burst(e.x, e.y, 6, '#bff4ff', 50, 0.4); }
+  else if (e.immune > 0) e.chill = Math.min(e.chill, need - 1);
+}
+function freezeEnemy(e, t) { if (e.dead) return; e.frozen = Math.max(e.frozen, e.def.boss ? t * 0.5 : t); e.chill = 0; }
+function damage(e, amt, ice, src) {
+  if (e.dead) return;
+  let a = amt * (1 - (e.def.armor || 0));
+  if (ice) { if (e.def.fire) a *= 1.12; if (G.night) a *= 1.25; }
+  e.hp -= a; e.flash = 0.08;
+  if (e.frozen > 0 && !e.def.boss && e.hp > 0 && e.hp < e.maxHp * 0.12) e.hp = 0;   // brittle: a frozen foe near death shatters on any hit
+  if (e.hp <= 0) killEnemy(e, src);
+}
+function killEnemy(e, src) {
+  if (e.dead) return; e.dead = true;
+  const shatter = e.frozen > 0;
+  G.combo++; G.comboT = 2.6; G.bestCombo = Math.max(G.bestCombo, G.combo); G.killCount++;
+  const mult = comboMult();
+  let candy = Math.round(e.def.reward * DIFFS[G.diffIdx].reward * (1 + 0.02 * G.wave)), pts = e.def.score * mult;
+  if (shatter) { candy = Math.round(candy * 1.5); pts = Math.round(pts * 1.5); G.shatterCount++; SFX.shatter(); shards(e.x, e.y, e.def.boss ? 40 : 14); ftext(e.x, e.y - 14, 'SHATTER!', '#bff4ff', 12); }
+  else { SFX.kill(); burst(e.x, e.y, e.def.boss ? 60 : 10, e.def.col, e.def.boss ? 260 : 120, 0.6); steam(e.x, e.y, e.def.boss ? 10 : 2); }
+  G.candy += candy; G.score += pts;
+  if (G.combo > 1 && G.combo % 5 === 0) SFX.combo(Math.min(20, G.combo / 5));
+  if (G.combo % 25 === 0) { G.candy += 25; G.score += 500; banner('NAUGHTY LIST x' + G.combo + '!', '#ff4a6e', 1.6, '+25 CANDY CANES  +500'); SFX.bells(6, 0.05); }
+  if (src && src.tower) src.tower.kills++;
+  if (e.def.boss) { addShake(14); SFX.boom(true); G.flash = 0.5; dropCrate(e.x - 20, e.y); dropCrate(e.x + 20, e.y); if (G.bossRef === e) G.bossRef = null; banner(e.def.name + ' DEFEATED!', '#7dffb0', 2.5); }
+  else if (Math.random() < 0.03) dropCrate(e.x, e.y);
+}
+function comboMult() { return Math.min(5, 1 + Math.floor(G.combo / 8)); }
+function leak(e) {
+  e.dead = true; const L = e.def.lives; G.lives -= L; G.leaksThisWave++; SFX.leak(); addShake(e.def.boss ? 14 : 4); G.combo = 0;
+  burst(G.M.goal.x, G.M.goal.y, 20, '#ff6a2a', 140, 0.7); steam(G.M.goal.x, G.M.goal.y, 6); ftext(G.M.goal.x, G.M.goal.y - 30, '-' + L + ' CHEER', '#ff6a3a', 15);
+  if (e.def.boss && G.bossRef === e) G.bossRef = null;
+  if (G.lives <= 0 && !G.noEnd) loseGame();
+}
+function visible(e) { return !e.cloaked || e.revealed > 0; }
+
+// ---------- crates & powerups ----------
+function dropCrate(x, y, pu) { G.crates.push({ x: clamp(x, 20, W - 20), y: clamp(y, MY + 20, MY + ROWS * TS - 20), t: 16, pu: pu || pick(POWERUPS).id, drop: 0.6, id: NEXT_ID++ }); }
+function collectCrate(cr, who) {
+  const i = G.crates.indexOf(cr); if (i < 0) return; G.crates.splice(i, 1);
+  const P = POWERUPS.find(p => p.id === cr.pu); SFX.crate(); burst(cr.x, cr.y, 26, P.col, 140, 0.8); banner('GIFT: ' + P.name, P.col, 2);
+  applyPowerup(cr.pu);
+}
+function applyPowerup(id) {
+  switch (id) {
+    case 'candy': { const v = 60 + G.wave * 8; G.candy += v; for (let i = 0; i < 20; i++) part(rand(0, W), MY, { vx: rand(-20, 20), vy: rand(80, 200), life: 2, max: 2, col: '#ff6a8a', size: 4, kind: 'cane' }); break; }
+    case 'overcharge': G.buffs.overcharge = 10; G.towers.forEach(t => { t.frost = 100; }); break;
+    case 'overtime': G.buffs.overtime = 20; break;
+    case 'barrage': for (let i = 0; i < 12; i++) G.barrage.push(i * 0.25); break;
+    case 'globe': G.enemies.forEach(e => { if (!e.def.boss) freezeEnemy(e, 2.5); }); SFX.freeze(); G.flash = 0.3; break;
+    case 'santa': G.santa.sleigh = 0; G.santa.blizzard = 0; break;
+    case 'tinsel': G.towers.forEach(t => t.tinsel = true); break;
+    case 'rally': G.players.forEach(p => { if (p) { p.hp = p.maxHp; p.cd = 0; p.down = 0; } }); break;
+    case 'cookies': G.lives = Math.min(G.lives + 3, G.maxLives + 10); break;
+  }
+}
+
+// ---------- Santa ----------
+function santaSleigh() {
+  if (G.state !== 'play' || G.phase === 'won' || G.phase === 'lost') return false;
+  if (G.santa.sleigh > 0 || G.sleighRun) { SFX.deny(); return false; }
+  // fly along the row band with the most enemies
+  const bands = new Array(8).fill(0); G.enemies.forEach(e => { if (!e.dead) bands[clamp(Math.floor((e.y - MY) / 80), 0, 7)] += e.def.boss ? 6 : 1; });
+  let bi = 0; bands.forEach((v, i) => { if (v > bands[bi]) bi = i; });
+  const y = MY + bi * 80 + 40, dir = Math.random() < 0.5 ? 1 : -1;
+  G.sleighRun = { x: dir > 0 ? -120 : W + 120, y, dir, dropAcc: 0 }; G.santa.sleigh = SANTA_CD.sleigh; SFX.sleigh(); banner('HO HO HO! SLEIGH BOMBING RUN', '#ff3a3a', 1.6);
+  return true;
+}
+function santaBlizzard() {
+  if (G.state !== 'play' || G.phase === 'won' || G.phase === 'lost') return false;
+  if (G.santa.blizzard > 0) { SFX.deny(); return false; }
+  G.santa.blizzard = SANTA_CD.blizzard; G.blizzT = 3.2; SFX.blizzard(); G.flash = 0.4; banner('JOLLY BLIZZARD!', '#bff4ff', 1.8);
+  G.enemies.forEach(e => { if (!e.dead) { e.immune = 0; freezeEnemy(e, 3); damage(e, 15, true); } });
+  for (let i = 0; i < G.heat.length; i++) G.heat[i] *= 0.35;
+  for (const [c, r] of (MAPS[G.mi].vents || [])) G.heat[r * COLS + c] = 1;
+  G.towers.forEach(t => { t.frost = Math.min(100, t.frost + 35); });
+  return true;
+}
+
+// ---------- hero specials ----------
+function heroSpecial(p) {
+  if (p.down > 0 || p.cd > 0) { if (p.cd > 0) SFX.deny(); return false; }
+  const H = HEROES[p.hero]; p.cd = H.cd;
+  if (H.id === 'comet') { const a = p.face; p.dash = { t: 0.36, dx: Math.cos(a), dy: Math.sin(a), hit: new Set() }; SFX.charge(); }
+  else if (H.id === 'blitzen') {
+    const tg = G.enemies.filter(e => !e.dead && dist2(e.x, e.y, p.x, p.y) < 250 * 250).sort((a, b) => b.hp - a.hp).slice(0, 6);
+    SFX.lightning(); G.flash = 0.25; addShake(4);
+    tg.forEach(e => { G.effects.push({ kind: 'bolt', x: e.x, y: e.y, t: 0.35, seed: Math.random() * 1000 }); e.stun = 0.6; e.revealed = 2; damage(e, 90 + G.wave * 3, false); burst(e.x, e.y, 10, '#d8b0ff', 120, 0.4); });
+    if (!tg.length) G.effects.push({ kind: 'bolt', x: p.x + rand(-40, 40), y: p.y + rand(-40, 40), t: 0.35, seed: 1 });
+  }
+  else if (H.id === 'aurora') {
+    SFX.aurora(); G.effects.push({ kind: 'ring', x: p.x, y: p.y, t: 0.7, max: 0.7, r: 165, col: '#4dffb8' });
+    G.towers.forEach(t => { if (dist2(t.x, t.y, p.x, p.y) < 165 * 165) { t.frost = 100; t.hp = Math.min(t.maxHp, t.hp + 30); burst(t.x, t.y, 6, '#4dffb8', 60, 0.5); } });
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) { const q = tileCenter(c, r); if (dist2(q.x, q.y, p.x, p.y) < 165 * 165 && G.M.grid[r * COLS + c] !== 4) G.heat[r * COLS + c] = 0; }
+    G.players.forEach(o => { if (o && o.down <= 0 && dist2(o.x, o.y, p.x, p.y) < 165 * 165) o.hp = Math.min(o.maxHp, o.hp + 50); });
+    G.enemies.forEach(e => { if (!e.dead && dist2(e.x, e.y, p.x, p.y) < 165 * 165) addChill(e, 3); });
+  }
+  else if (H.id === 'flurry') { SFX.flurry(); G.effects.push({ kind: 'cyclone', x: p.x, y: p.y, t: 3.6, max: 3.6, r: 92, acc: 0 }); }
+  return true;
+}
+
+// ---------- build menus ----------
+function menuOptions(c, r, forPtr) {
+  const o = [];
+  if (!inGrid(c, r)) return o;
+  const t = towerAt(c, r), s = snowmanAt(c, r), g = G.M.grid[r * COLS + c];
+  if (t) {
+    const T = TOWERS[t.type];
+    if (t.tier < 2) o.push({ id: 'up', label: 'UPGRADE', sub: T.tierName[t.tier + 1], cost: priceOf(T.cost[t.tier + 1]), col: '#ffe066' });
+    if (!t.tinsel) o.push({ id: 'tinsel', label: 'TINSEL', sub: 'ARMOR', cost: priceOf(TINSEL_COST), col: '#ffd700' });
+    o.push({ id: 'sell', label: 'SELL', sub: '+' + Math.floor(t.invested * 0.6), cost: 0, col: '#ff9ab0' });
+  } else if (s) {
+    o.push({ id: 'unsnow', label: 'REMOVE', sub: 'SNOWMAN', cost: 0, col: '#fff' });
+  } else if (g === 0) {
+    for (const k of TOWER_KEYS) { const T = TOWERS[k]; const full = k === 'canteen' && G.towers.filter(x => x.type === 'canteen').length >= MAX_CANTEENS; o.push({ id: 'b_' + k, label: T.short, sub: full ? 'MAX 2' : T.desc, cost: priceOf(T.cost[0]), col: T.col, tower: k, full }); }
+  } else if (g === 1 && canSnowmanAt(c, r)) {
+    o.push({ id: 'snow', label: 'SNOWMAN', sub: 'BLOCKER', cost: priceOf(SNOWMAN_COST), col: '#ffffff' });
+  }
+  if (forPtr && G.players[0] && G.players[0].down <= 0) o.push({ id: 'send', label: 'SEND', sub: HEROES[G.players[0].hero].name, cost: 0, col: HEROES[G.players[0].hero].col });
+  return o;
+}
+function openMenu(owner, c, r) {
+  const opts = menuOptions(c, r, owner === 'ptr');
+  if (!opts.length) { SFX.deny(); return null; }
+  SFX.click(); const m = { c, r, opts, sel: 0, owner };
+  if (owner === 'ptr') G.pmenu = m; else G.players[owner].menu = m;
+  return m;
+}
+function execOption(m, opt) {
+  const { c, r } = m; const t = towerAt(c, r), s = snowmanAt(c, r); let ok = false;
+  if (opt.id === 'up' && t) ok = upgradeTower(t);
+  else if (opt.id === 'tinsel' && t) ok = tinselTower(t);
+  else if (opt.id === 'sell' && t) { sellTower(t); ok = true; }
+  else if (opt.id === 'unsnow' && s) { G.snowmen.splice(G.snowmen.indexOf(s), 1); G.candy += Math.floor(SNOWMAN_COST / 2); SFX.sell(); ok = true; }
+  else if (opt.tower) ok = !!buildTower(opt.tower, c, r);
+  else if (opt.id === 'snow') ok = !!placeSnowman(c, r);
+  else if (opt.id === 'send' && G.players[0]) { const q = tileCenter(c, r); G.players[0].moveTo = { x: q.x, y: q.y }; ok = true; SFX.click(); }
+  return ok;
+}
+function closeMenu(owner) { if (owner === 'ptr') G.pmenu = null; else if (G.players[owner]) G.players[owner].menu = null; }
+
+// ---------- waves ----------
+function startWave() {
+  if (G.phase !== 'build' || G.state !== 'play') return;
+  if (G.buildT > 1 && G.wave > 0) { const b = Math.floor(G.buildT) * 2; G.candy += b; ftext(W - 120, MY + 30, 'EARLY +' + b, '#ff9ab0', 14); }
+  G.wave++; const wv = G.waveInfo = makeWave(G.mi, G.wave);
+  G.phase = 'wave'; G.waveT = 0; G.leaksThisWave = 0; G.night = wv.night; G.heavySnow = wv.heavySnow; G.spawnQ = []; G.crateDropT = rand(8, 16);
+  let rr = 0; const np = G.M.paths.length;
+  for (const g of wv.groups) for (let i = 0; i < g.n; i++) G.spawnQ.push({ t: g.at + i * g.gap, type: g.type, pi: (rr++) % np });
+  G.spawnQ.sort((a, b) => a.t - b.t);
+  Music.set(wv.boss ? 'boss' : G.night ? 'night' : 'day');
+  SFX.waveStart(wv.boss);
+  banner('WAVE ' + G.wave + (wv.boss ? ' - BOSS' : ''), wv.boss ? '#ff5a2a' : '#7fe8ff', 2, (G.night ? (MAPS[G.mi].alwaysNight ? 'AURORA NIGHT - ICE EMPOWERED' : 'NIGHTFALL - THE NORTHERN LIGHTS EMPOWER ICE') : 'DAYLIGHT - THE SUN SOFTENS YOUR ICE') + (G.heavySnow ? '  +  HEAVY SNOWFALL' : ''));
+}
+function endWave() {
+  const w = G.wave, bonus = 30 + w * 5; G.candy += bonus; G.score += 100 * w; if (G.leaksThisWave === 0) G.score += 50 * w;
+  ftext(W / 2, MY + 90, 'WAVE CLEAR +' + bonus + ' CANDY', '#7dffb0', 16); SFX.waveClear();
+  if (w >= MAPS[G.mi].waves) { winGame(); return; }
+  G.phase = 'build'; G.buildT = 14; G.night = isNight(G.mi, w + 1) && false || !!MAPS[G.mi].alwaysNight; Music.set(MAPS[G.mi].alwaysNight ? 'night' : 'day');
+  saveCkpt();
+}
+function winGame() {
+  G.phase = 'won'; G.state = 'victory'; G.overT = 0; const bonus = G.lives * 250 * (G.diffIdx + 1); G.score += bonus; G.winBonus = bonus;
+  const stars = G.lives >= G.maxLives * 0.9 ? 3 : G.lives >= G.maxLives * 0.5 ? 2 : 1; G.stars = stars;
+  const k = 'm' + G.mi; G.newHi = G.score > (SAVE.best[k] || 0); if (G.newHi) SAVE.best[k] = G.score;
+  SAVE.stars[k] = Math.max(SAVE.stars[k] || 0, stars); SAVE.unlocked = Math.max(SAVE.unlocked, Math.min(MAPS.length, G.mi + 2)); SAVE.ckpt = null; writeSave();
+  SFX.win(); Music.set('title'); for (let i = 0; i < 80; i++) burst(rand(100, W - 100), rand(100, 500), 1, pick(['#ff4a5a', '#3dff8b', '#ffd23d', '#5fe3ff']), 200, 1.6, 4);
+}
+function loseGame() {
+  if (G.state !== 'play') return; G.phase = 'lost'; G.state = 'gameover'; G.overT = 0;
+  const k = 'm' + G.mi; G.newHi = G.score > (SAVE.best[k] || 0); if (G.newHi) SAVE.best[k] = G.score; writeSave();
+  SFX.lose(); Music.set('night'); addShake(14);
+}
+// ---------------- simulation ----------------
+function heatAt(c, r) { return inGrid(c, r) ? G.heat[r * COLS + c] : 0; }
+function tileHeatAround(c, r) { return Math.max(heatAt(c, r), 0.55 * Math.max(heatAt(c - 1, r), heatAt(c + 1, r), heatAt(c, r - 1), heatAt(c, r + 1))); }
+function updatePlay(dt) {
+  G.t += dt;
+  if (G.phase === 'build') { G.buildT -= dt; if (G.buildT <= 0) startWave(); }
+  // day/night blend
+  const nightTarget = (G.phase === 'wave' ? G.night : !!MAPS[G.mi].alwaysNight) ? 1 : 0;
+  G.nightAmt += clamp(nightTarget - G.nightAmt, -dt * 0.6, dt * 0.6);
+  const night = G.nightAmt > 0.5;
+  for (const k in G.buffs) if (G.buffs[k] > 0) G.buffs[k] -= dt;
+  G.santa.sleigh = Math.max(0, G.santa.sleigh - dt); G.santa.blizzard = Math.max(0, G.santa.blizzard - dt);
+  if (G.comboT > 0) { G.comboT -= dt; if (G.comboT <= 0) G.combo = 0; }
+  if (G.blizzT > 0) G.blizzT -= dt;
+  // spawns
+  if (G.phase === 'wave') {
+    G.waveT += dt;
+    while (G.spawnQ.length && G.spawnQ[0].t <= G.waveT) { const s = G.spawnQ.shift(); makeEnemy(s.type, s.pi); }
+    G.crateDropT -= dt; if (G.crateDropT <= 0) { G.crateDropT = 999; let c, r, n = 0; do { c = irand(1, COLS - 2); r = irand(1, ROWS - 2); n++; } while (G.M.grid[r * COLS + c] !== 0 && n < 50); const q = tileCenter(c, r); dropCrate(q.x, q.y); }
+    if (!G.spawnQ.length && !G.enemies.some(e => !e.dead) && !G.noEnd) endWave();
+  }
+  // barrage strikes from a gift crate
+  for (let i = G.barrage.length - 1; i >= 0; i--) { G.barrage[i] -= dt; if (G.barrage[i] <= 0) { G.barrage.splice(i, 1); const live = G.enemies.filter(e => !e.dead && !e.def.fly); const e = live.length ? pick(live) : null; const tx = e ? e.x : rand(60, W - 60), ty = e ? e.y : rand(MY + 60, MY + 600); G.projs.push({ kind: 'mortar', x: tx + rand(-200, 200), y: MY - 20, x0: tx + rand(-200, 200), y0: MY - 20, tx, ty, t: 0, dur: 0.7, dmg: 70 + G.wave * 4, splash: 60, chill: 1, air: false }); } }
+  // ---- hot ground ----
+  const cool = (0.03 + (G.heavySnow ? 0.07 : 0.02) + (night ? 0.025 : 0)) * dt;
+  const grid = G.M.grid, heat = G.heat;
+  for (let i = 0; i < heat.length; i++) { if (grid[i] === 4) { heat[i] = 1; continue; } if (heat[i] > 0) heat[i] = Math.max(0, heat[i] - cool); }
+  // ---- cloak + reveal ----
+  const smokes = G.enemies.filter(e => !e.dead && e.def.cloak);
+  const heroes = G.players.filter(p => p && p.down <= 0);
+  for (const e of G.enemies) {
+    if (e.dead) continue; e.cloaked = false;
+    if (!e.def.cloak && !e.def.boss) for (const s of smokes) if (dist2(s.x, s.y, e.x, e.y) < s.def.cloak * s.def.cloak) { e.cloaked = true; break; }
+    if (e.revealed > 0) e.revealed -= dt;
+    if (e.cloaked) for (const h of heroes) if (dist2(h.x, h.y, e.x, e.y) < 105 * 105) { e.revealed = 0.3; break; }
+  }
+  // ---- enemies ----
+  for (const e of G.enemies) {
+    if (e.dead) continue; const def = e.def; e.anim += dt; if (e.flash > 0) e.flash -= dt;
+    if (e.immune > 0) e.immune -= dt;
+    if (e.frozen > 0) { e.frozen -= dt; if (e.frozen <= 0) { e.immune = 1.1; e.chill = 2; steam(e.x, e.y, 2); } continue; }
+    if (e.stun > 0) { e.stun -= dt; continue; }
+    // chill decays (fire thaws faster in daylight)
+    e.chillT += dt; const decay = def.fire && !night ? 1.2 : 1.8; if (e.chillT > decay && e.chill > 0) { e.chill = Math.max(0, e.chill - 1); e.chillT = 0; }
+    let spd = def.spd * e.enrage * Math.max(0.3, 1 - 0.12 * e.chill);
+    if (e.fanT > 0) { e.fanT -= dt; spd *= 0.65; }
+    const tc = tileAt(e.x, e.y), th = heatAt(tc.c, tc.r);
+    if (def.fire && th > 0.3 && !def.fly) spd *= 1.2;                       // melted paths speed fire along
+    // snowman blockers (ground only)
+    e.block = null;
+    if (!def.fly) for (const s of G.snowmen) { for (const o of s.on) if (o.pi === e.pi) { const stop = o.d - 14 - def.r; if (e.d <= stop + 1 && e.d + spd * dt >= stop) { e.block = s; e.d = Math.max(e.d, stop); } } if (e.block) break; }
+    if (e.block) { const s = e.block; s.hp -= (def.melee + def.heat * 12) * dt; if (Math.random() < dt * 3) steam(s.x, s.y - 6, 1); }
+    else e.d += spd * dt;
+    const p = posAt(e.path, e.d); e.x = p.x; e.y = p.y; e.ang = p.ang;
+    if (e.d >= e.path.len) { leak(e); continue; }
+    // lava trail
+    if (def.lava && inGrid(tc.c, tc.r)) {
+      const i = tc.r * COLS + tc.c; heat[i] = Math.min(1, heat[i] + def.lava * dt * 0.9);
+      for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const c2 = tc.c + dc, r2 = tc.r + dr; if (inGrid(c2, r2) && grid[r2 * COLS + c2] !== 4) { const j = r2 * COLS + c2; heat[j] = Math.min(0.75, heat[j] + def.lava * dt * 0.12); } }
+      if (Math.random() < dt * 6) part(e.x + rand(-6, 6), e.y + rand(-6, 6), { vy: -20, life: 0.6, max: 0.6, col: '#ff7a1a', size: 3 });
+    }
+    // furnace lob at towers
+    if (def.lob) {
+      e.lobT -= dt;
+      if (e.lobT <= 0) {
+        e.lobT = def.lob.cd / e.enrage; const inR = G.towers.filter(t => dist2(t.x, t.y, e.x, e.y) < def.lob.range * def.lob.range);
+        for (let k = 0; k < (def.lob.n || 1) && inR.length; k++) { const t = pick(inR); const d = Math.hypot(t.x - e.x, t.y - e.y); G.projs.push({ kind: 'fireball', x: e.x, y: e.y, x0: e.x, y0: e.y, tx: t.x + rand(-6, 6), ty: t.y + rand(-6, 6), t: 0, dur: 0.5 + d / 320, dmg: def.lob.dmg, melt: def.lob.melt }); }
+        if (inR.length) SFX.fireball();
+      }
+    }
+    if (def.spawn) { e.spawnT -= dt; if (e.spawnT <= 0) { e.spawnT = def.spawn.cd; for (let k = 0; k < def.spawn.n; k++) { const m = makeEnemy(def.spawn.type, e.pi, Math.max(0, e.d - 10 - k * 14)); m.x += rand(-8, 8); } burst(e.x, e.y, 16, '#ff7a1a', 120, 0.5); } }
+    // Baron phases
+    if (e.type === 'baron') {
+      if (e.phase === 0 && e.hp < e.maxHp * 0.66) { e.phase = 1; baronNova(e); makeEnemy('golem', 0, Math.max(0, e.d - 40)); makeEnemy('golem', G.M.paths.length - 1, 30); banner('BARON: "FEEL THE FURNACE!"', '#ff5a2a', 2); }
+      if (e.phase === 1 && e.hp < e.maxHp * 0.33) { e.phase = 2; e.enrage = 1.5; baronNova(e); makeEnemy('tank', 0, 20); makeEnemy('tank', G.M.paths.length - 1, 20); banner('BLAZE BARON IS ENRAGED!', '#ff2a1a', 2); }
+    }
+    if (def.fire && Math.random() < dt * (def.boss ? 30 : 4)) part(e.x + rand(-def.r, def.r) * 0.6, e.y + rand(-def.r, def.r) * 0.4, { vx: rand(-10, 10), vy: rand(-60, -30), life: 0.5, max: 0.5, col: def.boss ? '#ff4a1a' : '#ff9a2a', size: rand(2, 4) });
+  }
+  // dead snowmen
+  for (let i = G.snowmen.length - 1; i >= 0; i--) { const s = G.snowmen[i]; const h = heatAt(s.c, s.r); if (h > 0.05) s.hp -= h * 18 * dt; if (s.hp <= 0) { G.snowmen.splice(i, 1); burst(s.x, s.y, 24, '#ffffff', 120, 0.7); steam(s.x, s.y, 6); SFX.steam(); ftext(s.x, s.y - 16, 'SNOWMAN MELTED', '#ffffff', 11); } }
+  // ---- canteen buffs ----
+  for (const t of G.towers) { t.rateMul = 1; t.regen = 0; t.heal = 0; }
+  for (const c of G.towers) if (c.type === 'canteen' && c.built >= 1) { const T = TOWERS.canteen, R = T.range[c.tier]; for (const t of G.towers) if (t !== c && dist2(t.x, t.y, c.x, c.y) < R * R) { t.rateMul = Math.max(t.rateMul, 1 + T.buff[c.tier]); t.regen = Math.max(t.regen, T.regen[c.tier]); t.heal = Math.max(t.heal, T.heal[c.tier]); t.cocoa = true; } }
+  // ---- towers: melting, healing, firing ----
+  const sun = night ? 0 : 0.7, snow = (G.heavySnow ? 2.2 : 0.45) + (night ? 1.6 : 0);
+  for (let ti = G.towers.length - 1; ti >= 0; ti--) {
+    const t = G.towers[ti], T = TOWERS[t.type]; t.recoil = Math.max(0, t.recoil - dt * 6);
+    if (t.built < 1) { t.built = Math.min(1, t.built + dt / 0.7); if (Math.random() < dt * 10) part(t.x + rand(-12, 12), t.y + rand(-12, 12), { vy: -30, life: 0.4, max: 0.4, col: '#ffe066', size: 2 }); continue; }
+    // fire melt aura from nearby enemies
+    let melt = 0;
+    for (const e of G.enemies) { if (e.dead || !e.def.heat) continue; const R = e.def.meltR || (e.def.boss ? 100 : 72); if (dist2(e.x, e.y, t.x, t.y) < R * R) melt += e.def.heat * (e.frozen > 0 ? 0.2 : 1); }
+    const hot = tileHeatAround(t.c, t.r);
+    const armor = t.tinsel ? 0.55 : 1, cocoa = t.regen > 0 ? 0.75 : 1;
+    let attend = 0; for (const h of heroes) if (dist2(h.x, h.y, t.x, t.y) < 70 * 70) { attend = 1; break; }
+    t.attended = attend;
+    if (T.ice) {
+      const df = (-sun - melt * 14 * armor * cocoa - hot * 22 * armor + snow + t.regen + attend * 28) * dt;
+      t.frost = clamp(t.frost + df, 0, 100); if (G.buffs.overcharge > 0) t.frost = 100;
+      t.melting = melt * 14 + hot * 22 > 6 ? 1 : 0;
+      if (t.melting && Math.random() < dt * 5) { steam(t.x, t.y - 8, 1); SFX.steam(); part(t.x + rand(-10, 10), t.y + 8, { vy: 40, life: 0.5, max: 0.5, col: '#7fd4ff', size: 2 }); }
+    }
+    t.hp = Math.min(t.maxHp, t.hp + (t.heal + attend * 5 + (G.heavySnow ? 1 : 0)) * dt);
+    if (hot > 0.25) { t.hp -= hot * 5 * armor * dt; }
+    if (t.hp <= 0) { destroyTower(t); continue; }
+    const power = T.ice ? 0.3 + 0.7 * t.frost / 100 : 1;
+    t.power = power;
+    if (t.type === 'canteen') { t.spin += dt; continue; }
+    const rateMul = t.rateMul * (G.buffs.overcharge > 0 ? 1.6 : 1) * (T.ice && night ? 1.15 : 1);
+    const R = T.range[t.tier] * (T.ice && night ? 1.08 : 1);
+    if (t.type === 'fan') { fanTick(t, T, R, power, dt); continue; }
+    t.cd -= dt * rateMul; if (t.cd > 0) continue;
+    // target: furthest along path that is visible and in range
+    let best = null, bestD = -1;
+    for (const e of G.enemies) { if (e.dead || !visible(e) || (!T.air && e.def.fly)) continue; const d2 = dist2(e.x, e.y, t.x, t.y); if (d2 > R * R || (t.type === 'mortar' && d2 < 40 * 40)) continue; const prog = e.d / e.path.len; if (prog > bestD) { bestD = prog; best = e; } }
+    if (!best) { t.cd = 0.05; continue; }
+    t.ang = Math.atan2(best.y - t.y, best.x - t.x); t.cd = T.rate[t.tier]; t.recoil = 1;
+    const dmg = T.dmg[t.tier] * power;
+    if (t.type === 'frost') { G.projs.push({ kind: 'snow', x: t.x + Math.cos(t.ang) * 16, y: t.y + Math.sin(t.ang) * 16, target: best, spd: 380, dmg, chill: T.chill[t.tier], tower: t, big: t.tier }); SFX.frost(); }
+    else if (t.type === 'icicle') { const sp = 540; G.projs.push({ kind: 'icicle', x: t.x, y: t.y, vx: Math.cos(t.ang) * sp, vy: Math.sin(t.ang) * sp, life: R * 1.3 / sp, dmg, chill: T.chill[t.tier], pierce: T.pierce[t.tier], hit: new Set(), tower: t, ang: t.ang }); SFX.icicle(); }
+    else if (t.type === 'mortar') { const lead = best.def.spd * best.enrage * 0.7; const fp = posAt(best.path, best.d + (best.frozen > 0 ? 0 : lead)); const d = Math.hypot(fp.x - t.x, fp.y - t.y); G.projs.push({ kind: 'mortar', x: t.x, y: t.y, x0: t.x, y0: t.y, tx: fp.x, ty: fp.y, t: 0, dur: 0.45 + d / 300, dmg, splash: T.splash[t.tier], chill: T.chill[t.tier], tower: t, air: false }); SFX.mortar(); }
+  }
+  // ---- projectiles ----
+  for (const pr of G.projs) {
+    if (pr.dead) continue;
+    if (pr.kind === 'snow' || pr.kind === 'bolt') {
+      const e = pr.target; if (e && !e.dead) { pr.tx = e.x; pr.ty = e.y; }
+      const dx = pr.tx - pr.x, dy = pr.ty - pr.y, d = Math.hypot(dx, dy), st = pr.spd * dt;
+      if (d <= st + 4) { pr.dead = true; if (e && !e.dead) { damage(e, pr.dmg, true, pr); addChill(e, pr.chill); SFX.hit(); burst(pr.tx, pr.ty, pr.kind === 'bolt' ? 4 : 6, pr.kind === 'bolt' ? (pr.col || '#fff') : '#cdf6ff', 70, 0.3, 2); } }
+      else { pr.x += dx / d * st; pr.y += dy / d * st; }
+    } else if (pr.kind === 'icicle') {
+      pr.x += pr.vx * dt; pr.y += pr.vy * dt; pr.life -= dt; if (pr.life <= 0 || pr.x < -20 || pr.x > W + 20 || pr.y < MY - 20 || pr.y > H) { pr.dead = true; continue; }
+      for (const e of G.enemies) { if (e.dead || pr.hit.has(e.id)) continue; const rr = e.def.r + 5; if (dist2(e.x, e.y, pr.x, pr.y) < rr * rr) { pr.hit.add(e.id); damage(e, pr.dmg, true, pr); addChill(e, pr.chill); burst(pr.x, pr.y, 4, '#e6fbff', 80, 0.25, 2, 'shard'); if (--pr.pierce <= 0) { pr.dead = true; break; } } }
+    } else if (pr.kind === 'mortar' || pr.kind === 'fireball' || pr.kind === 'bomb') {
+      pr.t += dt; const k = Math.min(1, pr.t / pr.dur);
+      pr.x = lerp(pr.x0, pr.tx, k); pr.y = lerp(pr.y0, pr.ty, k) - (pr.kind === 'bomb' ? 0 : Math.sin(k * Math.PI) * (40 + pr.dur * 50)); pr.k = k;
+      if (pr.kind === 'fireball' && Math.random() < 0.6) part(pr.x, pr.y, { life: 0.3, max: 0.3, col: '#ff7a1a', size: 4 });
+      if (k >= 1) {
+        pr.dead = true;
+        if (pr.kind === 'fireball') {
+          const t = G.towers.find(q => dist2(q.x, q.y, pr.tx, pr.ty) < 24 * 24);
+          if (t) { const a = t.tinsel ? 0.5 : 1; t.hp -= pr.dmg * a; if (TOWERS[t.type].ice) t.frost = Math.max(0, t.frost - pr.melt * a); steam(t.x, t.y, 4); SFX.steam(); if (t.hp <= 0) destroyTower(t); }
+          const tc = tileAt(pr.tx, pr.ty); if (inGrid(tc.c, tc.r)) G.heat[tc.r * COLS + tc.c] = Math.min(1, G.heat[tc.r * COLS + tc.c] + 0.35);
+          burst(pr.tx, pr.ty, 14, '#ff7a1a', 110, 0.5); SFX.boom(false); addShake(1.5);
+        } else {
+          const R = pr.splash; let n = 0;
+          for (const e of G.enemies) { if (e.dead || (e.def.fly && pr.air === false)) continue; if (dist2(e.x, e.y, pr.tx, pr.ty) < (R + e.def.r) * (R + e.def.r)) { damage(e, pr.dmg, pr.kind === 'bomb' || pr.chill > 0, pr); addChill(e, pr.chill); n++; } }
+          if (pr.kind === 'bomb') { burst(pr.tx, pr.ty, 18, pick(['#ff4a5a', '#3dff8b', '#ffd23d']), 140, 0.6); burst(pr.tx, pr.ty, 10, '#ffffff', 100, 0.5); const tc = tileAt(pr.tx, pr.ty); if (inGrid(tc.c, tc.r) && G.M.grid[tc.r * COLS + tc.c] !== 4) G.heat[tc.r * COLS + tc.c] *= 0.3; }
+          else { burst(pr.tx, pr.ty, 16, '#ff5a7a', 120, 0.5); burst(pr.tx, pr.ty, 8, '#ffffff', 90, 0.4); }
+          G.effects.push({ kind: 'ring', x: pr.tx, y: pr.ty, t: 0.3, max: 0.3, r: R, col: pr.kind === 'bomb' ? '#ffffff' : '#ff5a7a' });
+          SFX.boom(false); addShake(pr.kind === 'bomb' ? 2 : 1);
+        }
+      }
+    }
+  }
+  G.projs = G.projs.filter(p => !p.dead);
+  // ---- heroes ----
+  updateHeroes(dt, night);
+  // ---- Santa sleigh run ----
+  if (G.sleighRun) {
+    const s = G.sleighRun; s.x += s.dir * 560 * dt; s.dropAcc += 560 * dt;
+    if (s.dropAcc > 42 && s.x > 10 && s.x < W - 10) { s.dropAcc = 0; G.projs.push({ kind: 'bomb', x: s.x, y: s.y - 30, x0: s.x, y0: s.y - 30, tx: s.x + s.dir * 20, ty: s.y + rand(-26, 26), t: 0, dur: 0.4, dmg: 85 + G.wave * 6, splash: 52, chill: 2, air: true }); }
+    if (Math.random() < 0.8) part(s.x - s.dir * 50, s.y - 30, { vx: -s.dir * 40, vy: rand(-10, 10), life: 0.8, max: 0.8, col: pick(['#ffd23d', '#ffffff', '#ff6a6a']), size: 3 });
+    if ((s.dir > 0 && s.x > W + 140) || (s.dir < 0 && s.x < -140)) G.sleighRun = null;
+  }
+  // ---- effects ----
+  for (const f of G.effects) {
+    f.t -= dt;
+    if (f.kind === 'cyclone') {
+      f.acc += dt; const tick = f.acc >= 0.35; if (tick) f.acc = 0;
+      for (const e of G.enemies) if (!e.dead && dist2(e.x, e.y, f.x, f.y) < (f.r + e.def.r) * (f.r + e.def.r)) { damage(e, 22 * dt, true); if (tick) addChill(e, 1); if (!e.def.boss) e.d = Math.max(0, e.d - 26 * dt); }
+      const tc = tileAt(f.x, f.y); for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) { const c = tc.c + dc, r = tc.r + dr; if (inGrid(c, r) && G.M.grid[r * COLS + c] !== 4) G.heat[r * COLS + c] = Math.max(0, G.heat[r * COLS + c] - dt * 0.5); }
+      for (let k = 0; k < 3; k++) { const a = rand(0, TAU), rr = rand(10, f.r); part(f.x + Math.cos(a) * rr, f.y + Math.sin(a) * rr, { vx: -Math.sin(a) * 160, vy: Math.cos(a) * 160, life: 0.4, max: 0.4, col: '#e8f8ff', size: 2.5, kind: 'snow' }); }
+    }
+  }
+  G.effects = G.effects.filter(f => f.t > 0);
+  // ---- crates ----
+  for (let i = G.crates.length - 1; i >= 0; i--) { const c = G.crates[i]; c.t -= dt; if (c.drop > 0) c.drop -= dt; if (c.t <= 0) { G.crates.splice(i, 1); continue; } for (const h of heroes) if (dist2(h.x, h.y, c.x, c.y) < 26 * 26) { collectCrate(c, h); break; } }
+  G.enemies = G.enemies.filter(e => !e.dead);
+  if (G.bossRef && G.bossRef.dead) G.bossRef = null;
+}
+function fanTick(t, T, R, power, dt) {
+  // aim at the lead enemy in range; blow a cone: damage, slow, chill, and push back along the path
+  let best = null, bestD = -1;
+  for (const e of G.enemies) { if (e.dead) continue; if (dist2(e.x, e.y, t.x, t.y) > R * R) continue; const prog = e.d / e.path.len; if (prog > bestD) { bestD = prog; best = e; } }
+  t.active = !!best; if (!best) return;
+  const want = Math.atan2(best.y - t.y, best.x - t.x); let da = Math.atan2(Math.sin(want - t.ang), Math.cos(want - t.ang)); t.ang += clamp(da, -6 * dt, 6 * dt);
+  t.spin += dt * 25 * power; t.chillAcc += dt * t.rateMul;
+  const tick = t.chillAcc >= T.chillT[t.tier]; if (tick) t.chillAcc = 0;
+  for (const e of G.enemies) {
+    if (e.dead) continue; const dx = e.x - t.x, dy = e.y - t.y; if (dx * dx + dy * dy > (R + e.def.r) * (R + e.def.r)) continue;
+    const a = Math.atan2(dy, dx); if (Math.abs(Math.atan2(Math.sin(a - t.ang), Math.cos(a - t.ang))) > 0.6) continue;
+    damage(e, T.dps[t.tier] * power * dt, true, { tower: t }); e.fanT = 0.15; if (tick) addChill(e, 1);
+    if (e.frozen <= 0) e.d = Math.max(0, e.d - T.push[t.tier] * power * (e.def.boss ? 0.2 : e.def.armor ? 0.6 : 1) * dt);
+  }
+  SFX.fan();
+  if (Math.random() < dt * 30) { const a = t.ang + rand(-0.5, 0.5), s = rand(120, 200); part(t.x + Math.cos(a) * 12, t.y + Math.sin(a) * 12, { vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: R / s, max: R / s, col: '#e8f8ff', size: 2, kind: 'snow' }); }
+}
+function baronNova(e) { SFX.boom(true); addShake(12); G.flash = 0.4; G.effects.push({ kind: 'ring', x: e.x, y: e.y, t: 0.8, max: 0.8, r: 600, col: '#ff4a1a' }); G.towers.forEach(t => { if (TOWERS[t.type].ice) t.frost = Math.max(0, t.frost - 45); t.hp -= t.tinsel ? 8 : 15; steam(t.x, t.y, 3); if (t.hp <= 0) destroyTower(t); }); }
+
+// heroes: movement, auto-attack, attending towers, specials, damage
+function padOf(p) { if (!p) return null; if (p.pad != null) return p.pad; if (p.src && String(p.src).startsWith('pad')) return +p.src.slice(3); return null; }
+function heroInput(p) {
+  const r = { ax: 0, ay: 0, specialP: false, buildP: false, backP: false, upP: false, downP: false, leftP: false, rightP: false };
+  if (p.src === 'kb0' || p.src === 'kb1') {
+    const K = KB[p.src === 'kb0' ? 0 : 1];
+    r.ax = (anyK(K.right) ? 1 : 0) - (anyK(K.left) ? 1 : 0); r.ay = (anyK(K.down) ? 1 : 0) - (anyK(K.up) ? 1 : 0);
+    r.specialP = anyP(K.special); r.buildP = anyP(K.build); r.upP = anyP(K.up); r.downP = anyP(K.down); r.leftP = anyP(K.left); r.rightP = anyP(K.right);
+  }
+  const s = padOf(p) != null ? PADS.find(q => q.index === padOf(p)) : null;
+  if (s) {
+    if (Math.hypot(s.ax, s.ay) > 0.25) { r.ax = s.ax; r.ay = s.ay; }
+    else { if (s.left) r.ax = -1; if (s.right) r.ax = 1; if (s.up) r.ay = -1; if (s.down) r.ay = 1; }
+    r.specialP = r.specialP || s.specialP; r.buildP = r.buildP || s.buildP; r.backP = r.backP || s.backP;
+    r.upP = r.upP || s.upP; r.downP = r.downP || s.downP; r.leftP = r.leftP || s.leftP; r.rightP = r.rightP || s.rightP;
+  }
+  return r;
+}
+function updateHeroes(dt, night) {
+  for (const p of G.players) {
+    if (!p) continue; p.anim += dt; p.moving = false; if (p.hurtT > 0) p.hurtT -= dt;
+    const I = heroInput(p);
+    if (p.down > 0) { p.down -= dt; p.menu = null; if (p.down <= 0) { p.hp = p.maxHp; p.x = G.M.goal.x; p.y = G.M.goal.y - 24; burst(p.x, p.y, 20, HEROES[p.hero].col, 100, 0.6); } continue; }
+    if (p.cd > 0) p.cd = Math.max(0, p.cd - dt);
+    // build menu navigation
+    if (p.menu) {
+      const m = p.menu; m.opts = menuOptions(m.c, m.r, false); if (!m.opts.length) { p.menu = null; continue; }
+      if (I.leftP || I.upP) { m.sel = (m.sel + m.opts.length - 1) % m.opts.length; SFX.click(); }
+      if (I.rightP || I.downP) { m.sel = (m.sel + 1) % m.opts.length; SFX.click(); }
+      m.sel = Math.min(m.sel, m.opts.length - 1);
+      if (I.buildP) { if (execOption(m, m.opts[m.sel])) p.menu = null; }
+      else if (I.specialP || I.backP) { p.menu = null; SFX.click(); }
+      continue;
+    }
+    if (I.buildP) { const tc = tileAt(p.x, p.y); openMenu(p.slot, tc.c, tc.r); continue; }
+    if (I.specialP) heroSpecial(p);
+    // move
+    let ax = I.ax, ay = I.ay;
+    if (ax || ay) p.moveTo = null;
+    else if (p.moveTo) { const dx = p.moveTo.x - p.x, dy = p.moveTo.y - p.y, d = Math.hypot(dx, dy); if (d < 4) p.moveTo = null; else { ax = dx / d; ay = dy / d; } }
+    const m = Math.hypot(ax, ay); if (m > 1) { ax /= m; ay /= m; }
+    if (p.dash) {
+      p.dash.t -= dt; p.x += p.dash.dx * 760 * dt; p.y += p.dash.dy * 760 * dt; part(p.x, p.y, { life: 0.35, max: 0.35, col: '#ffe066', size: 6 });
+      for (const e of G.enemies) if (!e.dead && !p.dash.hit.has(e.id) && dist2(e.x, e.y, p.x, p.y) < (e.def.r + 20) * (e.def.r + 20)) { p.dash.hit.add(e.id); damage(e, 60 + G.wave * 3, true); addChill(e, 2); e.stun = 0.4; if (!e.def.boss) e.d = Math.max(0, e.d - 50); burst(e.x, e.y, 10, '#ffe066', 140, 0.4); addShake(2); }
+      if (p.dash.t <= 0) p.dash = null;
+    } else if (ax || ay) { p.x += ax * 150 * dt; p.y += ay * 150 * dt; p.face = Math.atan2(ay, ax); p.moving = true; }
+    p.x = clamp(p.x, 12, W - 12); p.y = clamp(p.y, MY + 12, MY + ROWS * TS - 12);
+    // auto-attack: antler frost bolts
+    p.atkT -= dt;
+    if (p.atkT <= 0) {
+      let best = null, bd = 125 * 125; for (const e of G.enemies) { if (e.dead) continue; const d = dist2(e.x, e.y, p.x, p.y); if (d < bd) { bd = d; best = e; } }
+      if (best) { p.atkT = 0.62; G.projs.push({ kind: 'bolt', x: p.x, y: p.y - 10, target: best, spd: 420, dmg: 10 + G.wave * 0.6, chill: 1, col: HEROES[p.hero].col }); }
+      else p.atkT = 0.1;
+    }
+    // fire burns reindeer
+    let hurt = 0; for (const e of G.enemies) if (!e.dead && e.frozen <= 0 && dist2(e.x, e.y, p.x, p.y) < (e.def.r + 12) * (e.def.r + 12)) hurt += (e.def.melee * 0.4 + e.def.heat * 6);
+    const tc = tileAt(p.x, p.y); hurt += heatAt(tc.c, tc.r) * 8;
+    for (const c of G.towers) if (c.type === 'canteen' && c.built >= 1 && dist2(c.x, c.y, p.x, p.y) < TOWERS.canteen.range[c.tier] ** 2) hurt -= 12;
+    if (hurt > 0) { p.hp -= hurt * dt; if (hurt > 4) { p.hurtT = 0.15; SFX.hurt(); } } else p.hp = Math.min(p.maxHp, p.hp - hurt * dt + 2 * dt);
+    if (p.hp <= 0) { p.down = 6; p.dash = null; burst(p.x, p.y, 24, '#ff7a3a', 120, 0.7); steam(p.x, p.y, 5); ftext(p.x, p.y - 20, HEROES[p.hero].name + ' NEEDS A BREAK!', HEROES[p.hero].col, 12); }
+  }
+}
+
+// ---------- particles / texts ----------
+function updateFx(dt) {
+  for (const q of G.parts) { q.life -= dt; q.x += q.vx * dt; q.y += q.vy * dt; if (q.kind === 'shard') { q.vx *= 0.96; q.vy *= 0.96; q.rot += q.vr * dt; } else if (q.kind === 'steam') { q.size += dt * 8; q.vx *= 0.98; } else { q.vx *= 0.97; q.vy *= 0.97; } }
+  G.parts = G.parts.filter(q => q.life > 0);
+  for (const s of G.texts) { s.t -= dt; s.y -= 28 * dt; } G.texts = G.texts.filter(s => s.t > 0);
+  if (G.banner) { G.banner.t -= dt; if (G.banner.t <= 0) G.banner = null; }
+  G.shake = Math.max(0, G.shake - dt * 30); if (G.flash > 0) G.flash -= dt;
+}
+// ---------------- rendering ----------------
+const GLOWS = {};
+function glowSprite(col) {
+  if (GLOWS[col]) return GLOWS[col];
+  const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32); gr.addColorStop(0, col); gr.addColorStop(0.35, col + '88'); gr.addColorStop(1, col + '00');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64); return (GLOWS[col] = c);
+}
+function glow(x, y, r, col, a = 1) { if (col.length !== 7) col = '#ffffff'; ctx.globalAlpha = a; ctx.drawImage(glowSprite(col), x - r, y - r, r * 2, r * 2); ctx.globalAlpha = 1; }
+function txt(s, x, y, size, col, align = 'center', blur = 0, weight = '700') {
+  ctx.font = weight + ' ' + size + 'px ' + FONT; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  if (blur) { ctx.shadowColor = col; ctx.shadowBlur = blur; }
+  ctx.fillStyle = col; ctx.fillText(s, x, y); if (blur) ctx.shadowBlur = 0;
+}
+function rrect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function star(x, y, r, col, n = 5) { ctx.beginPath(); for (let i = 0; i < n * 2; i++) { const a = -Math.PI / 2 + i * Math.PI / n, rr = i & 1 ? r * 0.45 : r; ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); } ctx.closePath(); ctx.fillStyle = col; ctx.fill(); }
+// snowfall field (always drawn)
+const FLAKES = Array.from({ length: 160 }, () => ({ x: Math.random() * W, y: Math.random() * H, s: rand(0.6, 2.4), v: rand(18, 50), w: rand(0, TAU) }));
+function drawSnow(dt, heavy, mul = 1) {
+  ctx.fillStyle = '#ffffff';
+  const n = heavy ? FLAKES.length : 90;
+  for (let i = 0; i < n; i++) { const f = FLAKES[i]; f.y += f.v * dt * mul * (heavy ? 1.6 : 1); f.w += dt; f.x += Math.sin(f.w) * 0.3 + (G.blizzT > 0 ? 6 : 0); if (f.y > H) { f.y = -4; f.x = Math.random() * W; } if (f.x > W) f.x -= W; ctx.globalAlpha = 0.35 + f.s * 0.2; ctx.fillRect(f.x, f.y, f.s, f.s); }
+  ctx.globalAlpha = 1;
+}
+// ---- map background (cached per map) ----
+function buildBg() {
+  const M = MAPS[G.mi], C = G.M, c = document.createElement('canvas'); c.width = W; c.height = H; const g = c.getContext('2d');
+  const gr = g.createLinearGradient(0, MY, 0, MY + ROWS * TS); gr.addColorStop(0, M.ground); gr.addColorStop(1, '#050a14'); g.fillStyle = gr; g.fillRect(0, MY, W, ROWS * TS);
+  // snow sparkle + faint build grid
+  for (let i = 0; i < 500; i++) { g.fillStyle = 'rgba(200,230,255,' + rand(0.05, 0.25) + ')'; g.fillRect(rand(0, W), rand(MY, MY + ROWS * TS), 1.5, 1.5); }
+  g.strokeStyle = 'rgba(120,200,255,0.06)'; g.lineWidth = 1;
+  for (let r = 0; r < ROWS; r++) for (let cc = 0; cc < COLS; cc++) if (C.grid[r * COLS + cc] === 0) g.strokeRect(cc * TS + 0.5, MY + r * TS + 0.5, TS - 1, TS - 1);
+  // lake
+  if (M.lake) { const [c0, r0, c1, r1] = M.lake; const x = c0 * TS, y = MY + r0 * TS, w = (c1 - c0 + 1) * TS, h = (r1 - r0 + 1) * TS; const lg = g.createLinearGradient(x, y, x + w, y + h); lg.addColorStop(0, '#2a6a9a'); lg.addColorStop(0.5, '#174a78'); lg.addColorStop(1, '#0f3358'); g.fillStyle = lg; g.beginPath(); g.ellipse(x + w / 2, y + h / 2, w / 2 + 10, h / 2 + 8, 0, 0, TAU); g.fill(); g.strokeStyle = 'rgba(190,240,255,0.5)'; g.lineWidth = 2; g.stroke(); g.strokeStyle = 'rgba(220,250,255,0.25)'; g.lineWidth = 1; for (let i = 0; i < 14; i++) { g.beginPath(); let px = x + rand(20, w - 20), py = y + rand(20, h - 20); g.moveTo(px, py); for (let k = 0; k < 4; k++) { px += rand(-30, 30); py += rand(-20, 20); g.lineTo(px, py); } g.stroke(); } }
+  // paths: glowing packed-snow trails
+  for (const P of C.paths) {
+    g.lineJoin = 'round'; g.lineCap = 'round';
+    const trace = () => { g.beginPath(); P.pts.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); };
+    trace(); g.strokeStyle = M.acc + '30'; g.lineWidth = 46; g.stroke();
+    trace(); g.strokeStyle = M.acc; g.lineWidth = 38; g.globalAlpha = 0.55; g.stroke(); g.globalAlpha = 1;
+    trace(); g.strokeStyle = M.theme === 'volcano' ? '#2a1a1e' : '#c9dcef'; g.lineWidth = 34; g.stroke();
+    trace(); g.strokeStyle = M.theme === 'volcano' ? '#3a2228' : '#e6f1fb'; g.lineWidth = 22; g.stroke();
+    if (M.theme === 'candy') { trace(); g.setLineDash([10, 10]); g.strokeStyle = '#ff4a6e'; g.lineWidth = 36; g.globalAlpha = 0.35; g.stroke(); g.setLineDash([]); g.globalAlpha = 1; trace(); g.strokeStyle = '#e6f1fb'; g.lineWidth = 26; g.stroke(); }
+    // footprints
+    g.fillStyle = 'rgba(80,110,150,0.18)'; for (let d = 10; d < P.len; d += 26) { const p = posAt(P, d); g.beginPath(); g.ellipse(p.x + Math.cos(p.ang + 1.57) * 5, p.y + Math.sin(p.ang + 1.57) * 5, 3, 2, p.ang, 0, TAU); g.fill(); }
+  }
+  // ember-bat flight lines (bats ignore the trail and fly straight at the Pole)
+  if (C.flyPaths) { g.save(); g.setLineDash([3, 9]); g.strokeStyle = 'rgba(255,150,60,0.28)'; g.lineWidth = 2; for (const f of C.flyPaths) { g.beginPath(); g.moveTo(f.pts[0].x, f.pts[0].y); g.lineTo(f.pts[1].x, f.pts[1].y); g.stroke(); } g.restore(); }
+  // decor on blocked tiles
+  for (let r = 0; r < ROWS; r++) for (let cc = 0; cc < COLS; cc++) { const v = C.grid[r * COLS + cc]; if (v === 2) decorTile(g, M.theme, cc * TS, MY + r * TS, cc, r); if (v === 4) { const x = cc * TS + 20, y = MY + r * TS + 20; const vg = g.createRadialGradient(x, y, 2, x, y, 20); vg.addColorStop(0, '#ffd27a'); vg.addColorStop(0.4, '#ff5a12'); vg.addColorStop(1, '#3a0a0a'); g.fillStyle = vg; g.beginPath(); g.arc(x, y, 18, 0, TAU); g.fill(); } }
+  if (M.theme === 'volcano') { const x = 12 * TS, y = MY + 1.2 * TS; const vg = g.createRadialGradient(x, y, 4, x, y, 110); vg.addColorStop(0, '#fff0a0'); vg.addColorStop(0.18, '#ff9a2a'); vg.addColorStop(0.45, '#c8300a'); vg.addColorStop(0.75, '#3a0c0a'); vg.addColorStop(1, 'rgba(26,14,20,0)'); g.fillStyle = vg; g.beginPath(); g.ellipse(x, y, 120, 80, 0, 0, TAU); g.fill(); g.strokeStyle = '#5a1a12'; g.lineWidth = 6; g.beginPath(); g.ellipse(x, y, 78, 46, 0, 0, TAU); g.stroke(); }
+  // spawn gates
+  for (const s of C.spawns) { const x = clamp(s.x, 14, W - 14), y = clamp(s.y, MY + 14, MY + ROWS * TS - 14); const sg = g.createRadialGradient(x, y, 2, x, y, 34); sg.addColorStop(0, 'rgba(255,120,40,0.7)'); sg.addColorStop(1, 'rgba(255,60,20,0)'); g.fillStyle = sg; g.fillRect(x - 34, y - 34, 68, 68); }
+  return c;
+}
+function decorTile(g, theme, x, y, c, r) {
+  const cx = x + 20, cy = y + 20;
+  if (theme === 'workshop') { g.fillStyle = '#5a2e22'; g.fillRect(x + 2, y + 10, 36, 28); g.fillStyle = '#e8f4ff'; g.beginPath(); g.moveTo(x - 2, y + 12); g.lineTo(cx, y - 2); g.lineTo(x + 42, y + 12); g.fill(); g.fillStyle = '#ffd27a'; g.fillRect(x + 8, y + 18, 9, 9); g.fillRect(x + 23, y + 18, 9, 9); for (let i = 0; i < 5; i++) { g.fillStyle = ['#ff4a5a', '#3dff8b', '#ffd23d', '#3db8ff'][(i + c) % 4]; g.beginPath(); g.arc(x + 4 + i * 8, y + 12, 2, 0, TAU); g.fill(); } }
+  else if (theme === 'stables') { g.fillStyle = '#8a1e22'; g.fillRect(x + 2, y + 8, 36, 30); g.strokeStyle = '#fff'; g.lineWidth = 2; g.strokeRect(x + 10, y + 18, 20, 20); g.beginPath(); g.moveTo(x + 10, y + 18); g.lineTo(x + 30, y + 38); g.moveTo(x + 30, y + 18); g.lineTo(x + 10, y + 38); g.stroke(); g.fillStyle = '#e8f4ff'; g.fillRect(x, y + 4, 40, 6); }
+  else if (theme === 'candy') { for (let k = 0; k < 2; k++) { const px = x + 12 + k * 16; g.lineWidth = 6; g.lineCap = 'round'; g.strokeStyle = '#fff'; g.beginPath(); g.moveTo(px, y + 38); g.lineTo(px, y + 10); g.arc(px + 6, y + 10, 6, Math.PI, 0); g.stroke(); g.strokeStyle = '#ff2a4a'; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(px, y + 38); g.lineTo(px, y + 10); g.arc(px + 6, y + 10, 6, Math.PI, 0); g.stroke(); g.setLineDash([]); } }
+  else if (theme === 'factory') { g.fillStyle = '#3a3a5a'; g.fillRect(x + 2, y + 6, 36, 32); g.fillStyle = '#b06bff'; g.fillRect(x + 6, y + 12, 28, 4); g.strokeStyle = '#8a8ab0'; g.lineWidth = 3; g.beginPath(); g.arc(cx, cy + 6, 8, 0, TAU); g.stroke(); for (let i = 0; i < 6; i++) { const a = i * TAU / 6; g.beginPath(); g.moveTo(cx + Math.cos(a) * 8, cy + 6 + Math.sin(a) * 8); g.lineTo(cx + Math.cos(a) * 12, cy + 6 + Math.sin(a) * 12); g.stroke(); } }
+  else if (theme === 'palace') { const sg = g.createLinearGradient(x, y, x + 40, y + 40); sg.addColorStop(0, '#d8f4ff'); sg.addColorStop(1, '#4a8ad8'); g.fillStyle = sg; for (let k = 0; k < 3; k++) { const px = x + 8 + k * 12, h = 20 + ((k + c + r) % 3) * 6; g.beginPath(); g.moveTo(px - 6, y + 38); g.lineTo(px, y + 38 - h - 6); g.lineTo(px + 6, y + 38); g.fill(); } }
+  else if (theme === 'ridge') { g.fillStyle = '#2a3446'; g.beginPath(); g.moveTo(x + 2, y + 38); g.lineTo(x + 14, y + 8); g.lineTo(x + 24, y + 20); g.lineTo(x + 30, y + 6); g.lineTo(x + 38, y + 38); g.fill(); g.fillStyle = '#e8f4ff'; g.beginPath(); g.moveTo(x + 10, y + 18); g.lineTo(x + 14, y + 8); g.lineTo(x + 18, y + 16); g.fill(); }
+  else if (theme === 'volcano') { const vg = g.createRadialGradient(cx, cy, 2, cx, cy, 30); vg.addColorStop(0, '#ff9a3a'); vg.addColorStop(0.5, '#7a1a0a'); vg.addColorStop(1, '#1a0808'); g.fillStyle = vg; g.fillRect(x, y, 40, 40); }
+  else { g.fillStyle = '#1e5a3a'; g.beginPath(); g.moveTo(cx, y + 2); g.lineTo(x + 34, y + 34); g.lineTo(x + 6, y + 34); g.fill(); g.fillStyle = '#e8f4ff'; g.beginPath(); g.moveTo(cx, y + 2); g.lineTo(x + 26, y + 14); g.lineTo(x + 14, y + 14); g.fill(); }
+  if (theme !== 'volcano' && theme !== 'palace') { g.fillStyle = 'rgba(240,250,255,0.85)'; g.fillRect(x + 4, y + 36, 32, 3); }
+}
+function drawHeat() {
+  const t = G.t;
+  ctx.globalCompositeOperation = 'lighter';
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) { const h = G.heat[r * COLS + c]; if (h < 0.04) continue; const x = c * TS + 20, y = MY + r * TS + 20; const fl = 0.85 + Math.sin(t * 3 + c * 1.7 + r) * 0.15; glow(x, y, 34, '#ff4a0a', h * 0.55 * fl); if (h > 0.25) glow(x + Math.sin(c * 3 + r) * 6, y + Math.cos(c + r * 2) * 6, 16, '#ffb02a', (h - 0.2) * 0.6 * fl); }
+  ctx.globalCompositeOperation = 'source-over';
+}
+function drawPole() {
+  const g = G.M.goal, t = G.t;
+  glow(g.x, g.y - 20, 60, '#ffd23d', 0.35 + Math.sin(t * 3) * 0.08);
+  ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(g.x, g.y + 14, 16, 5, 0, 0, TAU); ctx.fill();
+  ctx.save(); ctx.beginPath(); rrect(g.x - 6, g.y - 46, 12, 60, 4); ctx.clip(); ctx.fillStyle = '#fff'; ctx.fillRect(g.x - 6, g.y - 46, 12, 60);
+  ctx.fillStyle = '#e8202e'; for (let k = -6; k < 10; k++) { ctx.beginPath(); ctx.moveTo(g.x - 8, g.y - 46 + k * 10); ctx.lineTo(g.x + 8, g.y - 54 + k * 10); ctx.lineTo(g.x + 8, g.y - 49 + k * 10); ctx.lineTo(g.x - 8, g.y - 41 + k * 10); ctx.fill(); } ctx.restore();
+  ctx.fillStyle = '#ffd23d'; ctx.beginPath(); ctx.arc(g.x, g.y - 50, 8, 0, TAU); ctx.fill(); glow(g.x, g.y - 50, 20, '#ffe066', 0.8);
+  const pct = G.lives / G.maxLives; ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(g.x - 22, g.y + 20, 44, 5); ctx.fillStyle = pct > 0.5 ? '#7dffb0' : pct > 0.25 ? '#ffd23d' : '#ff4a4a'; ctx.fillRect(g.x - 22, g.y + 20, 44 * clamp(pct, 0, 1), 5);
+}
+function drawElf(x, y, t, hammer) {
+  const b = Math.sin(t * 6) * 1.2;
+  ctx.fillStyle = '#2bd46a'; ctx.beginPath(); ctx.ellipse(x, y + 2 + b, 4, 5, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#ffd9b8'; ctx.beginPath(); ctx.arc(x, y - 4 + b, 3.2, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#e8202e'; ctx.beginPath(); ctx.moveTo(x - 3.5, y - 5 + b); ctx.lineTo(x + 5, y - 12 + b); ctx.lineTo(x + 3.5, y - 5 + b); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x + 5, y - 12 + b, 1.4, 0, TAU); ctx.fill();
+  if (hammer) { const a = Math.sin(t * 18) * 0.8; ctx.strokeStyle = '#c8a070'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x + 3, y); ctx.lineTo(x + 3 + Math.cos(a - 1) * 7, y + Math.sin(a - 1) * 7); ctx.stroke(); }
+}
+function drawTower(t) {
+  const T = TOWERS[t.type], x = t.x, y = t.y, tt = G.t;
+  const p = t.power == null ? 1 : t.power;
+  // base
+  ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(x, y + 13, 16, 5, 0, 0, TAU); ctx.fill();
+  if (t.built < 1) {
+    ctx.strokeStyle = '#c8a070'; ctx.lineWidth = 2; ctx.strokeRect(x - 13, y - 13, 26, 26); ctx.beginPath(); ctx.moveTo(x - 13, y - 13); ctx.lineTo(x + 13, y + 13); ctx.moveTo(x + 13, y - 13); ctx.lineTo(x - 13, y + 13); ctx.stroke();
+    ctx.fillStyle = T.col; ctx.fillRect(x - 14, y + 16, 28 * t.built, 3); drawElf(x - 10, y + 6, tt, true); drawElf(x + 10, y + 6, tt + 1, true); return;
+  }
+  glow(x, y, 30, T.col, 0.25 + 0.25 * p);
+  ctx.fillStyle = '#0e2238'; rrect(x - 15, y - 15, 30, 30, 7); ctx.fill();
+  ctx.strokeStyle = T.col; ctx.lineWidth = 2; ctx.globalAlpha = 0.5 + 0.5 * p; ctx.stroke(); ctx.globalAlpha = 1;
+  ctx.fillStyle = 'rgba(235,248,255,0.9)'; ctx.fillRect(x - 13, y - 15, 26, 3);
+  if (t.tinsel) { ctx.strokeStyle = '#ffd700'; ctx.lineWidth = 2; ctx.beginPath(); for (let i = 0; i <= 16; i++) { const a = i / 16 * TAU, rr = 18 + (i & 1) * 2.5; ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); } ctx.stroke(); for (let i = 0; i < 4; i++) { const a = tt * 1.5 + i * 1.57; glow(x + Math.cos(a) * 19, y + Math.sin(a) * 19, 5, '#fff3a0', 0.9); } }
+  ctx.save(); ctx.translate(x, y);
+  const rec = t.recoil * 3;
+  if (t.type === 'frost') { ctx.rotate(t.ang); ctx.fillStyle = '#bfefff'; ctx.beginPath(); ctx.arc(0, 0, 9 + t.tier, 0, TAU); ctx.fill(); ctx.fillStyle = T.col; ctx.fillRect(4 - rec, -4 - t.tier, 14, 8 + t.tier * 2); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(18 - rec, 0, 4 + t.tier, 0, TAU); ctx.fill(); }
+  else if (t.type === 'icicle') { ctx.rotate(t.ang); ctx.fillStyle = '#5f8fb8'; ctx.fillRect(-8, -7, 14, 14); const sg = ctx.createLinearGradient(-4, 0, 22, 0); sg.addColorStop(0, '#e8fbff'); sg.addColorStop(1, T.col); ctx.fillStyle = sg; for (let k = -t.tier; k <= t.tier; k += 2) { ctx.beginPath(); ctx.moveTo(-2 - rec, k * 3 - 3); ctx.lineTo(22 - rec, k * 3); ctx.lineTo(-2 - rec, k * 3 + 3); ctx.fill(); } if (!t.tier) { ctx.beginPath(); ctx.moveTo(-2 - rec, -4); ctx.lineTo(24 - rec, 0); ctx.lineTo(-2 - rec, 4); ctx.fill(); } }
+  else if (t.type === 'fan') { ctx.rotate(t.ang); ctx.fillStyle = '#7a9ab8'; ctx.fillRect(-10, -9, 10, 18); ctx.strokeStyle = T.col; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(6, 0, 11 + t.tier, -1.2, 1.2); ctx.stroke(); ctx.save(); ctx.translate(6, 0); ctx.scale(0.45, 1); ctx.rotate(t.spin); ctx.fillStyle = '#e8f8ff'; for (let k = 0; k < 3 + t.tier; k++) { ctx.rotate(TAU / (3 + t.tier)); ctx.beginPath(); ctx.ellipse(0, -6, 3, 6, 0, 0, TAU); ctx.fill(); } ctx.restore(); if (t.active) { ctx.globalAlpha = 0.07; ctx.fillStyle = '#e8f8ff'; const R = T.range[t.tier]; ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, R, -0.6, 0.6); ctx.fill(); ctx.globalAlpha = 1; } }
+  else if (t.type === 'mortar') { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(0, 0, 11 + t.tier, 0, TAU); ctx.fill(); ctx.fillStyle = '#ff2a4a'; for (let k = 0; k < 6; k++) { ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 11 + t.tier, k * TAU / 6 + tt * 0.3, k * TAU / 6 + 0.5 + tt * 0.3); ctx.fill(); } ctx.fillStyle = '#2a1a22'; ctx.beginPath(); ctx.arc(0, 0, 5 + rec, 0, TAU); ctx.fill(); if (t.tier === 2) { ctx.strokeStyle = '#bff4ff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(0, 0, 14, 0, TAU); ctx.stroke(); } }
+  else if (t.type === 'canteen') {
+    const R = T.range[t.tier]; ctx.strokeStyle = 'rgba(255,179,107,0.18)'; ctx.setLineDash([4, 6]); ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(0, 0, R, 0, TAU); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = '#7a3a22'; ctx.fillRect(-13, -4, 26, 16); ctx.fillStyle = '#e8202e'; ctx.beginPath(); ctx.moveTo(-16, -3); ctx.lineTo(0, -15); ctx.lineTo(16, -3); ctx.fill(); ctx.fillStyle = '#fff'; for (let k = -14; k < 14; k += 6) ctx.fillRect(k, -4, 3, 2);
+    // Mrs. Claus (original look: silver bun, round glasses, green apron)
+    ctx.fillStyle = '#c8203a'; ctx.beginPath(); ctx.moveTo(-5, 12); ctx.lineTo(5, 12); ctx.lineTo(3, 2); ctx.lineTo(-3, 2); ctx.fill(); ctx.fillStyle = '#3dbd6a'; ctx.fillRect(-2, 4, 4, 7);
+    ctx.fillStyle = '#ffd9b8'; ctx.beginPath(); ctx.arc(0, -1, 3.4, 0, TAU); ctx.fill(); ctx.fillStyle = '#e8eef8'; ctx.beginPath(); ctx.arc(0, -4.5, 2.6, 0, TAU); ctx.fill(); ctx.strokeStyle = '#333'; ctx.lineWidth = 0.7; ctx.beginPath(); ctx.arc(-1.3, -1, 1, 0, TAU); ctx.arc(1.3, -1, 1, 0, TAU); ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.fillRect(6, 3, 5, 6); ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.arc(11, 6, 2, -1.5, 1.5); ctx.stroke();
+    for (let k = 0; k < 2; k++) { const s = (tt * 0.8 + k * 0.5) % 1; ctx.globalAlpha = 1 - s; ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(8.5 + Math.sin(tt * 3 + k) * 2, 1 - s * 12, 1.5 + s * 2, 0, TAU); ctx.fill(); } ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+  // tier stars
+  for (let k = 0; k < t.tier; k++) star(x - 10 + k * 8, y - 19, 3.5, '#ffe066');
+  // frost ring for ice towers
+  if (T.ice) { ctx.strokeStyle = 'rgba(0,0,0,.5)'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, 21, 0, TAU); ctx.stroke(); ctx.strokeStyle = t.frost > 60 ? '#7fe8ff' : t.frost > 30 ? '#c8d8ff' : '#ff8a5a'; ctx.beginPath(); ctx.arc(x, y, 21, -Math.PI / 2, -Math.PI / 2 + TAU * t.frost / 100); ctx.stroke(); }
+  if (t.hp < t.maxHp) { ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(x - 14, y + 17, 28, 3); ctx.fillStyle = t.hp > t.maxHp * 0.5 ? '#7dffb0' : '#ff6a3a'; ctx.fillRect(x - 14, y + 17, 28 * t.hp / t.maxHp, 3); }
+  if (t.type !== 'canteen') drawElf(x + 14, y + 10, tt + t.id, false);
+  if (t.cocoa) { ctx.fillStyle = '#ffb36b'; ctx.fillRect(x - 19, y + 6, 4, 5); }
+  if (t.melting) { for (let k = 0; k < 3; k++) { const s = (tt * 1.5 + k * 0.33 + t.id * 0.1) % 1; ctx.fillStyle = 'rgba(127,212,255,' + (1 - s) + ')'; ctx.fillRect(x - 8 + k * 8, y + 12 + s * 8, 2, 3); } }
+  t.cocoa = false;
+}
+function drawSnowman(s) {
+  const x = s.x, y = s.y;
+  ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.beginPath(); ctx.ellipse(x, y + 14, 13, 4, 0, 0, TAU); ctx.fill();
+  glow(x, y, 24, '#ffffff', 0.25);
+  ctx.fillStyle = '#f4faff'; ctx.beginPath(); ctx.arc(x, y + 6, 10, 0, TAU); ctx.fill(); ctx.beginPath(); ctx.arc(x, y - 6, 7.5, 0, TAU); ctx.fill(); ctx.beginPath(); ctx.arc(x, y - 15, 5.5, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#1a1a22'; ctx.fillRect(x - 6, y - 24, 12, 3); ctx.fillRect(x - 4, y - 31, 8, 8); ctx.fillRect(x - 2, y - 17, 1.5, 1.5); ctx.fillRect(x + 1.5, y - 17, 1.5, 1.5);
+  ctx.fillStyle = '#ff8a1a'; ctx.beginPath(); ctx.moveTo(x, y - 15); ctx.lineTo(x + 7, y - 14); ctx.lineTo(x, y - 13); ctx.fill();
+  ctx.fillStyle = '#e8202e'; ctx.fillRect(x - 7, y - 11, 14, 3); ctx.fillRect(x + 3, y - 10, 3, 7);
+  ctx.fillStyle = '#1a1a22'; for (let k = 0; k < 3; k++) ctx.fillRect(x - 1, y - 5 + k * 5, 2, 2);
+  if (s.hp < s.maxHp) { ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(x - 12, y + 17, 24, 3); ctx.fillStyle = '#e8f8ff'; ctx.fillRect(x - 12, y + 17, 24 * s.hp / s.maxHp, 3); }
+}
+function flameShape(x, y, r, t, c1, c2, c3) {
+  const gr = ctx.createRadialGradient(x, y + r * 0.3, 0, x, y, r * 1.3); gr.addColorStop(0, c1); gr.addColorStop(0.5, c2); gr.addColorStop(1, c3);
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(x - r, y + r * 0.3);
+  ctx.quadraticCurveTo(x - r, y + r, x, y + r); ctx.quadraticCurveTo(x + r, y + r, x + r, y + r * 0.3);
+  ctx.quadraticCurveTo(x + r * 0.9, y - r * 0.6, x + r * 0.35 + Math.sin(t * 9) * r * 0.2, y - r * 1.5); ctx.quadraticCurveTo(x, y - r * 0.6, x - r * 0.35 + Math.sin(t * 7) * r * 0.2, y - r * 1.2);
+  ctx.quadraticCurveTo(x - r * 0.9, y - r * 0.6, x - r, y + r * 0.3); ctx.fill();
+}
+function eyes(x, y, s, angry = true, col = '#1a0500') { ctx.fillStyle = col; ctx.beginPath(); ctx.ellipse(x - s, y, s * 0.55, s * 0.75, 0, 0, TAU); ctx.ellipse(x + s, y, s * 0.55, s * 0.75, 0, 0, TAU); ctx.fill(); if (angry) { ctx.strokeStyle = col; ctx.lineWidth = Math.max(1, s * 0.4); ctx.beginPath(); ctx.moveTo(x - s * 1.8, y - s * 1.4); ctx.lineTo(x - s * 0.3, y - s * 0.7); ctx.moveTo(x + s * 1.8, y - s * 1.4); ctx.lineTo(x + s * 0.3, y - s * 0.7); ctx.stroke(); } }
+function drawEnemy(e) {
+  const d = e.def, x = e.x, y = e.y, t = e.anim, r = d.r;
+  const ghost = e.cloaked && e.revealed <= 0;
+  if (ghost) ctx.globalAlpha = 0.28;
+  if (!d.fly) { ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.beginPath(); ctx.ellipse(x, y + r * 0.8, r, r * 0.3, 0, 0, TAU); ctx.fill(); }
+  if (d.fire && !ghost) glow(x, y, r * 2.6, d.boss ? '#ff4a12' : '#ff7a1a', e.frozen > 0 ? 0.15 : 0.45);
+  const ty = e.type;
+  if (ty === 'scorch') { flameShape(x, y, r, t, '#fff3a0', '#ff9a1a', '#e8301a'); eyes(x, y + 1, 2.2); }
+  else if (ty === 'bat') { const f = Math.sin(t * 18) * 0.7; const fy = y - 6; ctx.fillStyle = '#ff6a1a'; for (const s of [-1, 1]) { ctx.beginPath(); ctx.moveTo(x, fy); ctx.lineTo(x + s * 16, fy - 6 + f * 8); ctx.lineTo(x + s * 11, fy + 2); ctx.lineTo(x + s * 6, fy + 1 + f * 3); ctx.fill(); } ctx.fillStyle = '#ffd27a'; ctx.beginPath(); ctx.arc(x, fy, 6, 0, TAU); ctx.fill(); eyes(x, fy, 1.6); ctx.fillStyle = 'rgba(0,0,0,.2)'; ctx.beginPath(); ctx.ellipse(x, y + 10, 8, 3, 0, 0, TAU); ctx.fill(); }
+  else if (ty === 'golem') { ctx.fillStyle = '#3a2a26'; ctx.beginPath(); for (let k = 0; k < 9; k++) { const a = k / 9 * TAU, rr = r * (0.85 + ((k * 7) % 3) * 0.08); ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); } ctx.fill(); ctx.strokeStyle = '#ff7a1a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x - r * 0.6, y - r * 0.2); ctx.lineTo(x - r * 0.1, y + r * 0.1); ctx.lineTo(x + r * 0.3, y - r * 0.4); ctx.moveTo(x - r * 0.2, y + r * 0.6); ctx.lineTo(x + r * 0.2, y + r * 0.2); ctx.lineTo(x + r * 0.7, y + r * 0.4); ctx.stroke(); eyes(x, y - r * 0.25, 2.6, true, '#ffd23d'); }
+  else if (ty === 'tank') { ctx.save(); ctx.translate(x, y); ctx.rotate(e.ang); ctx.fillStyle = '#2a2a30'; ctx.fillRect(-r, -r * 0.85, r * 2, r * 0.4); ctx.fillRect(-r, r * 0.45, r * 2, r * 0.4); ctx.fillStyle = '#6a3a2a'; rrect(-r * 0.8, -r * 0.55, r * 1.6, r * 1.1, 4); ctx.fill(); ctx.fillStyle = '#ffb02a'; for (let k = 0; k < 3; k++) ctx.fillRect(-r * 0.4 + k * r * 0.3, -r * 0.3, r * 0.15, r * 0.6); ctx.fillStyle = '#4a4a50'; ctx.fillRect(-r * 0.2, -r * 0.2, r * 0.9, r * 0.4); ctx.restore(); flameShape(x - Math.cos(e.ang) * r * 0.5, y - Math.sin(e.ang) * r * 0.5 - 6, 4, t, '#fff3a0', '#ff9a1a', '#e8301a'); }
+  else if (ty === 'smoke') { ctx.fillStyle = 'rgba(140,125,160,0.08)'; ctx.beginPath(); ctx.arc(x, y, d.cloak, 0, TAU); ctx.fill(); for (let k = 0; k < 5; k++) { const a = k * 1.26 + t, rr = r * 0.5; ctx.fillStyle = 'rgba(150,140,170,0.75)'; ctx.beginPath(); ctx.arc(x + Math.cos(a) * rr, y + Math.sin(a) * rr * 0.7, r * 0.65, 0, TAU); ctx.fill(); } eyes(x, y, 2.2, false, '#ffe0a0'); }
+  else if (ty === 'cindermaw') { flameShape(x, y, r, t, '#fff3a0', '#ff6a1a', '#a01a0a'); ctx.fillStyle = '#2a0500'; ctx.beginPath(); ctx.ellipse(x, y + r * 0.25, r * 0.6, r * 0.3 + Math.sin(t * 4) * 3, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#fff'; for (let k = -2; k <= 2; k++) { ctx.beginPath(); ctx.moveTo(x + k * 6 - 3, y + r * 0.05); ctx.lineTo(x + k * 6, y + r * 0.25); ctx.lineTo(x + k * 6 + 3, y + r * 0.05); ctx.fill(); } eyes(x, y - r * 0.35, 4); }
+  else if (ty === 'wyrm') { for (let k = 6; k >= 1; k--) { const p = posAt(e.path, e.d - k * 15); const rr = r * (1 - k * 0.09); ctx.fillStyle = k & 1 ? '#a01a1a' : '#d8301a'; ctx.beginPath(); ctx.arc(p.x, p.y, rr, 0, TAU); ctx.fill(); ctx.fillStyle = '#ffb02a'; ctx.beginPath(); ctx.arc(p.x, p.y, rr * 0.35, 0, TAU); ctx.fill(); } ctx.fillStyle = '#c8201a'; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill(); ctx.fillStyle = '#ffd23d'; ctx.save(); ctx.translate(x, y); ctx.rotate(e.ang); ctx.beginPath(); ctx.moveTo(-r * 0.3, -r * 0.8); ctx.lineTo(-r * 1.1, -r * 1.2); ctx.lineTo(-r * 0.6, -r * 0.5); ctx.moveTo(-r * 0.3, r * 0.8); ctx.lineTo(-r * 1.1, r * 1.2); ctx.lineTo(-r * 0.6, r * 0.5); ctx.fill(); ctx.restore(); eyes(x + Math.cos(e.ang) * 6, y + Math.sin(e.ang) * 6 - 4, 3.5, true, '#fff3a0'); }
+  else if (ty === 'colossus') { ctx.fillStyle = '#2e2420'; rrect(x - r, y - r * 0.8, r * 2, r * 1.8, 10); ctx.fill(); ctx.strokeStyle = '#ff6a1a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x - r * 0.7, y); ctx.lineTo(x, y + r * 0.3); ctx.lineTo(x + r * 0.6, y - r * 0.2); ctx.moveTo(x - r * 0.2, y + r * 0.8); ctx.lineTo(x + r * 0.1, y + r * 0.4); ctx.stroke(); ctx.fillStyle = '#3a2e28'; ctx.beginPath(); ctx.arc(x - r * 1.1, y + Math.sin(t * 3) * 4, r * 0.4, 0, TAU); ctx.arc(x + r * 1.1, y - Math.sin(t * 3) * 4, r * 0.4, 0, TAU); ctx.fill(); for (let k = -2; k <= 2; k++) flameShape(x + k * 10, y - r * 0.85, 6, t + k, '#fff3a0', '#ff9a1a', '#e8301a'); eyes(x, y - r * 0.3, 4.5, true, '#ffd23d'); }
+  else if (ty === 'baron') {
+    ctx.save(); ctx.translate(x, y); ctx.scale(1.35, 1.35); ctx.translate(-x, -y);
+    // original design: volcanic horned helm, glowing visor, molten breastplate, ember cape, scepter
+    const sw = Math.sin(t * 2) * 0.1; ctx.fillStyle = '#5a0a0a'; ctx.beginPath(); ctx.moveTo(x - r * 0.9, y - r * 0.3); ctx.lineTo(x - r * 1.3 - sw * 20, y + r * 1.1); ctx.lineTo(x + r * 1.3 + sw * 20, y + r * 1.1); ctx.lineTo(x + r * 0.9, y - r * 0.3); ctx.fill();
+    ctx.fillStyle = '#1e1416'; rrect(x - r * 0.75, y - r * 0.4, r * 1.5, r * 1.3, 8); ctx.fill(); const bg = ctx.createLinearGradient(x, y - r * 0.3, x, y + r * 0.8); bg.addColorStop(0, '#ffb02a'); bg.addColorStop(1, '#a01a0a'); ctx.fillStyle = bg; ctx.beginPath(); ctx.moveTo(x - r * 0.5, y - r * 0.3); ctx.lineTo(x + r * 0.5, y - r * 0.3); ctx.lineTo(x, y + r * 0.7); ctx.fill();
+    ctx.fillStyle = '#2a1e20'; ctx.beginPath(); ctx.arc(x, y - r * 0.75, r * 0.5, 0, TAU); ctx.fill(); ctx.fillStyle = '#3a2a2a'; ctx.beginPath(); ctx.moveTo(x - r * 0.4, y - r * 0.95); ctx.quadraticCurveTo(x - r * 1.0, y - r * 1.2, x - r * 0.9, y - r * 1.7); ctx.quadraticCurveTo(x - r * 0.6, y - r * 1.2, x - r * 0.2, y - r * 1.1); ctx.moveTo(x + r * 0.4, y - r * 0.95); ctx.quadraticCurveTo(x + r * 1.0, y - r * 1.2, x + r * 0.9, y - r * 1.7); ctx.quadraticCurveTo(x + r * 0.6, y - r * 1.2, x + r * 0.2, y - r * 1.1); ctx.fill();
+    ctx.fillStyle = '#ffdd3a'; ctx.fillRect(x - r * 0.35, y - r * 0.82, r * 0.7, r * 0.14); glow(x, y - r * 0.75, r * 0.7, '#ffd23d', 0.6);
+    flameShape(x, y - r * 1.3, 5, t, '#fff3a0', '#ff6a1a', '#c01a0a');
+    ctx.strokeStyle = '#7a5a3a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x + r * 0.9, y + r * 0.8); ctx.lineTo(x + r * 1.1, y - r * 0.9); ctx.stroke(); ctx.fillStyle = '#ff4a12'; ctx.beginPath(); ctx.arc(x + r * 1.1, y - r * 1.0, 5, 0, TAU); ctx.fill(); glow(x + r * 1.1, y - r * 1.0, 14, '#ff7a1a', 0.8);
+    ctx.restore();
+  }
+  if (e.flash > 0) { ctx.globalCompositeOperation = 'lighter'; glow(x, y, r * 1.4, '#ffffff', 0.5); ctx.globalCompositeOperation = 'source-over'; }
+  // chill pips / frozen block
+  if (e.frozen > 0) { ctx.fillStyle = 'rgba(170,230,255,0.45)'; rrect(x - r - 4, y - r - 6, r * 2 + 8, r * 2 + 10, 5); ctx.fill(); ctx.strokeStyle = 'rgba(230,250,255,0.9)'; ctx.lineWidth = 1.5; ctx.stroke(); ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.beginPath(); ctx.moveTo(x - r, y - r); ctx.lineTo(x - r * 0.3, y - r * 0.3); ctx.stroke(); }
+  else if (e.chill > 0) { ctx.strokeStyle = 'rgba(127,232,255,' + (0.3 + e.chill * 0.12) + ')'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, r + 3, -Math.PI / 2, -Math.PI / 2 + TAU * e.chill / (d.boss ? 12 : CHILL_MAX)); ctx.stroke(); }
+  if (e.stun > 0) { for (let k = 0; k < 3; k++) { const a = G.t * 6 + k * 2.1; star(x + Math.cos(a) * r, y - r - 4 + Math.sin(a) * 3, 3, '#ffe066', 4); } }
+  if (!d.boss && e.hp < e.maxHp) { ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(x - r, y - r - 9, r * 2, 3); ctx.fillStyle = '#ff9a3a'; ctx.fillRect(x - r, y - r - 9, r * 2 * e.hp / e.maxHp, 3); }
+  ctx.globalAlpha = 1;
+}
+function drawReindeer(x, y, H, face, t, scale = 1, pcol, moving) {
+  const dir = Math.cos(face) >= 0 ? 1 : -1, bob = Math.sin(t * (moving ? 12 : 3)) * (moving ? 2 : 1);
+  ctx.save(); ctx.translate(x, y); ctx.scale(dir * scale, scale);
+  ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.beginPath(); ctx.ellipse(0, 15, 14, 4, 0, 0, TAU); ctx.fill();
+  glow(0, 0, 30, H.col, 0.3);
+  ctx.translate(0, bob - 4);
+  // legs
+  ctx.strokeStyle = '#5a3a26'; ctx.lineWidth = 2.5; const lg = moving ? Math.sin(t * 14) * 4 : 0;
+  ctx.beginPath(); ctx.moveTo(-7, 4); ctx.lineTo(-8 + lg, 14); ctx.moveTo(-3, 4); ctx.lineTo(-2 - lg, 14); ctx.moveTo(5, 4); ctx.lineTo(4 - lg, 14); ctx.moveTo(8, 4); ctx.lineTo(9 + lg, 14); ctx.stroke();
+  // body
+  ctx.fillStyle = '#9a6a44'; ctx.beginPath(); ctx.ellipse(0, 0, 12, 7, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#f0e2cc'; ctx.beginPath(); ctx.ellipse(1, 3, 8, 3, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(-12, -2, 3, 0, TAU); ctx.fill();
+  // neck/head
+  ctx.fillStyle = '#9a6a44'; ctx.beginPath(); ctx.moveTo(7, -3); ctx.lineTo(12, -11); ctx.lineTo(16, -9); ctx.lineTo(11, 0); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(16, -11, 5.5, 4, 0.3, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#2a1a14'; ctx.beginPath(); ctx.arc(21, -9.5, 1.8, 0, TAU); ctx.fill();     // dark nose
+  ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(16.5, -12.5, 1.1, 0, TAU); ctx.fill();
+  // neon antlers in hero color
+  ctx.strokeStyle = H.col; ctx.lineWidth = 2; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(14, -14); ctx.lineTo(11, -22); ctx.lineTo(7, -25); ctx.moveTo(12, -19); ctx.lineTo(15, -24); ctx.moveTo(16, -14); ctx.lineTo(18, -22); ctx.lineTo(22, -25); ctx.moveTo(18, -19); ctx.lineTo(16, -24); ctx.stroke();
+  // collar + bell in player color
+  ctx.strokeStyle = pcol || H.col; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(9, -6); ctx.lineTo(13, -3); ctx.stroke(); ctx.fillStyle = '#ffd23d'; ctx.beginPath(); ctx.arc(11.5, -2, 1.8, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function drawHero(p) {
+  const H = HEROES[p.hero];
+  if (p.down > 0) { ctx.globalAlpha = 0.5; txt(H.name + ' ' + Math.ceil(p.down), G.M.goal.x, G.M.goal.y - 70 - p.slot * 14, 11, H.col, 'center'); ctx.globalAlpha = 1; return; }
+  const tc = tileAt(p.x, p.y);
+  if (inGrid(tc.c, tc.r) && !p.menu) { ctx.strokeStyle = PCOL[p.slot]; ctx.lineWidth = 2; ctx.globalAlpha = 0.55 + Math.sin(G.t * 6) * 0.2; ctx.setLineDash([6, 4]); ctx.strokeRect(tc.c * TS + 2, MY + tc.r * TS + 2, TS - 4, TS - 4); ctx.setLineDash([]); ctx.globalAlpha = 1; }
+  if (p.hurtT > 0) ctx.globalAlpha = 0.6;
+  drawReindeer(p.x, p.y, H, p.face, p.anim, 1, PCOL[p.slot], !!(p.dash || p.moving));
+  ctx.globalAlpha = 1;
+  txt('P' + (p.slot + 1), p.x, p.y - 34, 10, PCOL[p.slot], 'center', 4);
+  if (p.hp < p.maxHp) { ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(p.x - 14, p.y + 18, 28, 3); ctx.fillStyle = '#7dffb0'; ctx.fillRect(p.x - 14, p.y + 18, 28 * p.hp / p.maxHp, 3); }
+}
+function drawSleigh(x, y, dir, t) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(dir, 1);
+  glow(0, 0, 70, '#ff3a3a', 0.35);
+  // two lead reindeer silhouettes
+  for (let k = 0; k < 2; k++) drawReindeer(48 + k * 30, -8 + Math.sin(t * 10 + k) * 3, HEROES[k * 2], 0, t + k, 0.8, '#ffd23d', true);
+  ctx.strokeStyle = '#c8a070'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(20, -2); ctx.lineTo(48, -10); ctx.stroke();
+  ctx.fillStyle = '#c8101e'; ctx.beginPath(); ctx.moveTo(-30, -14); ctx.lineTo(18, -14); ctx.quadraticCurveTo(26, -14, 22, 4); ctx.lineTo(-26, 4); ctx.quadraticCurveTo(-36, -2, -30, -14); ctx.fill();
+  ctx.strokeStyle = '#ffd23d'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(-32, 10); ctx.lineTo(24, 10); ctx.quadraticCurveTo(32, 10, 30, 2); ctx.stroke();
+  ctx.fillStyle = '#7a4a22'; ctx.beginPath(); ctx.arc(-20, -20, 11, 0, TAU); ctx.fill();         // gift sack
+  ctx.fillStyle = '#3dff8b'; ctx.fillRect(-28, -34, 9, 9); ctx.fillStyle = '#ffd23d'; ctx.fillRect(-18, -36, 8, 8);
+  ctx.fillStyle = '#c8101e'; ctx.beginPath(); ctx.arc(2, -20, 8, 0, TAU); ctx.fill();            // Santa
+  ctx.fillStyle = '#ffd9b8'; ctx.beginPath(); ctx.arc(4, -31, 5, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(5, -27, 5, 0, Math.PI); ctx.fill();
+  ctx.fillStyle = '#c8101e'; ctx.beginPath(); ctx.moveTo(-1, -34); ctx.lineTo(9, -34); ctx.lineTo(-4, -44); ctx.fill(); ctx.fillStyle = '#fff'; ctx.fillRect(-2, -36, 12, 3); ctx.beginPath(); ctx.arc(-4, -44, 2.5, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function drawProj(pr) {
+  if (pr.kind === 'snow') { glow(pr.x, pr.y, 10 + pr.big * 2, '#bff4ff', 0.7); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(pr.x, pr.y, 3.5 + pr.big, 0, TAU); ctx.fill(); }
+  else if (pr.kind === 'bolt') { glow(pr.x, pr.y, 10, pr.col.length === 7 ? pr.col : '#ffffff', 0.8); ctx.fillStyle = '#fff'; ctx.fillRect(pr.x - 2, pr.y - 2, 4, 4); }
+  else if (pr.kind === 'icicle') { ctx.save(); ctx.translate(pr.x, pr.y); ctx.rotate(pr.ang); glow(0, 0, 14, '#a8f0ff', 0.6); ctx.fillStyle = '#e8fbff'; ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(-10, -3); ctx.lineTo(-10, 3); ctx.fill(); ctx.restore(); }
+  else if (pr.kind === 'mortar') { glow(pr.x, pr.y, 14, '#ff5a7a', 0.6); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(pr.x, pr.y, 5, 0, TAU); ctx.fill(); ctx.strokeStyle = '#ff2a4a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(pr.x, pr.y, 3.5, G.t * 10, G.t * 10 + 2.5); ctx.stroke(); ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.beginPath(); ctx.ellipse(lerp(pr.x0, pr.tx, pr.k || 0), lerp(pr.y0, pr.ty, pr.k || 0), 5, 2, 0, 0, TAU); ctx.fill(); }
+  else if (pr.kind === 'fireball') { glow(pr.x, pr.y, 18, '#ff6a1a', 0.9); ctx.fillStyle = '#fff3a0'; ctx.beginPath(); ctx.arc(pr.x, pr.y, 4.5, 0, TAU); ctx.fill(); }
+  else if (pr.kind === 'bomb') { ctx.fillStyle = ['#ff4a5a', '#3dff8b', '#ffd23d'][pr.x * 7 % 3 | 0]; ctx.fillRect(pr.x - 5, pr.y - 5, 10, 10); ctx.fillStyle = '#fff'; ctx.fillRect(pr.x - 1, pr.y - 5, 2, 10); ctx.fillRect(pr.x - 5, pr.y - 1, 10, 2); }
+}
+function drawEffects() {
+  for (const f of G.effects) {
+    if (f.kind === 'ring') { const k = 1 - f.t / f.max; ctx.strokeStyle = f.col; ctx.globalAlpha = 1 - k; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(f.x, f.y, f.r * (0.3 + 0.7 * k), 0, TAU); ctx.stroke(); ctx.globalAlpha = 1; }
+    else if (f.kind === 'bolt') { ctx.strokeStyle = '#efe0ff'; ctx.lineWidth = 3; ctx.shadowColor = '#c28bff'; ctx.shadowBlur = 14; ctx.globalAlpha = f.t / 0.35; ctx.beginPath(); let x = f.x + 30, y = MY; ctx.moveTo(x, y); let s = f.seed; while (y < f.y) { y += 18; s = (s * 9301 + 49297) % 233280; x += (s / 233280 - 0.5) * 30; x = lerp(x, f.x, (y - MY) / (f.y - MY + 1) * 0.5); ctx.lineTo(Math.min(y, f.y) === f.y ? f.x : x, Math.min(y, f.y)); } ctx.stroke(); ctx.shadowBlur = 0; ctx.globalAlpha = 1; glow(f.x, f.y, 40, '#c28bff', f.t * 2); }
+    else if (f.kind === 'cyclone') { ctx.globalAlpha = Math.min(1, f.t) * 0.5; for (let k = 0; k < 3; k++) { ctx.strokeStyle = '#e8f8ff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(f.x, f.y, f.r * (0.4 + k * 0.3), G.t * (5 + k) + k, G.t * (5 + k) + k + 3.5); ctx.stroke(); } ctx.globalAlpha = 1; glow(f.x, f.y, f.r, '#bff4ff', 0.25); }
+  }
+}
+function drawParts() {
+  ctx.globalCompositeOperation = 'lighter';
+  for (const q of G.parts) {
+    const a = clamp(q.life / q.max, 0, 1);
+    if (q.kind === 'glow') glow(q.x, q.y, q.size * 2.5, q.col, a);
+    else if (q.kind === 'snow') { ctx.globalAlpha = a; ctx.fillStyle = q.col; ctx.fillRect(q.x - 1, q.y - 1, q.size, q.size); }
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  for (const q of G.parts) {
+    const a = clamp(q.life / q.max, 0, 1);
+    if (q.kind === 'steam') { ctx.globalAlpha = a * 0.35; ctx.fillStyle = q.col; ctx.beginPath(); ctx.arc(q.x, q.y, q.size, 0, TAU); ctx.fill(); }
+    else if (q.kind === 'shard') { ctx.globalAlpha = a; ctx.fillStyle = q.col; ctx.save(); ctx.translate(q.x, q.y); ctx.rotate(q.rot); ctx.beginPath(); ctx.moveTo(0, -q.size); ctx.lineTo(q.size * 0.5, q.size * 0.6); ctx.lineTo(-q.size * 0.5, q.size * 0.6); ctx.fill(); ctx.restore(); }
+    else if (q.kind === 'cane') { ctx.globalAlpha = a; ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(q.x, q.y + 8); ctx.lineTo(q.x, q.y); ctx.arc(q.x + 3, q.y, 3, Math.PI, 0); ctx.stroke(); ctx.strokeStyle = '#ff2a4a'; ctx.setLineDash([2, 2]); ctx.stroke(); ctx.setLineDash([]); }
+  }
+  ctx.globalAlpha = 1;
+}
+function drawCrate(c) {
+  const y = c.y - (c.drop > 0 ? c.drop * 120 : 0) + Math.sin(G.t * 4 + c.id) * 2, x = c.x; const P = POWERUPS.find(p => p.id === c.pu);
+  if (c.t < 4 && Math.floor(c.t * 6) % 2) return;
+  glow(x, y, 26, P.col, 0.5);
+  if (c.drop > 0) { ctx.strokeStyle = '#ddd'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x - 10, y - 4); ctx.lineTo(x - 12, y - 22); ctx.moveTo(x + 10, y - 4); ctx.lineTo(x + 12, y - 22); ctx.stroke(); ctx.fillStyle = '#ff4a5a'; ctx.beginPath(); ctx.arc(x, y - 24, 14, Math.PI, 0); ctx.fill(); }
+  ctx.fillStyle = '#e8202e'; ctx.fillRect(x - 10, y - 8, 20, 18); ctx.fillStyle = '#ffd23d'; ctx.fillRect(x - 2, y - 8, 4, 18); ctx.fillRect(x - 10, y - 1, 20, 4);
+  ctx.strokeStyle = '#ffd23d'; ctx.lineWidth = 2; ctx.beginPath(); ctx.ellipse(x - 4, y - 11, 4, 3, -0.5, 0, TAU); ctx.ellipse(x + 4, y - 11, 4, 3, 0.5, 0, TAU); ctx.stroke();
+}
+function drawNight() {
+  const a = G.nightAmt; if (a <= 0.01) return;
+  ctx.fillStyle = 'rgba(4,8,30,' + (a * 0.32).toFixed(3) + ')'; ctx.fillRect(0, MY, W, ROWS * TS);
+  ctx.globalCompositeOperation = 'lighter';
+  for (let b = 0; b < 3; b++) {
+    const col = ['rgba(61,255,158,', 'rgba(61,200,255,', 'rgba(190,100,255,'][b];
+    ctx.beginPath(); ctx.moveTo(0, MY);
+    for (let x = 0; x <= W; x += 24) ctx.lineTo(x, MY + 40 + b * 26 + Math.sin(x * 0.008 + G.t * (0.5 + b * 0.2) + b * 2) * 22 + Math.sin(x * 0.021 + G.t) * 8);
+    ctx.lineTo(W, MY); ctx.closePath();
+    const gr = ctx.createLinearGradient(0, MY, 0, MY + 120 + b * 26); gr.addColorStop(0, col + '0)'); gr.addColorStop(0.7, col + (0.16 * a).toFixed(3) + ')'); gr.addColorStop(1, col + '0)'); ctx.fillStyle = gr; ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+// ---- HUD ----
+const UI = { rects: [] };
+function button(id, x, y, w, h, label, col, sub, prog, disabled, size = 12) {
+  ctx.fillStyle = disabled ? 'rgba(20,30,50,.85)' : 'rgba(10,25,50,.9)'; rrect(x, y, w, h, 6); ctx.fill();
+  if (prog != null && prog < 1) { ctx.fillStyle = col + '40'; ctx.fillRect(x + 2, y + h - 5, (w - 4) * prog, 3); }
+  ctx.strokeStyle = disabled ? '#445' : col; ctx.lineWidth = 1.5; rrect(x, y, w, h, 6); ctx.stroke();
+  txt(label, x + w / 2, y + (sub ? h * 0.36 : h / 2), size, disabled ? '#778' : col, 'center');
+  if (sub) txt(sub, x + w / 2, y + h * 0.72, 9, disabled ? '#667' : '#bcd', 'center', 0, '600');
+  UI.rects.push({ id, x, y, w, h });
+}
+function drawHUD() {
+  const M = MAPS[G.mi];
+  ctx.fillStyle = 'rgba(3,8,20,.92)'; ctx.fillRect(0, 0, W, MY); ctx.fillRect(0, MY + ROWS * TS, W, H - MY - ROWS * TS);
+  ctx.strokeStyle = M.acc + '80'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, MY - 0.5); ctx.lineTo(W, MY - 0.5); ctx.moveTo(0, MY + ROWS * TS + 0.5); ctx.lineTo(W, MY + ROWS * TS + 0.5); ctx.stroke();
+  txt(M.name, 10, 13, 12, M.acc, 'left', 6); txt(DIFFS[G.diffIdx].name, 10, 29, 10, DIFFS[G.diffIdx].col, 'left');
+  const night = G.nightAmt > 0.5;
+  txt('WAVE ' + Math.max(G.wave, 0) + '/' + M.waves, 250, 13, 14, '#fff', 'center'); txt(G.phase === 'build' ? 'NEXT IN ' + Math.ceil(G.buildT) + 's' : (night ? 'NIGHT' : 'DAY') + (G.heavySnow ? ' + SNOW' : ''), 250, 29, 10, night ? '#9fd8ff' : '#ffe066', 'center');
+  if (night) { ctx.fillStyle = '#d8ecff'; ctx.beginPath(); ctx.arc(306, 20, 7, 0, TAU); ctx.fill(); ctx.fillStyle = 'rgba(3,8,20,1)'; ctx.beginPath(); ctx.arc(309, 18, 6, 0, TAU); ctx.fill(); } else { ctx.fillStyle = '#ffe066'; ctx.beginPath(); ctx.arc(306, 20, 6, 0, TAU); ctx.fill(); }
+  // candy cane icon + bank
+  ctx.lineWidth = 3; ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.moveTo(340, 30); ctx.lineTo(340, 14); ctx.arc(345, 14, 5, Math.PI, 0); ctx.stroke(); ctx.strokeStyle = '#ff2a4a'; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+  txt(String(G.candy), 358, 20, 18, G.buffs.overtime > 0 ? '#7dff7d' : '#ff9ab0', 'left', 4);
+  txt('CHEER', 450, 12, 9, '#9ab', 'left'); txt(String(Math.max(0, G.lives)), 450, 28, 16, G.lives > G.maxLives * 0.3 ? '#7dffb0' : '#ff4a4a', 'left');
+  txt('SCORE', 520, 12, 9, '#9ab', 'left'); txt(String(G.score), 520, 28, 16, '#fff', 'left');
+  txt('HI', 640, 12, 9, '#9ab', 'left'); txt(String(Math.max(G.score, SAVE.best['m' + G.mi] || 0)), 640, 28, 14, '#ffd23d', 'left');
+  // naughty list combo meter
+  const mult = comboMult(); txt('NAUGHTY LIST', 735, 11, 9, '#ff4a6e', 'left');
+  ctx.fillStyle = 'rgba(255,255,255,.1)'; ctx.fillRect(735, 20, 120, 8); ctx.fillStyle = '#ff4a6e'; ctx.fillRect(735, 20, 120 * ((G.combo % 8) / 8), 8); ctx.fillStyle = '#ffd23d'; ctx.fillRect(735, 20, 120 * clamp(G.comboT / 2.6, 0, 1), 2);
+  txt('x' + mult + (G.combo ? '  ' + G.combo : ''), 862, 24, 13, mult > 1 ? '#ffd23d' : '#889', 'left');
+  button('mute', 924, 6, 30, 28, SFX.muted ? 'M x' : 'M', '#9ab');
+  // bottom bar
+  const by = MY + ROWS * TS + 4, bh = H - by - 4;
+  button('sleigh', 6, by, 132, bh, 'SLEIGH RUN', '#ff4a4a', G.santa.sleigh > 0 ? Math.ceil(G.santa.sleigh) + 's  [SHIFT/C]' : 'READY  [SHIFT/C]', 1 - G.santa.sleigh / SANTA_CD.sleigh, G.santa.sleigh > 0 || !!G.sleighRun);
+  button('blizzard', 144, by, 132, bh, 'JOLLY BLIZZARD', '#bff4ff', G.santa.blizzard > 0 ? Math.ceil(G.santa.blizzard) + 's  [X]' : 'READY  [X]', 1 - G.santa.blizzard / SANTA_CD.blizzard, G.santa.blizzard > 0);
+  for (let i = 0; i < 4; i++) {
+    const p = G.players[i], x = 284 + i * 124;
+    ctx.fillStyle = 'rgba(10,20,40,.85)'; rrect(x, by, 118, bh, 6); ctx.fill(); ctx.strokeStyle = PCOL[i] + (p ? 'ff' : '40'); ctx.lineWidth = 1.5; ctx.stroke();
+    if (!p) { txt('P' + (i + 1) + (i === 1 ? ' Q/E JOINS' : ' START JOINS'), x + 59, by + bh / 2, 10, '#556', 'center'); continue; }
+    const Hh = HEROES[p.hero]; txt('P' + (i + 1) + ' ' + Hh.name, x + 6, by + 10, 10, Hh.col, 'left');
+    ctx.fillStyle = 'rgba(255,255,255,.1)'; ctx.fillRect(x + 6, by + 19, 106, 4); ctx.fillStyle = p.down > 0 ? '#ff4a4a' : '#7dffb0'; ctx.fillRect(x + 6, by + 19, 106 * (p.down > 0 ? 1 - p.down / 6 : p.hp / p.maxHp), 4);
+    const ready = p.cd <= 0 && p.down <= 0; txt(ready ? Hh.special + ' READY' : p.down > 0 ? 'RESTING ' + Math.ceil(p.down) : Hh.special + ' ' + Math.ceil(p.cd), x + 6, by + 27, 8, ready ? '#ffe066' : '#889', 'left', 0, '600');
+    if (p.slot === 0 && p.pad != null) txt('PAD', x + 108, by + 10, 8, '#7dffb0', 'right', 0, '700');
+  }
+  button('next', 784, by, 110, bh, G.phase === 'build' ? 'NEXT WAVE' : 'WAVE ' + G.wave, '#7dffb0', G.phase === 'build' ? '[N]  +' + Math.floor(G.buildT) * 2 + ' EARLY' : (G.spawnQ.length ? G.spawnQ.length + ' INCOMING' : G.enemies.length + ' LEFT'), null, G.phase !== 'build');
+  button('pause', 900, by, 54, bh, 'II', '#fff', 'P/ESC');
+  // boss bar
+  const b = G.bossRef; if (b && !b.dead) { const bw = 420, bx = W / 2 - bw / 2, y = MY + 8; ctx.fillStyle = 'rgba(0,0,0,.7)'; ctx.fillRect(bx - 2, y - 2, bw + 4, 16); const gr = ctx.createLinearGradient(bx, 0, bx + bw, 0); gr.addColorStop(0, '#ff2a1a'); gr.addColorStop(1, '#ffb02a'); ctx.fillStyle = gr; ctx.fillRect(bx, y, bw * b.hp / b.maxHp, 12); txt(b.def.name, W / 2, y + 6, 10, '#fff', 'center'); }
+  if (G.buffs.overcharge > 0) txt('FROST OVERCHARGE ' + Math.ceil(G.buffs.overcharge), W - 10, MY + 14, 11, '#5fe3ff', 'right', 6);
+  if (G.buffs.overtime > 0) txt('ELF OVERTIME: HALF PRICE ' + Math.ceil(G.buffs.overtime), W - 10, MY + 30, 11, '#7dff7d', 'right', 6);
+}
+function drawMenu(m, col) {
+  const n = m.opts.length, bw = 82, bh = 58, gap = 4, tw = n * bw + (n - 1) * gap;
+  const tc = tileCenter(m.c, m.r);
+  let x = clamp(tc.x - tw / 2, 4, W - tw - 4), y = tc.y - 30 - bh; if (y < MY + 2) y = tc.y + 26;
+  ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(m.c * TS + 1, MY + m.r * TS + 1, TS - 2, TS - 2);
+  const t = towerAt(m.c, m.r); const hov = m.opts[m.sel];
+  const showType = t ? t.type : hov && hov.tower; if (showType && TOWERS[showType].range) { const R = TOWERS[showType].range[t ? Math.min(2, t.tier + (hov && hov.id === 'up' ? 1 : 0)) : 0]; ctx.strokeStyle = 'rgba(160,230,255,.5)'; ctx.setLineDash([5, 5]); ctx.beginPath(); ctx.arc(tc.x, tc.y, R, 0, TAU); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = 'rgba(160,230,255,.06)'; ctx.fill(); }
+  m.rects = [];
+  m.opts.forEach((o, i) => {
+    const bx = x + i * (bw + gap), afford = o.cost <= G.candy && !o.full, sel = i === m.sel;
+    ctx.fillStyle = sel ? 'rgba(30,60,100,.97)' : 'rgba(8,18,36,.95)'; rrect(bx, y, bw, bh, 6); ctx.fill();
+    ctx.strokeStyle = sel ? col : o.col + '90'; ctx.lineWidth = sel ? 2.5 : 1; ctx.stroke();
+    if (o.tower) { ctx.save(); ctx.translate(bx + 16, y + 18); ctx.scale(0.5, 0.5); const fake = { type: o.tower, tier: 0, x: 0, y: 0, ang: -0.5, spin: G.t * 5, recoil: 0, built: 1, frost: 100, hp: 1, maxHp: 1, tinsel: false, id: 0, power: 1 }; drawTowerIcon(fake); ctx.restore(); }
+    txt(o.label, bx + (o.tower ? 50 : bw / 2), y + 14, 11, afford ? o.col : '#667', 'center');
+    txt(o.sub.length > 14 ? o.sub.slice(0, 14) : o.sub, bx + bw / 2, y + 33, 8, '#9ab', 'center', 0, '600');
+    if (o.cost) txt(o.cost + ' CANDY', bx + bw / 2, y + 48, 10, afford ? '#ff9ab0' : '#a44', 'center');
+    m.rects.push({ x: bx, y, w: bw, h: bh, i });
+  });
+}
+function drawTowerIcon(t) { const T = TOWERS[t.type]; ctx.fillStyle = T.col; ctx.globalAlpha = 0.9; ctx.beginPath(); ctx.arc(0, 0, 16, 0, TAU); ctx.fill(); ctx.globalAlpha = 1; ctx.fillStyle = '#0e2238'; ctx.beginPath(); ctx.arc(0, 0, 11, 0, TAU); ctx.fill(); txt(T.short[0], 0, 1, 14, T.col, 'center'); }
+// ---------------- screens ----------------
+function newLobby() { return [{ joined: true, src: 'kb0', hero: 0 }, { joined: false, src: 'kb1', hero: 1 }, { joined: false, src: null, hero: 2 }, { joined: false, src: null, hero: 3 }]; }
+function titleArt() {
+  const t = G.titleT;
+  const bg = ctx.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#040a1c'); bg.addColorStop(1, '#0a1530'); ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  G.nightAmt = 1; const sv = G.t; G.t = t; ctx.save(); ctx.translate(0, -MY + 10); drawNight(); ctx.restore(); G.t = sv;
+  // left: ice, right: fire
+  glow(200, 420, 260, '#3dd8ff', 0.18); glow(760, 420, 260, '#ff5a12', 0.2);
+  ctx.fillStyle = '#e8f4ff'; ctx.beginPath(); ctx.moveTo(0, H); for (let x = 0; x <= W / 2; x += 20) ctx.lineTo(x, 600 + Math.sin(x * 0.02) * 14); ctx.lineTo(W / 2, H); ctx.fill();
+  ctx.fillStyle = '#3a1410'; ctx.beginPath(); ctx.moveTo(W / 2, H); for (let x = W / 2; x <= W; x += 20) ctx.lineTo(x, 600 + Math.sin(x * 0.03) * 10); ctx.lineTo(W, H); ctx.fill();
+  ctx.fillStyle = '#ff6a1a'; for (let x = W / 2; x < W; x += 60) { ctx.globalAlpha = 0.5 + Math.sin(t * 3 + x) * 0.3; ctx.fillRect(x + 10, 610 + Math.sin(x) * 6, 30, 3); } ctx.globalAlpha = 1;
+  // logo
+  ctx.font = '900 92px ' + FONT; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const lg = ctx.createLinearGradient(240, 0, 720, 0); lg.addColorStop(0, '#bff4ff'); lg.addColorStop(0.45, '#3dd8ff'); lg.addColorStop(0.55, '#ff9a2a'); lg.addColorStop(1, '#ff3a1a');
+  ctx.shadowColor = '#3dd8ff'; ctx.shadowBlur = 30; ctx.fillStyle = lg; ctx.fillText('FROSTFIRE', W / 2, 110); ctx.shadowColor = '#ff5a12'; ctx.shadowBlur = 20; ctx.fillText('FROSTFIRE', W / 2, 110); ctx.shadowBlur = 0;
+  txt('SIEGE OF THE NORTH POLE', W / 2, 172, 26, '#ffffff', 'center', 12);
+  txt('ELVES  ·  REINDEER  ·  SANTA  ·  COCOA   vs   BLAZE BARON & THE SCORCHLINGS', W / 2, 206, 13, '#9fd8ff', 'center');
+  for (let i = 0; i < 4; i++) drawReindeer(110 + i * 80, 560 + Math.sin(t * 2 + i) * 6, HEROES[i], 0, t + i, 1.6, PCOL[i], true);
+  // the baron and minions on the fire side
+  const fakeB = { def: ENEMIES.baron, x: 780, y: 520, anim: t, type: 'baron', frozen: 0, chill: 0, stun: 0, hp: 1, maxHp: 1, cloaked: false, revealed: 0, flash: 0, ang: 0 };
+  ctx.save(); ctx.translate(780, 520); ctx.scale(1.5, 1.5); ctx.translate(-780, -520); drawEnemy(fakeB); ctx.restore();
+  for (let i = 0; i < 4; i++) drawEnemy({ def: ENEMIES.scorch, x: 600 + i * 40 + Math.sin(t * 3 + i) * 5, y: 585, anim: t + i, type: 'scorch', frozen: 0, chill: 0, stun: 0, hp: 1, maxHp: 1, flash: 0, ang: 0 });
+  // the pole in the middle
+  ctx.save(); const sm = G.M; G.M = { goal: { x: W / 2, y: 560 } }; const L = G.lives, ML = G.maxLives; G.lives = 1; G.maxLives = 1; drawPole(); G.M = sm; G.lives = L; G.maxLives = ML; ctx.restore();
+  drawSnow(1 / 60, true, 1);
+}
+function drawTitle() {
+  titleArt();
+  const opts = ['PLAY', 'HOW TO PLAY']; UI.rects = [];
+  opts.forEach((o, i) => { const sel = G.sel === i; button('t' + i, W / 2 - 110, 262 + i * 58, 220, 46, o, sel ? '#ffe066' : '#9fd8ff', null, null, false, 18); if (sel) { ctx.strokeStyle = '#ffe066'; ctx.lineWidth = 3; rrect(W / 2 - 114, 258 + i * 58, 228, 54, 8); ctx.stroke(); } });
+  txt('1 - 4 PLAYERS CO-OP  ·  ARROWS/ENTER OR CLICK  ·  GAMEPADS: START', W / 2, 400, 12, '#bcd', 'center');
+  let best = 0; for (const k in SAVE.best) best = Math.max(best, SAVE.best[k]); txt('BEST SCORE ' + best + '   ·   MAPS UNLOCKED ' + SAVE.unlocked + '/8', W / 2, 424, 12, '#ffd23d', 'center');
+  txt('M MUTE' + (SFX.muted ? ' (MUTED)' : ''), W / 2, 448, 10, '#789', 'center');
+}
+function drawHelp() {
+  titleArt(); ctx.fillStyle = 'rgba(2,6,16,.9)'; rrect(40, 230, W - 80, 470, 12); ctx.fill(); ctx.strokeStyle = '#3dd8ff'; ctx.lineWidth = 2; ctx.stroke();
+  const L = [
+    ['#ffe066', 'DEFEND THE POLE: every Scorchling that reaches it costs CHEER. Lose all your cheer and Christmas melts.'],
+    ['#9fd8ff', 'BUILD: stand your reindeer on a tile and press BUILD (P1 ENTER, P2 Q, pad X), or click / tap any tile.'],
+    ['#9fd8ff', 'TOWERS: FROST CANNON chills · ICICLE pierces · SNOW-BLOWER pushes back · PEPPERMINT MORTAR splashes · COCOA heals'],
+    ['#ff9ab0', 'Click a tower for UPGRADE (3 tiers), TINSEL armor, SELL. Build SNOWMEN on the trail to block walkers (bats fly over).'],
+    ['#7fe8ff', 'CHILL: ice hits stack chill - 5 stacks FREEZES a foe solid. Kill a frozen foe to SHATTER it for +50% candy.'],
+    ['#ff8a4a', 'FIRE MELTS ICE: towers near fire lose frost and power. Lava leaves HOT GROUND. Park a reindeer nearby to refreeze.'],
+    ['#bfefff', 'Snowfall cools ground and heals. NIGHT waves bring the northern lights: ice hits harder and freezes faster.'],
+    ['#ff4a6e', 'NAUGHTY LIST: quick kills build a combo multiplier up to x5. Gift crates hold surprise power-ups - grab or click them.'],
+    ['#fff', 'P1  ARROWS move · SPACE special · ENTER build        P2  WASD move · E special · Q build'],
+    ['#fff', 'GAMEPAD in 1P drives PLAYER 1 (not a second player).  Extra pads: A joins in the lobby, START joins mid-game.'],
+    ['#ff6a6a', 'SANTA:  SHIFT or C = SLEIGH BOMBING RUN     X = JOLLY BLIZZARD     N = CALL NEXT WAVE EARLY (bonus candy)'],
+    ['#aab', 'P / ESC pause · M mute · right-click sends P1 reindeer · SPECIALS: COMET charge · BLITZEN lightning · AURORA refreeze · FLURRY cyclone'],
+  ];
+  L.forEach(([c, s], i) => txt(s, 64, 262 + i * 34, 12.5, c, 'left', 0, '600'));
+  txt('PRESS ANY KEY OR CLICK TO GO BACK', W / 2, 680, 12, '#ffe066', 'center');
+}
+function drawMapSel() {
+  const bg = ctx.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#040a1c'); bg.addColorStop(1, '#0a1530'); ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  txt('CHOOSE YOUR BATTLEFIELD', W / 2, 40, 30, '#bff4ff', 'center', 14);
+  UI.rects = [];
+  MAPS.forEach((M, i) => {
+    const cx = 30 + (i % 4) * 228, cy = 80 + Math.floor(i / 4) * 250, w = 216, h = 236, locked = i >= unlockedN(), sel = G.msRow < 2 && G.mapSel === i;
+    ctx.fillStyle = 'rgba(8,18,36,.95)'; rrect(cx, cy, w, h, 10); ctx.fill(); ctx.strokeStyle = sel ? '#ffe066' : M.acc + (locked ? '40' : 'a0'); ctx.lineWidth = sel ? 3 : 1.5; ctx.stroke();
+    // mini map
+    const C = compileMapCached(i); const s = 8, ox = cx + 12, oy = cy + 12;
+    ctx.fillStyle = M.ground; ctx.fillRect(ox, oy, COLS * s, ROWS * s);
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) { const v = C.grid[r * COLS + c]; if (v === 1) { ctx.fillStyle = locked ? '#556' : '#dbe9f6'; ctx.fillRect(ox + c * s, oy + r * s, s, s); } else if (v === 2) { ctx.fillStyle = M.acc + '60'; ctx.fillRect(ox + c * s, oy + r * s, s, s); } else if (v === 3) { ctx.fillStyle = '#1e5a8a'; ctx.fillRect(ox + c * s, oy + r * s, s, s); } else if (v === 4) { ctx.fillStyle = '#ff5a12'; ctx.fillRect(ox + c * s, oy + r * s, s, s); } }
+    ctx.fillStyle = '#ffd23d'; ctx.fillRect(ox + C.goal.c * s - 1, oy + C.goal.r * s - 1, s + 2, s + 2);
+    if (locked) { ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(ox, oy, COLS * s, ROWS * s); txt('LOCKED', cx + w / 2, oy + 64, 18, '#889', 'center'); }
+    txt((i + 1) + '. ' + M.name, cx + w / 2, cy + 156, 13, locked ? '#667' : M.acc, 'center', locked ? 0 : 6);
+    txt(M.sub, cx + w / 2, cy + 176, 9.5, '#9ab', 'center', 0, '600');
+    txt(M.waves + ' WAVES · ' + M.paths.length + (M.paths.length > 1 ? ' TRAILS' : ' TRAIL'), cx + w / 2, cy + 194, 10, '#bcd', 'center');
+    const st = SAVE.stars['m' + i] || 0; for (let k = 0; k < 3; k++) star(cx + w / 2 - 20 + k * 20, cy + 214, 7, k < st ? '#ffe066' : '#334');
+    txt('HI ' + (SAVE.best['m' + i] || 0), cx + w - 10, cy + 214, 10, '#ffd23d', 'right');
+    if (SAVE.ckpt && SAVE.ckpt.mi === i) txt('SAVED W' + (SAVE.ckpt.wave + 1), cx + 10, cy + 214, 9, '#7dffb0', 'left');
+    UI.rects.push({ id: 'map' + i, x: cx, y: cy, w, h });
+  });
+  txt('DIFFICULTY', W / 2, 600, 12, G.msRow === 2 ? '#ffe066' : '#9ab', 'center');
+  DIFFS.forEach((D, i) => { const x = W / 2 - 200 + i * 140; button('diff' + i, x, 614, 120, 40, D.name, D.col, D.lives + ' CHEER · ' + D.candy + ' CANDY'); if (G.diff === i) { ctx.strokeStyle = D.col; ctx.lineWidth = 3; rrect(x - 4, 610, 128, 48, 8); ctx.stroke(); } });
+  txt('ARROWS/WASD CHOOSE · DOWN FOR DIFFICULTY · ENTER START · ESC BACK · U ' + (SAVE.freePlay ? 'CAMPAIGN LOCKS' : 'FREE PLAY (UNLOCK ALL)'), W / 2, 690, 11, '#789', 'center');
+}
+function unlockedN() { return SAVE.freePlay ? MAPS.length : SAVE.unlocked; }
+const _mc = {}; function compileMapCached(i) { return _mc[i] || (_mc[i] = compileMap(i)); }
+function drawLobby() {
+  const bg = ctx.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#040a1c'); bg.addColorStop(1, '#0a1530'); ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  const M = MAPS[G.mapSel];
+  txt('ASSEMBLE THE TEAM', W / 2, 44, 30, '#bff4ff', 'center', 14);
+  txt(M.name + '  ·  ' + DIFFS[G.diff].name, W / 2, 80, 14, M.acc, 'center');
+  UI.rects = [];
+  G.lobby.forEach((L, i) => {
+    const x = 40 + i * 225, y = 110, w = 205, h = 380; const Hh = HEROES[L.hero];
+    ctx.fillStyle = 'rgba(8,18,36,.95)'; rrect(x, y, w, h, 12); ctx.fill(); ctx.strokeStyle = L.joined ? PCOL[i] : '#334'; ctx.lineWidth = L.joined ? 3 : 1.5; ctx.stroke();
+    txt('PLAYER ' + (i + 1), x + w / 2, y + 24, 16, PCOL[i], 'center', 6);
+    if (!L.joined) { txt(i === 1 ? 'PRESS Q OR E' : 'PRESS A TO JOIN', x + w / 2, y + 170, 14, '#889', 'center'); txt(i === 1 ? '(KEYBOARD WASD)' : '(GAMEPAD)', x + w / 2, y + 194, 11, '#667', 'center'); txt('OR CLICK TO JOIN', x + w / 2, y + 218, 10, '#556', 'center'); }
+    else {
+      drawReindeer(x + w / 2, y + 130, Hh, 0, G.titleT + i, 2.4, PCOL[i], true);
+      txt('◀  ' + Hh.name + '  ▶', x + w / 2, y + 230, 20, Hh.col, 'center', 8);
+      txt(Hh.special, x + w / 2, y + 262, 12, '#ffe066', 'center');
+      txt(Hh.sdesc, x + w / 2, y + 282, 9.5, '#bcd', 'center', 0, '600');
+      txt(L.src === 'kb0' ? 'ARROWS · SPACE · ENTER' : L.src === 'kb1' ? 'WASD · E · Q' : 'GAMEPAD ' + (+L.src.slice(3) + 1), x + w / 2, y + 330, 10, '#9ab', 'center');
+    }
+    UI.rects.push({ id: 'slot' + i, x, y, w, h });
+  });
+  const ck = SAVE.ckpt && SAVE.ckpt.mi === G.mapSel && SAVE.ckpt.diff === G.diff && SAVE.ckpt.wave > 0;
+  if (ck) button('ckpt', W / 2 - 170, 512, 340, 40, G.useCkpt ? 'CONTINUE FROM WAVE ' + (SAVE.ckpt.wave + 1) + '  [C]' : 'START FRESH FROM WAVE 1  [C]', G.useCkpt ? '#7dffb0' : '#ffd23d');
+  button('go', W / 2 - 120, 570, 240, 54, 'START!', '#ffe066', 'ENTER / SPACE / PAD START', null, false, 20);
+  txt('LEFT/RIGHT PICK REINDEER · ESC BACK · START OR ENTER BEGINS 1P (GAMEPAD PLAYS AS P1) · A JOINS AN EXTRA PLAYER', W / 2, 660, 11, '#789', 'center');
+}
+function drawWorld(fdt) {
+  if (!G.bgCache) G.bgCache = buildBg();
+  ctx.drawImage(G.bgCache, 0, 0);
+  drawHeat();
+  if (G.hover && G.state === 'play' && !G.pmenu && inGrid(G.hover.c, G.hover.r)) { ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1.5; ctx.strokeRect(G.hover.c * TS + 1, MY + G.hover.r * TS + 1, TS - 2, TS - 2); }
+  drawPole();
+  for (const s of G.snowmen) drawSnowman(s);
+  for (const t of G.towers) drawTower(t);
+  for (const c of G.crates) drawCrate(c);
+  for (const e of G.enemies) if (!e.def.fly) drawEnemy(e);
+  for (const p of G.players) if (p) drawHero(p);
+  for (const e of G.enemies) if (e.def.fly) drawEnemy(e);
+  for (const pr of G.projs) drawProj(pr);
+  drawEffects();
+  drawParts();
+  if (G.sleighRun) drawSleigh(G.sleighRun.x, G.sleighRun.y - 30, G.sleighRun.dir, G.t);
+  drawNight();
+  ctx.save(); ctx.beginPath(); ctx.rect(0, MY, W, ROWS * TS); ctx.clip(); drawSnow(fdt, G.heavySnow || G.blizzT > 0); ctx.restore();
+  if (G.blizzT > 0) { ctx.fillStyle = 'rgba(220,240,255,' + (Math.min(1, G.blizzT) * 0.25).toFixed(3) + ')'; ctx.fillRect(0, MY, W, ROWS * TS); ctx.strokeStyle = 'rgba(255,255,255,.4)'; ctx.lineWidth = 1; ctx.beginPath(); for (let i = 0; i < 40; i++) { const x = (i * 97 + G.t * 900) % (W + 100) - 50, y = MY + (i * 53) % (ROWS * TS); ctx.moveTo(x, y); ctx.lineTo(x + 40, y + 6); } ctx.stroke(); }
+  if (G.flash > 0) { ctx.fillStyle = 'rgba(255,255,255,' + Math.min(0.5, G.flash).toFixed(3) + ')'; ctx.fillRect(0, MY, W, ROWS * TS); }
+  for (const s of G.texts) { ctx.globalAlpha = clamp(s.t, 0, 1); txt(s.s, s.x, s.y, s.size, s.col, 'center', 4); } ctx.globalAlpha = 1;
+  if (G.banner && !G.paused) { const b = G.banner, a = clamp(Math.min(b.t, b.max - b.t) * 3, 0, 1); ctx.globalAlpha = a; ctx.fillStyle = 'rgba(0,0,0,.5)'; ctx.fillRect(0, 300, W, b.sub ? 76 : 56); txt(b.text, W / 2, 326, 30, b.col, 'center', 14); if (b.sub) txt(b.sub, W / 2, 358, 13, '#dde', 'center'); ctx.globalAlpha = 1; }
+  for (const p of G.players) if (p && p.menu) drawMenu(p.menu, PCOL[p.slot]);
+  if (G.pmenu) drawMenu(G.pmenu, '#ffffff');
+}
+function drawOverlay(title, col, lines) {
+  ctx.fillStyle = 'rgba(2,6,16,.78)'; ctx.fillRect(0, 0, W, H);
+  txt(title, W / 2, 210, 54, col, 'center', 24);
+  lines.forEach((l, i) => txt(l[0], W / 2, 290 + i * 34, l[2] || 18, l[1] || '#fff', 'center', 4));
+}
+let lastFrame = performance.now();
+function draw() {
+  const now = performance.now(); const fdt = G.paused ? 0 : Math.min(0.05, (now - lastFrame) / 1000); lastFrame = now;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  const sx = G.shake > 0 && !G.paused ? rand(-G.shake, G.shake) * 0.5 : 0, sy = G.shake > 0 && !G.paused ? rand(-G.shake, G.shake) * 0.5 : 0;
+  ctx.setTransform(scale, 0, 0, scale, offX + sx * scale, offY + sy * scale);
+  UI.rects = [];
+  if (G.state === 'title') drawTitle();
+  else if (G.state === 'help') drawHelp();
+  else if (G.state === 'mapsel') drawMapSel();
+  else if (G.state === 'lobby') drawLobby();
+  else {
+    drawWorld(fdt); drawHUD();
+    if (G.state === 'victory') { const st = '★'.repeat(G.stars) + '☆'.repeat(3 - G.stars); drawOverlay('MERRY VICTORY!', '#7dffb0', [[MAPS[G.mi].name + ' IS SAFE', '#bff4ff'], [st, '#ffe066', 40], ['SCORE ' + G.score + '   (CHEER BONUS +' + G.winBonus + ')', '#fff'], [G.newHi ? 'NEW MAP HIGH SCORE!' : 'HI ' + (SAVE.best['m' + G.mi] || 0), '#ffd23d'], ['KILLS ' + G.killCount + ' · SHATTERS ' + G.shatterCount + ' · BEST NAUGHTY COMBO ' + G.bestCombo, '#bcd', 14], [G.mi === 7 ? 'BLAZE BARON IS DEFEATED - CHRISTMAS IS SAVED!' : (G.mi + 1 < MAPS.length ? 'UNLOCKED: ' + MAPS[G.mi + 1].name : ''), '#ff9ab0', 16], [G.overT > 1.5 ? 'ENTER / CLICK: CONTINUE   ·   R: REPLAY' : '', '#ccc', 14]]); }
+    if (G.state === 'gameover') drawOverlay('THE POLE HAS MELTED', '#ff5a2a', [['BLAZE BARON GLOATS... FOR NOW', '#ffb36b'], ['REACHED WAVE ' + G.wave + ' OF ' + MAPS[G.mi].waves, '#fff'], ['SCORE ' + G.score, '#fff'], [G.newHi ? 'NEW MAP HIGH SCORE!' : 'HI ' + (SAVE.best['m' + G.mi] || 0), '#ffd23d'], [G.overT > 1.5 ? 'R: RETRY FROM CHECKPOINT (WAVE ' + ((SAVE.ckpt && SAVE.ckpt.mi === G.mi ? SAVE.ckpt.wave : 0) + 1) + ')   ·   ENTER / CLICK: MAPS' : '', '#ccc', 14]]);
+    if (G.paused) { drawOverlay('PAUSED', '#bff4ff', [['P, ESC, ENTER OR CLICK TO RESUME', '#fff', 16], ['M MUTE ' + (SFX.muted ? '(MUTED)' : ''), '#9ab', 13], ['Q (WHILE PAUSED) QUIT TO MAP SELECT', '#9ab', 13]]); }
+  }
+  if (G.showFps) txt(G.fps + ' fps', W - 6, H - 8, 10, '#0f0', 'right');
+}
+
+// ---------------- input handling ----------------
+let PADS = [];
+function togglePause(on) { if (G.state !== 'play') return; G.paused = on; for (const k in keys) keys[k] = false; if (!on) SFX.init(); }
+function playerFree(src) { return !G.players.some(p => p && p.src === src); }
+function humans() { return G.players.filter(Boolean); }
+function isSolo() { return humans().length === 1 && !!G.players[0]; }
+function playerByPad(idx) { return G.players.find(p => p && padOf(p) === idx) || null; }
+function bindPadToP1(idx, announce) {
+  const p = G.players[0]; if (!p || playerByPad(idx)) return false;
+  p.pad = idx; if (announce) { SFX.bells(3, 0.04); ftext(p.x, p.y - 44, 'GAMEPAD ON PLAYER 1', PCOL[0], 13); }
+  return true;
+}
+function joinMid(src) {
+  let slot = -1; if (src === 'kb1') slot = G.players[1] ? -1 : 1; else { for (const s of [2, 3, 1]) if (!G.players[s]) { slot = s; break; } }
+  if (slot < 0) return; const used = G.players.filter(Boolean).map(p => p.hero); let hero = [0, 1, 2, 3].find(h => !used.includes(h)); if (hero == null) hero = slot;
+  G.players[slot] = newPlayer(slot, src, hero); SFX.bells(4, 0.05); ftext(G.M.goal.x, G.M.goal.y - 60, 'P' + (slot + 1) + ' ' + HEROES[hero].name + ' JOINS!', PCOL[slot], 14);
+}
+function lobbyJoin(src) {
+  if (G.lobby.some(L => L.joined && (L.src === src || (src.startsWith('pad') && L.pad === +src.slice(3))))) return;
+  let slot = -1; if (src === 'kb1') slot = 1; else for (const s of [2, 3, 1]) if (!G.lobby[s].joined) { slot = s; break; }
+  if (slot < 0 || G.lobby[slot].joined) return; G.lobby[slot].joined = true; G.lobby[slot].src = src; SFX.bells(3, 0.05);
+}
+function beginGame() {
+  const ck = G.useCkpt && SAVE.ckpt && SAVE.ckpt.mi === G.mapSel && SAVE.ckpt.diff === G.diff && SAVE.ckpt.wave > 0 ? SAVE.ckpt : null;
+  SAVE.diff = G.diff; writeSave(); startMap(G.mapSel, G.diff, G.lobby, ck);
+}
+function menuNav(dx, dy) {
+  if (G.state === 'title') { if (dy) { G.sel = (G.sel + 2 + dy) % 2; SFX.click(); } }
+  else if (G.state === 'mapsel') {
+    if (G.msRow < 2) { if (dx) G.mapSel = clamp(G.mapSel + dx, 0, 7); if (dy) { if (dy > 0 && G.mapSel >= 4) G.msRow = 2; else if (dy > 0) G.mapSel += 4; else if (G.mapSel >= 4) G.mapSel -= 4; } G.msRow = G.msRow === 2 ? 2 : Math.floor(G.mapSel / 4); }
+    else { if (dx) G.diff = clamp(G.diff + dx, 0, 2); if (dy < 0) G.msRow = 1; }
+    SFX.click();
+  }
+}
+function menuConfirm() {
+  SFX.init();
+  if (G.state === 'title') { if (G.sel === 0) { G.state = 'mapsel'; G.mapSel = clamp(Math.min(G.mapSel, unlockedN() - 1), 0, 7); G.msRow = Math.floor(G.mapSel / 4); } else G.state = 'help'; SFX.click(); }
+  else if (G.state === 'help') G.state = 'title';
+  else if (G.state === 'mapsel') { if (G.mapSel >= unlockedN()) { SFX.deny(); return; } const keep = G.lobby; G.lobby = newLobby(); if (keep) keep.forEach((L, i) => { if (L.joined) G.lobby[i] = Object.assign({}, L); }); G.useCkpt = true; G.state = 'lobby'; SFX.click(); }
+  else if (G.state === 'lobby') beginGame();
+  else if (G.state === 'victory' || G.state === 'gameover') { if (G.overT < 1.5) return; G.state = 'mapsel'; if (G.state === 'mapsel' && G.phase === 'won') G.mapSel = Math.min(unlockedN() - 1, G.mi + 1); G.msRow = Math.floor(G.mapSel / 4); G.paused = false; Music.set('title'); }
+}
+function menuBack() { if (G.state === 'help' || G.state === 'mapsel') G.state = 'title'; else if (G.state === 'lobby') G.state = 'mapsel'; SFX.click(); }
+function retry() {
+  if (G.overT < 1.5) return;
+  const ck = SAVE.ckpt && SAVE.ckpt.mi === G.mi && SAVE.ckpt.diff === G.diffIdx && G.state === 'gameover' ? SAVE.ckpt : null;
+  const lobby = G.players.map((p, i) => p ? { joined: true, src: p.src, hero: p.hero, pad: p.pad } : { joined: false, src: null, hero: i });
+  startMap(G.mi, G.diffIdx, lobby, ck && ck.wave > 0 ? ck : null);
+}
+addEventListener('keydown', e => {
+  const c = e.code; if (PREVENT.includes(c) || c === 'Slash') e.preventDefault();
+  SFX.init();
+  if (c === 'KeyM' && !e.repeat) { SFX.setMuted(!SFX.muted); return; }
+  if (c === 'Backquote' && !e.repeat) { G.showFps = !G.showFps; return; }
+  if (G.paused) { if (!e.repeat && (c === 'KeyP' || c === 'Escape' || c === 'Enter' || c === 'NumpadEnter')) togglePause(false); else if (c === 'KeyQ' && !e.repeat) { G.paused = false; G.state = 'mapsel'; Music.set('title'); } return; }
+  if (G.state === 'play') {
+    if ((c === 'KeyP' || c === 'Escape') && !e.repeat) { togglePause(true); return; }
+    if (!e.repeat) {
+      if (c === 'ShiftLeft' || c === 'ShiftRight' || c === 'KeyC') santaSleigh();
+      else if (c === 'KeyX') santaBlizzard();
+      else if (c === 'KeyN') startWave();
+      else if ((c === 'KeyQ' || c === 'KeyE') && !G.players[1] && playerFree('kb1')) { joinMid('kb1'); keys[c] = true; SEEN[c] = true; return; }
+    }
+    keys[c] = true; SEEN[c] = false; if (!e.repeat) kp[c] = true; return;
+  }
+  if (e.repeat) return;
+  if (G.state === 'title' || G.state === 'mapsel' || G.state === 'help') {
+    if (G.state === 'help') { menuBack(); return; }
+    if (c === 'ArrowUp' || c === 'KeyW') menuNav(0, -1); else if (c === 'ArrowDown' || c === 'KeyS') menuNav(0, 1);
+    else if (c === 'ArrowLeft' || c === 'KeyA') menuNav(-1, 0); else if (c === 'ArrowRight' || c === 'KeyD') menuNav(1, 0);
+    else if (c === 'Enter' || c === 'Space' || c === 'NumpadEnter') menuConfirm(); else if (c === 'Escape') menuBack();
+    else if (c === 'KeyU' && G.state === 'mapsel') { SAVE.freePlay = !SAVE.freePlay; writeSave(); SFX.click(); }
+  } else if (G.state === 'lobby') {
+    const L = G.lobby;
+    if (c === 'ArrowLeft') L[0].hero = (L[0].hero + 3) % 4; else if (c === 'ArrowRight') L[0].hero = (L[0].hero + 1) % 4;
+    else if ((c === 'KeyQ' || c === 'KeyE') && !L[1].joined) lobbyJoin('kb1');
+    else if (c === 'KeyA' && L[1].joined) L[1].hero = (L[1].hero + 3) % 4; else if (c === 'KeyD' && L[1].joined) L[1].hero = (L[1].hero + 1) % 4;
+    else if (c === 'KeyC') G.useCkpt = !G.useCkpt;
+    else if (c === 'Enter' || c === 'Space' || c === 'NumpadEnter') menuConfirm(); else if (c === 'Escape') menuBack();
+    if (c.startsWith('Arrow') || c === 'KeyA' || c === 'KeyD') SFX.click();
+  } else if (G.state === 'victory' || G.state === 'gameover') {
+    if (c === 'Enter' || c === 'Space' || c === 'NumpadEnter' || c === 'Escape') menuConfirm(); else if (c === 'KeyR') retry();
+  }
+});
+document.addEventListener('visibilitychange', () => { if (document.hidden) togglePause(true); });   // auto-pause only when the page is hidden (never on blur)
+function hitRect(list, x, y) { return list.find(r => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h); }
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('pointermove', e => { const p = toLogical(e.clientX, e.clientY); PTR.x = p.x; PTR.y = p.y; G.hover = p.y >= MY && p.y < MY + ROWS * TS ? tileAt(p.x, p.y) : null; });
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault(); SFX.init(); cv.focus();
+  const p = toLogical(e.clientX, e.clientY); PTR.x = p.x; PTR.y = p.y; PTR.isTouch = e.pointerType === 'touch';
+  pointerAt(p.x, p.y, e.button === 2);
+});
+function pointerAt(x, y, right) {
+  if (G.paused) { togglePause(false); return; }
+  const r = hitRect(UI.rects, x, y);
+  if (G.state === 'title') { if (r && r.id[0] === 't') { G.sel = +r.id[1]; menuConfirm(); } else if (!r && y > 240) { } return; }
+  if (G.state === 'help') { menuBack(); return; }
+  if (G.state === 'mapsel') { if (!r) return; if (r.id.startsWith('map')) { const i = +r.id.slice(3); if (G.mapSel === i && G.msRow < 2) menuConfirm(); else { G.mapSel = i; G.msRow = Math.floor(i / 4); SFX.click(); } } else if (r.id.startsWith('diff')) { G.diff = +r.id.slice(4); SFX.click(); } return; }
+  if (G.state === 'lobby') {
+    if (!r) return;
+    if (r.id === 'go') beginGame(); else if (r.id === 'ckpt') { G.useCkpt = !G.useCkpt; SFX.click(); }
+    else if (r.id.startsWith('slot')) { const i = +r.id.slice(4), L = G.lobby[i]; if (!L.joined) { if (i === 1) lobbyJoin('kb1'); else { L.joined = true; L.src = 'pad' + (i - 2 >= 0 ? i - 2 : 0); } SFX.bells(3, 0.05); } else { L.hero = (L.hero + 1) % 4; SFX.click(); } }
+    return;
+  }
+  if (G.state === 'victory' || G.state === 'gameover') { menuConfirm(); return; }
+  if (G.state !== 'play') return;
+  if (right) { const pl = G.players[0]; if (pl && y >= MY && y < MY + ROWS * TS) { pl.moveTo = { x, y }; SFX.click(); } return; }
+  if (r) {
+    if (r.id === 'mute') SFX.setMuted(!SFX.muted); else if (r.id === 'sleigh') santaSleigh(); else if (r.id === 'blizzard') santaBlizzard(); else if (r.id === 'next') startWave(); else if (r.id === 'pause') togglePause(true);
+    return;
+  }
+  if (G.pmenu) { const m = G.pmenu, h = m.rects && hitRect(m.rects, x, y); if (h) { m.sel = h.i; if (execOption(m, m.opts[h.i])) G.pmenu = null; return; } G.pmenu = null; const tc0 = tileAt(x, y); if (tc0.c === m.c && tc0.r === m.r) return; }
+  // player menus are clickable too
+  for (const pl of G.players) if (pl && pl.menu && pl.menu.rects) { const h = hitRect(pl.menu.rects, x, y); if (h) { pl.menu.sel = h.i; if (execOption(pl.menu, pl.menu.opts[h.i])) pl.menu = null; return; } }
+  const cr = G.crates.find(c => dist2(c.x, c.y, x, y) < 26 * 26); if (cr) { collectCrate(cr, null); return; }
+  if (y < MY || y >= MY + ROWS * TS) return;
+  const tc = tileAt(x, y); openMenu('ptr', tc.c, tc.r);
+}
+// gamepads
+function padSystem() {
+  const old = PADS; PADS = readPads();
+  // keep unconsumed button edges alive across frames that ran no update step
+  for (const s of PADS) { const o = old.find(q => q.index === s.index); if (o) for (const k in o) if (k.length > 1 && k.endsWith('P') && o[k] === true) s[k] = true; }
+  for (const s of PADS) {
+    const src = 'pad' + s.index;
+    if (G.state === 'play') {
+      const pl = playerByPad(s.index);
+      if (!pl) {
+        // 1-player: a connected stick/pad drives PLAYER 1. Never spawn P2 on A/Start.
+        if (s.startP || s.specialP) {
+          if (isSolo() && G.players[0].pad == null) bindPadToP1(s.index, true);
+          else if (s.startP) joinMid(src);          // extra player: Start only, never A
+        }
+        s.startP = s.specialP = false; continue;
+      }
+      if (s.startP) { togglePause(!G.paused); s.startP = false; }
+      if (G.paused) continue;
+      if (s.sleighP) santaSleigh(); if (s.blizzardP) santaBlizzard(); if (s.selectP) startWave();
+      s.startP = s.sleighP = s.blizzardP = s.selectP = false;
+      continue;
+    } else if (G.state === 'title' || G.state === 'mapsel' || G.state === 'help') {
+      if (s.upP) menuNav(0, -1); if (s.downP) menuNav(0, 1); if (s.leftP) menuNav(-1, 0); if (s.rightP) menuNav(1, 0);
+      if (s.startP || s.specialP) menuConfirm(); if (s.backP) menuBack();
+    } else if (G.state === 'lobby') {
+      const L = G.lobby.find(q => q.joined && (q.src === src || q.pad === s.index));
+      if (!L) {
+        // Start begins a 1P game with this pad on P1. A (special) joins as an extra player.
+        if (s.specialP) lobbyJoin(src);
+        else if (s.startP) { if (G.lobby[0] && G.lobby[0].pad == null) G.lobby[0].pad = s.index; beginGame(); }
+        continue;
+      }
+      if (s.leftP) { L.hero = (L.hero + 3) % 4; SFX.click(); } if (s.rightP) { L.hero = (L.hero + 1) % 4; SFX.click(); }
+      if (s.startP) beginGame(); if (s.backP && L !== G.lobby[0]) { L.joined = false; L.src = null; L.pad = null; }
+    } else if (G.state === 'victory' || G.state === 'gameover') { if (s.startP || s.specialP) menuConfirm(); if (s.buildP) retry(); }
+    for (const k in s) if (k.length > 1 && k.endsWith('P') && typeof s[k] === 'boolean') s[k] = false;   // menus consume every edge here
+  }
+}
+function clearPadEdges() { for (const s of PADS) for (const k in s) if (k.endsWith('P') && k.length > 1 && typeof s[k] === 'boolean') s[k] = false; }
+
+// ---------------- main loop ----------------
+function update(dt) {
+  G.titleT += dt;
+  if (G.state === 'play' && !G.paused) { updatePlay(dt); updateFx(dt); }
+  else if (G.state === 'victory' || G.state === 'gameover') { G.overT += dt; updateFx(dt); }
+}
+let last = performance.now(), acc = 0, fpsT = 0, fpsN = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  let ms = now - last; last = now; if (ms > 250) ms = 250;
+  fpsN++; fpsT += ms; if (fpsT >= 500) { G.fps = Math.round(fpsN * 1000 / fpsT); fpsN = 0; fpsT = 0; }
+  const t0 = performance.now();
+  padSystem();
+  if (!G.paused) { acc += ms; let n = 0; while (acc >= 1000 / 60 && n < 4) { update(DT); settleKeys(); clearPadEdges(); acc -= 1000 / 60; n++; } if (n === 4) acc = 0; } else { acc = 0; settleKeys(); clearPadEdges(); }
+  draw();
+  G.frameMs = G.frameMs * 0.9 + (performance.now() - t0) * 0.1;
+}
+requestAnimationFrame(loop);
+cv.focus();
+// test / debug hook
+window.__FF = { G, updateFx, updateHeroes, CHILL_MAX, heatAt, get SAVE() { return SAVE; }, MAPS, TOWERS, ENEMIES, HEROES, POWERUPS, DIFFS, startMap, makeEnemy, buildTower, upgradeTower, tinselTower, sellTower, placeSnowman, santaSleigh, santaBlizzard, heroSpecial, applyPowerup, dropCrate, collectCrate, startWave, endWave, damage, addChill, compileMap, makeWave, updatePlay, update, togglePause, openMenu, execOption, menuOptions, readPads, SFX, Music, keys, newLobby, pointerAt, tileCenter, towerAt, posAt, isNight, writeSave, loseGame, winGame, joinMid, bindPadToP1, playerByPad, isSolo, padOf, UI };
+</script>
+</body>
+</html>

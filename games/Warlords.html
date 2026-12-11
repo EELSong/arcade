@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WARLORDS — Tribute</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;cursor:crosshair;outline:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  WARLORDS — a tribute to Atari's 1980/81 arcade game.
+//  All code, graphics and sound are original / synthesized.
+// ============================================================
+const W = 1024, H = 768, CX = W / 2, CY = H / 2;
+const TAU = Math.PI * 2;
+const BW = 20, BH = 16, COLS = 12, ROWS = 12, BAND = 3;   // brick grid per castle
+const CW = BW * COLS, CH = BH * ROWS;                      // 240 x 192
+const POFF = 18, PU = CW + POFF, PV = CH + POFF, PR = 50;  // shield path
+const KU = 84, KV = 70, KR = 22;                           // king position (local)
+const BALL_R = 7, SH_HL = 26, SH_R = 7;
+const MAX_BALLS = 4;
+const PTS_BRICK = 125, PTS_WARLORD = 1000, PTS_KNIGHT = 2500, PTS_BONUS = 5000;
+const FONT = '"SF Mono", "Menlo", "Monaco", "Consolas", "Courier New", monospace';
+const CORNERS = [ // P1 bottom-left, P2 bottom-right, P3 top-left, P4 top-right
+  { ox: 0, oy: H, sx: 1, sy: -1, col: '#38f0ff', rgb: '56,240,255' },
+  { ox: W, oy: H, sx: -1, sy: -1, col: '#ff4fd8', rgb: '255,79,216' },
+  { ox: 0, oy: 0, sx: 1, sy: 1, col: '#ffd84a', rgb: '255,216,74' },
+  { ox: W, oy: 0, sx: -1, sy: 1, col: '#6dff7a', rgb: '109,255,122' },
+];
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0, dpr = 1;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * dpr); cv.height = Math.floor(innerHeight * dpr);
+  scale = Math.min(cv.width / W, cv.height / H);
+  offX = (cv.width - W * scale) / 2; offY = (cv.height - H * scale) / 2;
+}
+addEventListener('resize', resize); resize();
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const pick = a => a[Math.floor(Math.random() * a.length)];
+
+// ---------- sound (Web Audio, synthesized) ----------
+const Snd = {
+  ctx: null, master: null, muted: false,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    const c = this.ctx = new AC();
+    this.master = c.createGain(); this.master.gain.value = this.muted ? 0 : 0.5; this.master.connect(c.destination);
+    const len = c.sampleRate * 2, b = c.createBuffer(1, len, c.sampleRate), d = b.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    this.noiseBuf = b;
+    // fireball crackle: filtered noise that swells with the number of fireballs in flight
+    const s = c.createBufferSource(); s.buffer = b; s.loop = true;
+    const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 340; f.Q.value = 0.8;
+    const g = c.createGain(); g.gain.value = 0;
+    const lfo = c.createOscillator(); lfo.frequency.value = 7; const lg = c.createGain(); lg.gain.value = 0;
+    lfo.connect(lg); lg.connect(g.gain); s.connect(f); f.connect(g); g.connect(this.master); s.start(); lfo.start();
+    this.crackle = { g, lg, f };
+  },
+  setCrackle(n, paused) {
+    if (!this.ctx) return; const t = this.ctx.currentTime, v = paused ? 0 : Math.min(n, 4) * 0.028;
+    this.crackle.g.gain.setTargetAtTime(v, t, 0.1); this.crackle.lg.gain.setTargetAtTime(v * 0.6, t, 0.1);
+    this.crackle.f.frequency.setTargetAtTime(300 + n * 60, t, 0.2);
+  },
+  tone(f0, f1, dur, type = 'square', vol = 0.15, delay = 0) {
+    if (!this.ctx) return; const c = this.ctx, t = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(f1, 20), t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.02);
+  },
+  noise(dur, vol, freq, type = 'bandpass', q = 1) {
+    if (!this.ctx) return; const c = this.ctx, t = c.currentTime;
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf;
+    const f = c.createBiquadFilter(); f.type = type; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
+    f.frequency.exponentialRampToValueAtTime(Math.max(40, freq * 0.25), t + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(this.master); s.start(t, Math.random()); s.stop(t + dur + 0.05);
+  },
+  toggleMute() { this.muted = !this.muted; if (this.master) this.master.gain.value = this.muted ? 0 : 0.5; },
+  wall() { this.tone(180, 150, 0.04, 'square', 0.05); },
+  shield() { this.tone(560, 430, 0.05, 'square', 0.08); },
+  brick() { this.noise(0.13, 0.22, 2400); this.tone(330, 110, 0.09, 'sawtooth', 0.05); },
+  catchB() { this.tone(260, 760, 0.12, 'triangle', 0.11); },
+  throwB() { this.noise(0.3, 0.22, 900); this.tone(160, 1000, 0.2, 'sawtooth', 0.07); },
+  erode() { this.noise(0.07, 0.1, 1300); },
+  kingDie() { this.noise(1.5, 0.65, 900, 'lowpass'); this.tone(420, 35, 1.3, 'sawtooth', 0.15); this.tone(90, 25, 1.6, 'sine', 0.4); },
+  roar() { this.noise(0.9, 0.3, 500, 'lowpass'); this.tone(95, 55, 0.8, 'sawtooth', 0.12); },
+  spit() { this.tone(900, 180, 0.22, 'square', 0.08); this.noise(0.2, 0.15, 1500); },
+  beep(hi) { this.tone(hi ? 990 : 660, hi ? 990 : 660, 0.12, 'square', 0.07); },
+  bonus() { [523, 659, 784, 1046].forEach((f, i) => this.tone(f, f, 0.1, 'square', 0.06, i * 0.08)); },
+  start() { [330, 440, 550, 660].forEach((f, i) => this.tone(f, f * 1.01, 0.09, 'triangle', 0.12, i * 0.06)); },
+};
+
+// ---------- persistent hi score ----------
+let hi = 0; try { hi = +localStorage.getItem('warlords_hi') || 0; } catch (e) {}
+function saveHi() { try { localStorage.setItem('warlords_hi', String(hi)); } catch (e) {} }
+
+// ---------- input ----------
+const keys = {};
+const GAME_KEYS = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space','KeyA','KeyD','KeyW','KeyS','KeyJ','KeyL','KeyI','Comma','Period','Slash','Numpad4','Numpad6','Numpad8','Enter','KeyP','Escape'];
+const PKEYS = [ // per player: [left, right, power stone]
+  { l: ['KeyA'], r: ['KeyD'], c: ['KeyW', 'Space'] },
+  { l: ['ArrowLeft'], r: ['ArrowRight'], c: ['ArrowUp'] },
+  { l: ['KeyJ'], r: ['KeyL'], c: ['KeyI'] },
+  { l: ['Comma', 'Numpad4'], r: ['Period', 'Numpad6'], c: ['Slash', 'Numpad8'] },
+];
+const mouse = { x: 0, y: 0, down: false, active: false };
+addEventListener('keydown', e => {
+  Snd.init();
+  if (GAME_KEYS.includes(e.code)) e.preventDefault();
+  if (!e.repeat) onKeyPress(e.code);
+  keys[e.code] = true;
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouse.down = false; }); // clear keys only, never pause
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && (G.state === 'play' || G.state === 'ready')) G.paused = true;
+});
+function resumeIfPaused() { if (G.paused) { G.paused = false; Snd.init(); return true; } return false; }
+function toGame(e) { return [(e.clientX * dpr - offX) / scale, (e.clientY * dpr - offY) / scale]; }
+cv.addEventListener('mousedown', e => {
+  Snd.init(); cv.focus();
+  if (resumeIfPaused()) return;
+  const [x, y] = toGame(e);
+  if (G.state === 'title') {
+    for (let i = 0; i < 4; i++) { const r = menuRect(i); if (x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h) { G.menu = i; startGame(i + 1); } }
+    return;
+  }
+  if (G.state === 'gameover') { if (G.stateT > 60) toTitle(); return; }
+  mouse.down = true; mouse.x = x; mouse.y = y; mouse.active = true;
+});
+addEventListener('mouseup', () => { mouse.down = false; });
+cv.addEventListener('mousemove', e => {
+  const [x, y] = toGame(e);
+  if (G.state === 'title') {
+    for (let i = 0; i < 4; i++) { const r = menuRect(i); if (x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h) G.menu = i; }
+    return;
+  }
+  if (Math.abs(x - mouse.x) + Math.abs(y - mouse.y) > 0.5) mouse.active = true;
+  mouse.x = x; mouse.y = y;
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+
+const pads = [];
+function pollPads() {
+  const list = navigator.getGamepads ? [...navigator.getGamepads()].filter(p => p) : [];
+  for (let i = 0; i < 4; i++) {
+    const gp = list[i], st = pads[i] || (pads[i] = { l: false, r: false, c: false, prevC: false, prevS: false });
+    if (!gp) { st.l = st.r = st.c = false; continue; }
+    const ax = gp.axes[0] || 0, b = k => gp.buttons[k] && gp.buttons[k].pressed;
+    st.l = ax < -0.35 || b(14); st.r = ax > 0.35 || b(15); st.c = b(0) || b(1) || b(2) || b(5) || b(7);
+    if (st.c && !st.prevC) onKeyPress('PadFire');
+    const s = b(9); if (s && !st.prevS) onKeyPress('Enter');
+    st.prevC = st.c; st.prevS = s;
+  }
+}
+// control input for human player number pn (0-based)
+function anyKey(list) { return list.some(k => keys[k]); }
+function playerInput(pn) {
+  const sets = G.nPlayers === 1 ? [0, 1, 2, 3] : [pn];
+  let l = false, r = false, c = false;
+  for (const k of sets) { const s = PKEYS[k]; l = l || anyKey(s.l); r = r || anyKey(s.r); c = c || anyKey(s.c); }
+  const p = pads[pn]; if (p) { l = l || p.l; r = r || p.r; c = c || p.c; }
+  if (pn === 0) c = c || mouse.down;
+  return { l, r, c };
+}
+
+function onKeyPress(code) {
+  if (code === 'KeyM') { Snd.toggleMute(); return; }
+  if (G.paused) {
+    if (['KeyP', 'Escape', 'Enter', 'Space', 'PadFire'].includes(code)) resumeIfPaused();
+    return;
+  }
+  if (G.state === 'title') {
+    if (code === 'ArrowUp' || code === 'KeyW') { G.menu = (G.menu + 3) % 4; Snd.tone(500, 500, 0.05, 'square', 0.05); }
+    else if (code === 'ArrowDown' || code === 'KeyS') { G.menu = (G.menu + 1) % 4; Snd.tone(500, 500, 0.05, 'square', 0.05); }
+    else if (/^(Digit|Numpad)[1-4]$/.test(code)) startGame(+code.slice(-1));
+    else if (code === 'Enter' || code === 'Space' || code === 'PadFire') startGame(G.menu + 1);
+    return;
+  }
+  if (G.state === 'gameover') { if ((code === 'Enter' || code === 'Space' || code === 'PadFire') && G.stateT > 60) toTitle(); return; }
+  if (code === 'KeyP' || code === 'Escape') { G.paused = true; mouse.down = false; }
+}
+
+// ---------- castle geometry ----------
+// Local coords: u = distance from the castle's side screen edge, v = distance from its top/bottom edge.
+function toWorld(c, u, v) { return [c.ox + c.sx * u, c.oy + c.sy * v]; }
+function toLocal(c, x, y) { return [(x - c.ox) * c.sx, (y - c.oy) * c.sy]; }
+const SEG1 = PU - PR, ARC = Math.PI / 2 * PR, SEG3 = PV - PR, PLEN = SEG1 + ARC + SEG3;
+function pathLocal(s) { // returns [u, v, tu, tv] (point and unit tangent, direction of increasing s)
+  s = clamp(s, 0, PLEN);
+  if (s <= SEG1) return [s, PV, 1, 0];
+  if (s <= SEG1 + ARC) {
+    const th = Math.PI / 2 - (s - SEG1) / PR, cu = PU - PR, cvv = PV - PR;
+    return [cu + PR * Math.cos(th), cvv + PR * Math.sin(th), Math.sin(th), -Math.cos(th)];
+  }
+  return [PU, PV - PR - (s - SEG1 - ARC), 0, -1];
+}
+const PATH_SAMPLES = []; for (let s = 0; s <= PLEN; s += 2) PATH_SAMPLES.push([s, ...pathLocal(s)]);
+function projectToPath(u, v) {
+  let best = 0, bd = 1e9;
+  for (const p of PATH_SAMPLES) { const d = (p[1] - u) ** 2 + (p[2] - v) ** 2; if (d < bd) { bd = d; best = p[0]; } }
+  return best;
+}
+const isWallCell = (col, row) => col >= COLS - BAND || row >= ROWS - BAND;
+
+function newCastle(i, human, pn) {
+  const k = CORNERS[i];
+  const c = { i, ...k, human, pn, alive: true, bricks: new Uint8Array(COLS * ROWS), s: PLEN / 2, catchDown: false,
+    held: null, heldT: 0, erodeT: 0, ignore: 0, ai: { target: null, err: 0, errT: 0, roll: 1, aimS: null, rollBall: null },
+    dirty: true, path: null, flash: 0, deadT: 0, vs: 0 };
+  for (let r = 0; r < ROWS; r++) for (let col = 0; col < COLS; col++) if (isWallCell(col, r)) c.bricks[r * COLS + col] = 1;
+  return c;
+}
+function kingWorld(c) { return toWorld(c, KU, KV); }
+function shieldInfo(c) {
+  const s = clamp(c.s, SH_HL, PLEN - SH_HL);
+  const [u, v, tu, tv] = pathLocal(s), [ua, va] = pathLocal(s - SH_HL), [ub, vb] = pathLocal(s + SH_HL);
+  const [x, y] = toWorld(c, u, v), [ax, ay] = toWorld(c, ua, va), [bx, by] = toWorld(c, ub, vb);
+  // outward normal (away from the corner): perpendicular to tangent, pointing to +u/+v
+  let nu = tv, nv = -tu; if (nu * (u - KU) + nv * (v - KV) < 0) { nu = -nu; nv = -nv; }
+  return { x, y, ax, ay, bx, by, nx: nu * c.sx, ny: nv * c.sy, tx: tu * c.sx, ty: tv * c.sy };
+}
+
+// ---------- game state ----------
+const G = { state: 'title', stateT: 0, frame: 0, menu: 0, nPlayers: 1, paused: false, castles: [], balls: [], particles: [],
+  scores: [0, 0, 0, 0], level: 0, battle: 1, ballTimer: 0, dragon: null, msg: '', msgT: 0, shake: 0, winner: null, attract: true, endT: 0 };
+
+function baseSpeed() { return (G.attract ? 5.6 : 5.3 + Math.min(G.level, 8) * 0.3); }
+function ballInterval() { return Math.max(330, 560 - Math.min(G.level, 8) * 30); }
+
+function setupBattle() {
+  G.castles = [];
+  for (let i = 0; i < 4; i++) { const human = !G.attract && i < G.nPlayers; G.castles.push(newCastle(i, human, human ? i : -1)); }
+  G.balls = []; G.particles = []; G.ballTimer = 420; G.winner = null; G.endT = 0;
+  G.dragon = { x: -80, y: CY - 10, vx: 3.2, mode: 'ready', t: 0, carry: true, flap: 0 };
+}
+function startGame(n) {
+  Snd.init(); Snd.start();
+  G.attract = false; G.nPlayers = n; G.scores = [0, 0, 0, 0]; G.level = 0; G.battle = 1; G.paused = false;
+  setupBattle(); toReady(); cv.focus();
+}
+function toReady() { G.state = 'ready'; G.stateT = 0; Snd.roar(); }
+function toTitle() { G.state = 'title'; G.stateT = 0; G.attract = true; G.nPlayers = 0; G.paused = false; setupBattle(); G.dragon.mode = 'ready'; }
+function message(m, t = 120) { G.msg = m; G.msgT = t; }
+function addScore(pn, v) {
+  if (pn < 0 || G.attract || G.nPlayers > 2) return;
+  G.scores[pn] += v; if (G.scores[pn] > hi) { hi = G.scores[pn]; saveHi(); }
+}
+
+// ---------- particles ----------
+function burst(x, y, n, rgb, sp = 3, life = 40, size = 2.5) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), v = rand(0.3, 1) * sp;
+    G.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: rand(life * 0.5, life), max: life, rgb, size: rand(size * 0.5, size) });
+  }
+}
+function brickDebris(c, col, row) {
+  const [x, y] = toWorld(c, (col + 0.5) * BW, (row + 0.5) * BH);
+  burst(x, y, 9, c.rgb, 2.6, 36, 3.2); burst(x, y, 4, '255,255,255', 1.5, 18, 2);
+}
+
+// ---------- fireballs ----------
+function spawnBall(x, y, vx, vy, owner = -1) {
+  if (G.balls.length >= MAX_BALLS) return null;
+  const b = { x, y, vx, vy, owner, held: null, spin: rand(0, TAU), trail: [], age: 0 };
+  G.balls.push(b); return b;
+}
+function ballSpeed(b) { return Math.hypot(b.vx, b.vy); }
+function ballPower(b) { const r = ballSpeed(b) / baseSpeed(); return r > 1.4 ? 3 : r > 1.12 ? 2 : 1; }
+function setSpeed(b, sp) { const s = ballSpeed(b) || 1; b.vx *= sp / s; b.vy *= sp / s; }
+function fixAngle(b) { // never let a fireball run almost parallel to a wall forever
+  const sp = ballSpeed(b), m = sp * 0.28;
+  if (Math.abs(b.vx) < m) { b.vx = (b.vx < 0 ? -1 : 1) * m; b.vy = Math.sign(b.vy || 1) * Math.sqrt(Math.max(0, sp * sp - m * m)); }
+  if (Math.abs(b.vy) < m) { b.vy = (b.vy < 0 ? -1 : 1) * m; b.vx = Math.sign(b.vx || 1) * Math.sqrt(Math.max(0, sp * sp - m * m)); }
+}
+function releaseBall(c, thrown) {
+  const b = c.held; if (!b) return;
+  c.held = null; b.held = null; c.ignore = 10;
+  const sh = shieldInfo(c), [kx, ky] = kingWorld(c);
+  let dx = sh.x - kx, dy = sh.y - ky; const d = Math.hypot(dx, dy) || 1; dx /= d; dy /= d;
+  const sp = baseSpeed() * (thrown ? 1.65 : 1.0);
+  b.vx = dx * sp; b.vy = dy * sp; fixAngle(b);
+  b.owner = c.i;
+  if (thrown) { Snd.throwB(); burst(b.x, b.y, 14, '255,200,90', 3.5, 24, 2.5); }
+}
+
+function destroyBrick(c, idx, scorer) {
+  if (!c.bricks[idx]) return false;
+  c.bricks[idx] = 0; c.dirty = true; c.flash = 6;
+  brickDebris(c, idx % COLS, Math.floor(idx / COLS));
+  if (scorer >= 0 && scorer !== c.i) {
+    const sc = G.castles[scorer];
+    const teammate = c.human && sc.human && G.castles.some(k => k.alive && !k.human);
+    if (sc.human && !teammate) addScore(sc.pn, PTS_BRICK);
+  }
+  return true;
+}
+function nearestBricks(c, u, v, n) {
+  const list = [];
+  for (let i = 0; i < c.bricks.length; i++) if (c.bricks[i]) {
+    const cu = (i % COLS + 0.5) * BW, cvv = (Math.floor(i / COLS) + 0.5) * BH;
+    list.push([(cu - u) ** 2 + (cvv - v) ** 2, i]);
+  }
+  list.sort((a, b) => a[0] - b[0]); return list.slice(0, n).filter(e => e[0] < (BW * 2.2) ** 2).map(e => e[1]);
+}
+function collideBricks(b) {
+  for (const c of G.castles) {
+    if (!c.alive) continue;
+    const [u, v] = toLocal(c, b.x, b.y);
+    if (u > CW + BALL_R || v > CH + BALL_R) continue;
+    let best = null, bd = 1e9;
+    const c0 = Math.max(0, Math.floor((u - BALL_R) / BW)), c1 = Math.min(COLS - 1, Math.floor((u + BALL_R) / BW));
+    const r0 = Math.max(0, Math.floor((v - BALL_R) / BH)), r1 = Math.min(ROWS - 1, Math.floor((v + BALL_R) / BH));
+    for (let r = r0; r <= r1; r++) for (let col = c0; col <= c1; col++) {
+      const idx = r * COLS + col; if (!c.bricks[idx]) continue;
+      const qu = clamp(u, col * BW, col * BW + BW), qv = clamp(v, r * BH, r * BH + BH);
+      const d = Math.hypot(u - qu, v - qv);
+      if (d < BALL_R && d < bd) { bd = d; best = { idx, qu, qv, col, r }; }
+    }
+    if (!best) continue;
+    // reflect in local space
+    let vu = b.vx * c.sx, vv = b.vy * c.sy;
+    let du = u - best.qu, dv = v - best.qv;
+    if (du === 0 && dv === 0) { du = -vu; dv = -vv; }
+    if (Math.abs(du) > Math.abs(dv)) { if (du * vu < 0) vu = -vu; } else { if (dv * vv < 0) vv = -vv; }
+    b.vx = vu * c.sx; b.vy = vv * c.sy;
+    // push out
+    const d = Math.hypot(du, dv) || 1, push = BALL_R - bd + 0.5;
+    b.x += (du / d) * push * c.sx; b.y += (dv / d) * push * c.sy;
+    const power = ballPower(b);
+    destroyBrick(c, best.idx, b.owner);
+    if (power > 1) {
+      const sp = ballSpeed(b) || 1, hu = (best.col + 0.5) * BW - (b.vx * c.sx) / sp * BW, hv = (best.r + 0.5) * BH - (b.vy * c.sy) / sp * BH;
+      for (const i of nearestBricks(c, hu, hv, power - 1)) destroyBrick(c, i, b.owner);
+      setSpeed(b, Math.max(baseSpeed(), ballSpeed(b) * 0.88));
+    }
+    Snd.brick(); G.shake = Math.max(G.shake, 1.5 + power);
+    return true;
+  }
+  return false;
+}
+function collideKing(b) {
+  for (const c of G.castles) {
+    if (!c.alive) continue;
+    const [kx, ky] = kingWorld(c);
+    if (Math.hypot(b.x - kx, b.y - ky) < KR + BALL_R) { killCastle(c, b); return true; }
+  }
+  return false;
+}
+function segClosest(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy || 1;
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0, 1);
+  return [ax + dx * t, ay + dy * t, t];
+}
+function collideShields(b) {
+  for (const c of G.castles) {
+    if (!c.alive || c.ignore > 0 && b.owner === c.i) continue;
+    const sh = shieldInfo(c);
+    const [qx, qy, t] = segClosest(b.x, b.y, sh.ax, sh.ay, sh.bx, sh.by);
+    let dx = b.x - qx, dy = b.y - qy; const d = Math.hypot(dx, dy);
+    if (d >= BALL_R + SH_R) continue;
+    let nx, ny; if (d > 0.001) { nx = dx / d; ny = dy / d; } else { nx = sh.nx; ny = sh.ny; }
+    b.x = qx + nx * (BALL_R + SH_R + 0.5); b.y = qy + ny * (BALL_R + SH_R + 0.5);
+    b.owner = c.i;
+    if (c.catchDown && !c.held) { // power stone held: catch
+      c.held = b; b.held = c.i; c.heldT = 0; c.erodeT = 0; b.vx = b.vy = 0; Snd.catchB();
+      burst(b.x, b.y, 10, c.rgb, 2, 20, 2); return true;
+    }
+    const sp = Math.max(ballSpeed(b), baseSpeed()), dot = b.vx * nx + b.vy * ny;
+    if (dot < 0) { b.vx -= 2 * dot * nx; b.vy -= 2 * dot * ny; }
+    // english: where it hits the shield bends the rebound, like a paddle
+    const off = (t - 0.5) * 2, tx = sh.tx, ty = sh.ty;
+    let vx = b.vx / sp + tx * off * 0.45 + c.vs * tx * 0.04, vy = b.vy / sp + ty * off * 0.45 + c.vs * ty * 0.04;
+    const l = Math.hypot(vx, vy) || 1; b.vx = vx / l * sp; b.vy = vy / l * sp; fixAngle(b);
+    c.ignore = 4; c.flash = 8; Snd.shield();
+    return true;
+  }
+  return false;
+}
+function stepBall(b) {
+  if (b.held !== null) {
+    const c = G.castles[b.held], sh = shieldInfo(c);
+    b.x = sh.x + sh.nx * (BALL_R + SH_R + 1.5); b.y = sh.y + sh.ny * (BALL_R + SH_R + 1.5);
+    return;
+  }
+  // thrown fireballs slowly lose their extra speed
+  const sp = ballSpeed(b), base = baseSpeed();
+  if (sp > base) setSpeed(b, Math.max(base, sp * 0.998)); else if (sp < base) setSpeed(b, base);
+  const steps = 3;
+  for (let i = 0; i < steps; i++) {
+    b.x += b.vx / steps; b.y += b.vy / steps;
+    let hitWall = false;
+    if (b.x < BALL_R) { b.x = BALL_R; b.vx = Math.abs(b.vx); hitWall = true; }
+    if (b.x > W - BALL_R) { b.x = W - BALL_R; b.vx = -Math.abs(b.vx); hitWall = true; }
+    if (b.y < BALL_R) { b.y = BALL_R; b.vy = Math.abs(b.vy); hitWall = true; }
+    if (b.y > H - BALL_R) { b.y = H - BALL_R; b.vy = -Math.abs(b.vy); hitWall = true; }
+    if (hitWall) { Snd.wall(); fixAngle(b); }
+    if (collideKing(b)) return;
+    if (collideShields(b)) { if (b.held !== null) return; continue; }
+    if (collideBricks(b)) continue;
+  }
+}
+
+function killCastle(c, b) {
+  if (!c.alive) return;
+  if (c.held) releaseBall(c, false);
+  c.alive = false; c.deadT = 0;
+  const [kx, ky] = kingWorld(c);
+  for (let i = 0; i < c.bricks.length; i++) if (c.bricks[i]) { c.bricks[i] = 0; brickDebris(c, i % COLS, Math.floor(i / COLS)); }
+  c.dirty = true;
+  burst(kx, ky, 120, '255,255,255', 5, 70, 4); burst(kx, ky, 90, c.rgb, 7, 80, 3.5);
+  G.shake = 14; Snd.kingDie();
+  const killer = b ? b.owner : -1;
+  if (killer >= 0 && killer !== c.i && G.castles[killer].human) addScore(G.castles[killer].pn, c.human ? PTS_WARLORD : PTS_KNIGHT);
+  if (!G.attract) message((c.human ? 'PLAYER ' + (c.pn + 1) : 'BLACK KNIGHT') + ' HAS FALLEN', 140);
+  // a destroyed warlord releases another fireball, travelling opposite to the killing shot
+  if (b && G.state !== 'over') {
+    const sp = baseSpeed(), s = ballSpeed(b) || 1;
+    const nb = spawnBall(kx, ky, -b.vx / s * sp, -b.vy / s * sp, -1);
+    if (nb) { fixAngle(nb); G.ballTimer = ballInterval(); }
+    // the killing ball bounces off the king's remains
+    b.vx = -b.vx * 0.6 + rand(-1, 1); b.vy = -b.vy * 0.6 + rand(-1, 1); setSpeed(b, sp); fixAngle(b);
+    b.x += b.vx * 2; b.y += b.vy * 2;
+  }
+  checkBattleEnd();
+}
+function checkBattleEnd() {
+  if (G.state !== 'play') return;
+  const alive = G.castles.filter(c => c.alive), humans = alive.filter(c => c.human);
+  if (G.attract) { if (alive.length <= 1) { G.state = 'battleEnd'; G.endT = 0; G.winner = alive[0] || null; } return; }
+  if (humans.length === 0) { G.winner = alive.length === 1 ? alive[0] : null; endBattle(false); return; }
+  if (alive.length === 1) { G.winner = alive[0]; endBattle(true); }
+}
+function endBattle(humanWon) {
+  G.state = 'battleEnd'; G.endT = 0;
+  for (const c of G.castles) if (c.held) releaseBall(c, false);
+  if (humanWon && G.nPlayers <= 2) {
+    G.level = Math.min(8, G.level + 1);
+    addScore(G.winner.pn, PTS_BONUS * G.level);
+    G.bonusText = 'BONUS ' + (PTS_BONUS * G.level) + '  •  LEVEL ' + G.level;
+    Snd.bonus();
+  } else G.bonusText = '';
+  G.continueGame = humanWon && G.nPlayers <= 2;
+}
+
+// ---------- AI (black knights) ----------
+function aiSkill() { return G.attract ? 3 : G.level; }
+function predictEntry(c, b) { // first point where ball (ignoring bricks) enters the castle's shield zone
+  let x = b.x, y = b.y, vx = b.vx, vy = b.vy;
+  for (let t = 0; t < 140; t++) {
+    x += vx; y += vy;
+    if (x < BALL_R) { x = BALL_R; vx = -vx; } if (x > W - BALL_R) { x = W - BALL_R; vx = -vx; }
+    if (y < BALL_R) { y = BALL_R; vy = -vy; } if (y > H - BALL_R) { y = H - BALL_R; vy = -vy; }
+    const [u, v] = toLocal(c, x, y);
+    if (u < PU + BALL_R + 4 && v < PV + BALL_R + 4) return { t, s: projectToPath(u, v) };
+  }
+  return null;
+}
+function aiAimS(c, tgt) {
+  const [kx, ky] = kingWorld(c), [tx, ty] = kingWorld(tgt), want = Math.atan2(ty - ky, tx - kx);
+  let best = PLEN / 2, bd = 1e9;
+  for (let s = SH_HL; s <= PLEN - SH_HL; s += 4) {
+    const [u, v] = pathLocal(s), [x, y] = toWorld(c, u, v);
+    let d = Math.abs(Math.atan2(y - ky, x - kx) - want); if (d > Math.PI) d = TAU - d;
+    if (d < bd) { bd = d; best = s; }
+  }
+  return best;
+}
+function updateAI(c) {
+  const ai = c.ai, skill = aiSkill();
+  const maxV = Math.min(9, 3.6 + skill * 0.6);
+  let target = c.s;
+  c.catchDown = false;
+  if (c.held) {
+    c.catchDown = true;
+    if (ai.aimS === null) {
+      const foes = G.castles.filter(k => k.alive && k !== c), humans = foes.filter(k => k.human);
+      const tgt = pick(humans.length && Math.random() < 0.8 ? humans : foes) || foes[0];
+      const errS = Math.max(4, 40 - skill * 5);
+      ai.aimS = tgt ? clamp(aiAimS(c, tgt) + rand(-errS, errS), SH_HL, PLEN - SH_HL) : c.s;
+    }
+    target = ai.aimS;
+    if ((Math.abs(c.s - ai.aimS) < 3 && c.heldT > 18) || c.heldT > 110) { c.catchDown = false; ai.aimS = null; }
+  } else {
+    ai.aimS = null;
+    let best = null;
+    for (const b of G.balls) {
+      if (b.held !== null) continue;
+      const e = predictEntry(c, b); if (e && (!best || e.t < best.t)) best = { ...e, b };
+    }
+    if (best) {
+      if (ai.rollBall !== best.b || best.t > 70) {
+        // a fresh approach: decide how well this one will be read (knights get sharper every level)
+        ai.rollBall = best.b; ai.roll = Math.random();
+        const missP = Math.max(0.07, 0.44 - skill * 0.045), e = Math.max(3, 24 - skill * 2.5);
+        ai.err = Math.random() < missP ? (Math.random() < 0.5 ? -1 : 1) * rand(SH_HL + BALL_R + 4, SH_HL + BALL_R + 30) : rand(-e, e);
+      }
+      const react = 48 + skill * 6; // frames ahead the knight starts to respond
+      target = best.t < react ? best.s + ai.err : c.s + (PLEN / 2 - c.s) * 0.02;
+      const catchP = Math.min(0.85, 0.42 + skill * 0.06);
+      if (best.t < 25 && ai.roll < catchP) c.catchDown = true;
+    } else target = PLEN * 0.5 + Math.sin(G.frame * 0.02 + c.i) * 30;
+  }
+  const d = clamp(target - c.s, -maxV, maxV);
+  c.vs = d; c.s = clamp(c.s + d, SH_HL, PLEN - SH_HL);
+}
+function updateHuman(c) {
+  const inp = playerInput(c.pn);
+  const dir = c.sx > 0 ? (inp.r ? 1 : 0) - (inp.l ? 1 : 0) : (inp.l ? 1 : 0) - (inp.r ? 1 : 0);
+  let ds = 0;
+  if (dir) { ds = dir * 7; if (c.pn === 0) mouse.active = false; }
+  else if (c.pn === 0 && mouse.active) {
+    const [u, v] = toLocal(c, mouse.x, mouse.y); ds = clamp(projectToPath(u, v) - c.s, -16, 16);
+  }
+  c.vs = ds; c.s = clamp(c.s + ds, SH_HL, PLEN - SH_HL);
+  const was = c.catchDown; c.catchDown = inp.c;
+  if (c.held && !inp.c && was) releaseBall(c, true);
+}
+function updateCastle(c) {
+  if (c.flash > 0) c.flash--;
+  if (c.ignore > 0) c.ignore--;
+  if (!c.alive) { c.deadT++; return; }
+  if (c.human) updateHuman(c); else updateAI(c);
+  if (c.held) {
+    c.heldT++; c.erodeT++;
+    // holding a fireball slowly burns your own wall
+    if (c.erodeT >= 40) {
+      c.erodeT = 0; const [u, v] = toLocal(c, c.held.x, c.held.y);
+      const nb = nearestBricks(c, u, v, 1); if (nb.length) { destroyBrick(c, nb[0], -1); Snd.erode(); }
+    }
+    if (c.held && !c.catchDown && !c.human) releaseBall(c, true);
+    if (c.held && c.heldT > 300) releaseBall(c, true);
+  }
+}
+
+// ---------- dragon ----------
+function updateDragon() {
+  const d = G.dragon; if (!d) return;
+  d.t++; d.flap += 0.18;
+  if (d.mode === 'ready') { // flies back and forth with a fireball in its mouth
+    d.x += d.vx; d.y = CY - 10 + Math.sin(d.t * 0.05) * 18;
+    if (d.x > W - 260 && d.vx > 0) d.vx = -Math.abs(d.vx); if (d.x < 260 && d.vx < 0) d.vx = Math.abs(d.vx);
+  } else if (d.mode === 'enter') {
+    d.x += d.vx; d.y = d.baseY + Math.sin(d.t * 0.05) * 14;
+    if (d.carry && Math.abs(d.x - CX) < 120 + Math.abs(d.vx)) dragonSpit();
+    if (d.x < -150 || d.x > W + 150) d.mode = 'gone';
+  } else if (d.mode === 'leave') {
+    d.x += d.vx; d.y -= 0.3; if (d.x < -150 || d.x > W + 150) d.mode = 'gone';
+  }
+}
+function dragonSpit() {
+  const d = G.dragon; d.carry = false;
+  const alive = G.castles.filter(c => c.alive), humans = alive.filter(c => c.human);
+  const tgt = pick(humans.length ? humans : alive); if (!tgt) return;
+  const mx = d.x + (d.vx > 0 ? 34 : -34), my = d.y + 4;
+  const [kx, ky] = kingWorld(tgt);
+  const a = Math.atan2(ky - my, kx - mx) + rand(-0.12, 0.12), sp = baseSpeed();
+  const b = spawnBall(mx, my, Math.cos(a) * sp, Math.sin(a) * sp, -1);
+  if (b) fixAngle(b);
+  Snd.spit(); burst(mx, my, 24, '255,170,60', 3, 26, 2.5);
+  if (d.mode === 'ready') d.mode = 'leave';
+}
+function callDragon() {
+  const fromLeft = Math.random() < 0.5;
+  G.dragon = { x: fromLeft ? -90 : W + 90, y: CY, baseY: CY + rand(-60, 60), vx: fromLeft ? 4 : -4, mode: 'enter', t: 0, carry: true, flap: 0 };
+  Snd.roar();
+}
+
+// ---------- update ----------
+function update() {
+  G.frame++; G.stateT++;
+  pollPads();
+  if (G.msgT > 0) G.msgT--;
+  if (G.paused) { Snd.setCrackle(0, true); return; }
+  if (G.state === 'ready') {
+    updateDragon();
+    for (const c of G.castles) if (c.alive && c.human) updateHuman(c); else if (c.alive) c.s += (PLEN / 2 - c.s) * 0.1;
+    if (G.stateT % 60 === 1 && G.stateT < 180) Snd.beep(false);
+    if (G.stateT >= 180) { Snd.beep(true); G.state = 'play'; G.stateT = 0; dragonSpit(); }
+  } else if (G.state === 'title' && G.attract && G.balls.length === 0 && G.dragon.mode === 'ready' && G.stateT > 90) {
+    G.state = 'title'; dragonSpit();
+  }
+  const playing = G.state === 'play' || G.state === 'title' || G.state === 'battleEnd';
+  if (playing) {
+    if (G.state !== 'ready') updateDragon();
+    const live = G.state === 'play' || (G.state === 'title');
+    for (const c of G.castles) updateCastle(c);
+    for (const b of G.balls.slice()) stepBall(b);
+    for (const b of G.balls) { b.spin += 0.25; b.age++; b.trail.push([b.x, b.y]); if (b.trail.length > 14) b.trail.shift();
+      if (Math.random() < 0.6) G.particles.push({ x: b.x + rand(-3, 3), y: b.y + rand(-3, 3), vx: -b.vx * 0.15 + rand(-0.4, 0.4), vy: -b.vy * 0.15 + rand(-0.4, 0.4), life: 16, max: 16, rgb: Math.random() < 0.5 ? '255,140,40' : '255,220,120', size: rand(1.5, 3) });
+    }
+    if (live && G.castles.some(c => c.alive)) {
+      G.ballTimer--;
+      if (G.ballTimer <= 0) { G.ballTimer = ballInterval(); if (G.balls.length < MAX_BALLS && (!G.dragon || G.dragon.mode === 'gone' || G.dragon.mode === 'leave')) callDragon(); }
+    }
+    if (G.state === 'title') {
+      const alive = G.castles.filter(c => c.alive);
+      if (alive.length <= 1) { G.endT++; if (G.endT > 200) { setupBattle(); G.stateT = 0; } }
+    }
+    if (G.state === 'battleEnd') {
+      G.endT++;
+      if (G.endT === 1) {
+        if (G.winner) burst(...kingWorld(G.winner), 60, G.winner.rgb, 4, 60, 3);
+        for (const b of G.balls) burst(b.x, b.y, 20, '255,170,60', 3, 30, 2.5);
+        G.balls = []; if (G.dragon) { G.dragon.carry = false; if (G.dragon.mode !== 'gone') G.dragon.mode = 'leave'; }
+      }
+      if (G.endT > 220) {
+        if (G.continueGame) { G.battle++; setupBattle(); toReady(); message('BATTLE ' + G.battle, 150); }
+        else { G.state = 'gameover'; G.stateT = 0; }
+      }
+    }
+  }
+  Snd.setCrackle(G.balls.filter(b => b.held === null).length, G.state === 'gameover');
+  for (const p of G.particles) { p.x += p.vx; p.y += p.vy; p.vx *= 0.96; p.vy *= 0.96; p.life--; }
+  G.particles = G.particles.filter(p => p.life > 0);
+  if (G.particles.length > 2500) G.particles.splice(0, G.particles.length - 2500);
+  G.shake *= 0.86; if (G.shake < 0.2) G.shake = 0;
+}
+
+// ---------- rendering ----------
+function glow(col, blur) { ctx.shadowColor = col; ctx.shadowBlur = blur * scale; }
+const embers = []; for (let i = 0; i < 70; i++) embers.push({ x: rand(0, W), y: rand(0, H), s: rand(0.6, 1.8), p: rand(0, TAU) });
+function drawBackground() {
+  const g = ctx.createRadialGradient(CX, CY, 40, CX, CY, 700);
+  g.addColorStop(0, '#1a0c2e'); g.addColorStop(0.55, '#0a0618'); g.addColorStop(1, '#020107');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // flagstone floor
+  ctx.strokeStyle = 'rgba(150,110,255,0.05)'; ctx.lineWidth = 1; ctx.beginPath();
+  for (let y = 0; y <= H; y += 48) { ctx.moveTo(0, y); ctx.lineTo(W, y); const o = (y / 48) % 2 ? 32 : 0; for (let x = o; x <= W; x += 64) { ctx.moveTo(x, y); ctx.lineTo(x, y + 48); } }
+  ctx.stroke();
+  // center sigil
+  ctx.strokeStyle = 'rgba(255,140,60,0.07)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(CX, CY, 110, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(CX, CY, 70, 0, TAU); ctx.stroke();
+  ctx.beginPath(); for (let i = 0; i < 8; i++) { const a = i * TAU / 8, r = i % 2 ? 60 : 125; ctx.moveTo(CX + Math.cos(a) * 20, CY + Math.sin(a) * 20); ctx.lineTo(CX + Math.cos(a) * r, CY + Math.sin(a) * r); } ctx.stroke();
+  for (const s of embers) {
+    const tw = 0.5 + 0.5 * Math.sin(G.frame * 0.03 + s.p);
+    ctx.globalAlpha = tw * 0.5; ctx.fillStyle = '#ff9a50'; ctx.fillRect(s.x, (s.y - G.frame * 0.15 * s.s + H * 10) % H, s.s, s.s);
+  }
+  ctx.globalAlpha = 1;
+}
+function rectW(c, u0, v0, u1, v1) { const [x0, y0] = toWorld(c, u0, v0), [x1, y1] = toWorld(c, u1, v1); return [Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0)]; }
+function buildPath(c) {
+  const p = new Path2D(), hl = new Path2D();
+  for (let i = 0; i < c.bricks.length; i++) if (c.bricks[i]) {
+    const col = i % COLS, row = Math.floor(i / COLS), off = row % 2 ? 0 : 0;
+    const [x, y, w, h] = rectW(c, col * BW + 1 + off, row * BH + 1, col * BW + BW - 1 + off, row * BH + BH - 1);
+    p.rect(x, y, w, h); hl.rect(x + 2, y + 2, w - 4, 2);
+  }
+  c.path = p; c.hl = hl; c.dirty = false;
+}
+function drawCastle(c) {
+  // floor of the keep
+  const [fx, fy, fw, fh] = rectW(c, 0, 0, CW, CH);
+  ctx.fillStyle = `rgba(${c.rgb},${c.alive ? 0.05 : 0.015})`; ctx.fillRect(fx, fy, fw, fh);
+  if (c.dirty) buildPath(c);
+  if (c.alive) {
+    glow(c.col, c.flash ? 22 : 12);
+    ctx.fillStyle = `rgba(${c.rgb},0.78)`; ctx.fill(c.path);
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = `rgba(255,255,255,0.35)`; ctx.lineWidth = 1; ctx.stroke(c.path);
+    ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.fill(c.hl);
+  }
+  drawKing(c);
+}
+function drawKing(c) {
+  const [kx, ky] = kingWorld(c);
+  if (!c.alive) {
+    if (c.deadT < 90) { // white cloud envelops the fallen crown
+      const a = 1 - c.deadT / 90; ctx.globalAlpha = a;
+      for (let i = 0; i < 6; i++) { const r = 14 + c.deadT * 0.5 + i * 4; ctx.fillStyle = 'rgba(255,255,255,0.25)'; ctx.beginPath(); ctx.arc(kx + Math.cos(i * 1.7) * 10, ky + Math.sin(i * 2.3) * 8, r, 0, TAU); ctx.fill(); }
+      ctx.globalAlpha = 1;
+    }
+    return;
+  }
+  ctx.save(); ctx.translate(kx, ky);
+  const bob = Math.sin(G.frame * 0.06 + c.i) * 1.5; ctx.translate(0, bob);
+  if (c.human) { // crown
+    glow(c.col, 18); ctx.fillStyle = c.col;
+    ctx.beginPath(); ctx.moveTo(-16, 10); ctx.lineTo(-18, -8); ctx.lineTo(-9, 0); ctx.lineTo(0, -13); ctx.lineTo(9, 0); ctx.lineTo(18, -8); ctx.lineTo(16, 10); ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0; ctx.fillStyle = '#fff';
+    [[-18, -8], [0, -13], [18, -8]].forEach(([x, y]) => { ctx.beginPath(); ctx.arc(x, y, 2.4, 0, TAU); ctx.fill(); });
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(-15, 4, 30, 3);
+  } else { // black knight helmet
+    glow(c.col, 10); ctx.fillStyle = '#14101c'; ctx.strokeStyle = c.col; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(-13, 13); ctx.lineTo(-14, -4); ctx.quadraticCurveTo(-13, -16, 0, -17); ctx.quadraticCurveTo(13, -16, 14, -4); ctx.lineTo(13, 13); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.shadowBlur = 0; glow('#ff2040', 10); ctx.fillStyle = '#ff3050'; ctx.fillRect(-10, -5, 20, 3.5);
+    ctx.shadowBlur = 0; ctx.strokeStyle = `rgba(${c.rgb},0.6)`; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, 12); ctx.stroke();
+    glow(c.col, 8); ctx.fillStyle = c.col; ctx.beginPath(); ctx.moveTo(-9, -15); ctx.lineTo(0, -27); ctx.lineTo(9, -15); ctx.lineTo(0, -19); ctx.closePath(); ctx.fill(); ctx.shadowBlur = 0;
+  }
+  ctx.restore(); ctx.shadowBlur = 0;
+  // score inside the home castle (1-2 player games, as in the arcade)
+  if (c.human && !G.attract && G.nPlayers <= 2) {
+    const [tx, ty] = toWorld(c, KU, KV + 34);
+    text(String(G.scores[c.pn]), tx, ty, 13, c.col, 'center', 6);
+  }
+  if (!G.attract) { const [lx, ly] = toWorld(c, KU, KV - 34); text(c.human ? 'P' + (c.pn + 1) : 'CPU', lx, ly, 11, `rgba(${c.rgb},0.7)`, 'center', 0, 600); }
+}
+function drawShield(c) {
+  if (!c.alive) return;
+  const sh = shieldInfo(c);
+  const [ua, va] = pathLocal(clamp(c.s, SH_HL, PLEN - SH_HL) - SH_HL);
+  ctx.lineCap = 'round';
+  // faint track
+  ctx.strokeStyle = `rgba(${c.rgb},0.06)`; ctx.lineWidth = 2; ctx.beginPath();
+  for (let i = 0; i < PATH_SAMPLES.length; i += 3) { const p = PATH_SAMPLES[i], [x, y] = toWorld(c, p[1], p[2]); ctx[i ? 'lineTo' : 'moveTo'](x, y); } ctx.stroke();
+  ctx.beginPath();
+  for (let s = -SH_HL; s <= SH_HL; s += 4) { const [u, v] = pathLocal(clamp(c.s, SH_HL, PLEN - SH_HL) + s), [x, y] = toWorld(c, u, v); ctx[s === -SH_HL ? 'moveTo' : 'lineTo'](x, y); }
+  const hot = c.catchDown || c.held;
+  glow(c.col, c.flash || hot ? 26 : 14); ctx.strokeStyle = c.col; ctx.lineWidth = SH_R * 2; ctx.stroke();
+  ctx.shadowBlur = 0; ctx.strokeStyle = hot ? '#fff' : 'rgba(255,255,255,0.6)'; ctx.lineWidth = hot ? 4 : 2.5; ctx.stroke();
+  ctx.lineCap = 'butt';
+  void ua; void va; void sh;
+}
+function drawBalls() {
+  for (const b of G.balls) {
+    // trail
+    for (let i = 0; i < b.trail.length; i++) {
+      const [x, y] = b.trail[i], a = i / b.trail.length;
+      ctx.fillStyle = `rgba(255,${120 + a * 80 | 0},40,${a * 0.35})`; ctx.beginPath(); ctx.arc(x, y, BALL_R * a, 0, TAU); ctx.fill();
+    }
+    const pw = b.held === null ? ballPower(b) : 1;
+    ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.spin);
+    glow(pw > 1 ? '#ffffff' : '#ff8a20', pw > 1 ? 30 : 20);
+    const g = ctx.createRadialGradient(0, 0, 1, 0, 0, BALL_R + 3);
+    g.addColorStop(0, '#ffffff'); g.addColorStop(0.35, '#ffe27a'); g.addColorStop(0.75, '#ff7a1a'); g.addColorStop(1, 'rgba(255,60,0,0)');
+    ctx.fillStyle = g; ctx.beginPath();
+    for (let i = 0; i < 12; i++) { const r = i % 2 ? BALL_R * 0.75 : BALL_R + 3, a = i * TAU / 12; ctx[i ? 'lineTo' : 'moveTo'](Math.cos(a) * r, Math.sin(a) * r); }
+    ctx.closePath(); ctx.fill(); ctx.restore(); ctx.shadowBlur = 0;
+  }
+}
+function drawDragon() {
+  const d = G.dragon; if (!d || d.mode === 'gone') return;
+  const dir = d.vx >= 0 ? 1 : -1, fl = Math.sin(d.flap);
+  ctx.save(); ctx.translate(d.x, d.y); ctx.scale(dir, 1);
+  glow('#ff5a3c', 16); ctx.strokeStyle = '#ff6a4a'; ctx.fillStyle = 'rgba(120,20,30,0.85)'; ctx.lineWidth = 2;
+  // tail
+  ctx.beginPath(); ctx.moveTo(-18, 2);
+  for (let i = 1; i <= 6; i++) ctx.lineTo(-18 - i * 9, 2 + Math.sin(d.t * 0.15 - i * 0.8) * 6);
+  ctx.stroke();
+  // wings
+  ctx.beginPath(); ctx.moveTo(-8, -4); ctx.lineTo(-22, -26 - fl * 16); ctx.lineTo(-4, -16 - fl * 8); ctx.lineTo(8, -30 - fl * 18); ctx.lineTo(10, -4); ctx.closePath(); ctx.fill(); ctx.stroke();
+  // body + head
+  ctx.beginPath(); ctx.ellipse(0, 2, 20, 9, 0, 0, TAU); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(14, -2); ctx.quadraticCurveTo(22, -12, 32, -6); ctx.lineTo(36, 2); ctx.lineTo(22, 6); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.shadowBlur = 0; ctx.fillStyle = '#ffe060'; ctx.beginPath(); ctx.arc(27, -4, 1.8, 0, TAU); ctx.fill();
+  if (d.carry) { glow('#ff9a20', 18); ctx.fillStyle = '#ffd060'; ctx.beginPath(); ctx.arc(38, 3, 5 + Math.sin(d.t * 0.4), 0, TAU); ctx.fill(); }
+  ctx.restore(); ctx.shadowBlur = 0;
+}
+function drawParticles() {
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of G.particles) { ctx.globalAlpha = Math.max(0, p.life / p.max); ctx.fillStyle = `rgb(${p.rgb})`; ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size); }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function text(s, x, y, size, col, align = 'center', blur = 12, weight = 700) {
+  ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  glow(col, blur); ctx.fillStyle = col; ctx.fillText(s, x, y); ctx.shadowBlur = 0;
+}
+const CTRL_TXT = ['P1  MOUSE + CLICK  or  A / D + W', 'P2  ← / →  + ↑', 'P3  J / L  + I', 'P4  , / .  + /'];
+function drawHUD() {
+  text('HI ' + hi, CX, 22, 16, '#ffd84a', 'center', 8);
+  if (G.nPlayers <= 2) text('BATTLE ' + G.battle + (G.level ? '   LEVEL ' + G.level : ''), CX, 44, 13, 'rgba(255,170,90,0.85)', 'center', 4, 600);
+  else text(G.nPlayers + '-PLAYER FREE-FOR-ALL', CX, 44, 13, 'rgba(255,170,90,0.85)', 'center', 4, 600);
+  const col = 'rgba(200,180,255,0.55)';
+  if (G.nPlayers === 1) {
+    text('MOVE: MOUSE  or  ← →  /  A D      CATCH: HOLD CLICK / ↑ / W / SPACE', CX, H - 28, 10.5, col, 'center', 0, 500);
+  } else {
+    text(CTRL_TXT.slice(0, 2).join('    '), CX, H - 28, 10.5, col, 'center', 0, 500);
+    if (G.nPlayers > 2) text(CTRL_TXT.slice(2, G.nPlayers).join('    '), CX, 64, 10.5, col, 'center', 0, 500);
+  }
+  text('HOLD = CATCH  •  LET GO = THROW  •  P PAUSE  •  M SOUND' + (Snd.muted ? ' (OFF)' : ''), CX, H - 12, 10, col, 'center', 0, 500);
+  if (G.msgT > 0) { ctx.globalAlpha = Math.min(1, G.msgT / 20); text(G.msg, CX, CY + 130, 20, '#ffffff', 'center', 16); ctx.globalAlpha = 1; }
+}
+function menuRect(i) { return { x: CX - 150, y: 300 + i * 52, w: 300, h: 42 }; }
+function drawTitle() {
+  ctx.fillStyle = 'rgba(6,2,16,0.62)'; ctx.fillRect(0, 0, W, H);
+  text('WARLORDS', CX, 150, 84, '#ff8a2a', 'center', 34, 800);
+  text('WARLORDS', CX, 150, 84, 'rgba(255,255,255,0.3)', 'center', 0, 800);
+  text('A TRIBUTE TO THE 1980 ATARI ARCADE CLASSIC', CX, 206, 13, 'rgba(255,216,74,0.85)', 'center', 6, 600);
+  text('DEFEND YOUR KING  •  BREAK THEIR WALLS', CX, 236, 13, 'rgba(255,255,255,0.7)', 'center', 0, 500);
+  for (let i = 0; i < 4; i++) {
+    const r = menuRect(i), sel = G.menu === i, col = CORNERS[i].col;
+    ctx.lineWidth = 2; glow(sel ? col : 'transparent', 14);
+    ctx.strokeStyle = sel ? col : 'rgba(200,180,255,0.25)'; ctx.fillStyle = sel ? `rgba(${CORNERS[i].rgb},0.14)` : 'rgba(0,0,0,0.35)';
+    ctx.beginPath(); ctx.roundRect ? ctx.roundRect(r.x, r.y, r.w, r.h, 10) : ctx.rect(r.x, r.y, r.w, r.h); ctx.fill(); ctx.stroke(); ctx.shadowBlur = 0;
+    text((sel ? '▸ ' : '') + (i + 1) + ' PLAYER' + (i ? 'S' : '') + (sel ? ' ◂' : ''), CX, r.y + r.h / 2 + 1, 21, sel ? '#fff' : 'rgba(220,210,255,0.6)', 'center', sel ? 10 : 0);
+  }
+  if (Math.floor(G.frame / 30) % 2 === 0) text('PRESS ENTER OR CLICK TO START', CX, 524, 14, '#ffffff', 'center', 10, 600);
+  const lines = [
+    [CTRL_TXT[0] + '      ' + CTRL_TXT[1], '#b8f6ff'],
+    [CTRL_TXT[2] + '      ' + CTRL_TXT[3], '#b8f6ff'],
+    ['1 PLAYER: ANY KEY SET WORKS  •  GAMEPADS: STICK + A  •  P PAUSE  •  M SOUND', 'rgba(200,190,255,0.8)'],
+    ['HOLD THE POWER STONE TO CATCH A FIREBALL, LET GO TO HURL IT', 'rgba(255,200,120,0.85)'],
+    ['BRICK 125  •  WARLORD 1000  •  BLACK KNIGHT 2500  •  WIN 5000 × LEVEL', 'rgba(255,200,120,0.85)'],
+    ['EMPTY CORNERS ARE BLACK KNIGHTS  •  3-4 PLAYERS: FREE-FOR-ALL', 'rgba(200,190,255,0.7)'],
+  ];
+  lines.forEach((l, i) => text(l[0], CX, 566 + i * 25, 11.5, l[1], 'center', 0, 500));
+  text('HI ' + hi, CX, 22, 16, '#ffd84a', 'center', 8);
+}
+function drawOverlayCenter(lines) {
+  ctx.fillStyle = 'rgba(6,2,16,0.6)'; ctx.fillRect(250, CY - 90, W - 500, 180);
+  lines.forEach((l, i) => text(l[0], CX, CY - 22 * (lines.length - 1) + i * 44, l[1], l[2], 'center', 18));
+}
+function render() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  const sx = G.shake ? rand(-G.shake, G.shake) : 0, sy = G.shake ? rand(-G.shake, G.shake) : 0;
+  ctx.setTransform(scale, 0, 0, scale, offX + sx * scale, offY + sy * scale);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+  drawBackground();
+  for (const c of G.castles) drawCastle(c);
+  for (const c of G.castles) drawShield(c);
+  drawBalls(); drawDragon(); drawParticles();
+  const v = ctx.createRadialGradient(CX, CY, 300, CX, CY, 720);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,0.45)'); ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+  if (G.state === 'title') drawTitle();
+  else {
+    drawHUD();
+    if (G.state === 'ready') {
+      const n = 3 - Math.floor(G.stateT / 60);
+      drawOverlayCenter([[G.battle > 1 ? 'BATTLE ' + G.battle : 'GET READY', 34, '#ff8a2a'], [String(Math.max(1, n)), 48, '#ffffff']]);
+    }
+    if (G.state === 'battleEnd' && G.endT > 30) {
+      const w = G.winner, name = w ? (w.human ? 'PLAYER ' + (w.pn + 1) : 'THE BLACK KNIGHT') : 'NOBODY';
+      const L = [[name + ' WINS', 36, w ? w.col : '#fff']];
+      if (G.bonusText) L.push([G.bonusText, 18, '#ffd84a']);
+      drawOverlayCenter(L);
+    }
+    if (G.state === 'gameover') {
+      const w = G.winner, L = [['GAME OVER', 52, '#ff3d4a']];
+      if (G.nPlayers > 2) L.push([(w ? (w.human ? 'PLAYER ' + (w.pn + 1) : 'BLACK KNIGHT') : 'NOBODY') + ' RULES THE REALM', 18, w ? w.col : '#fff']);
+      else L.push([G.nPlayers === 2 ? 'P1 ' + G.scores[0] + '     P2 ' + G.scores[1] : 'SCORE ' + G.scores[0], 20, '#ffffff']);
+      if (G.stateT > 60) L.push(['PRESS ENTER', 15, '#ffd84a']);
+      drawOverlayCenter(L);
+    }
+    if (G.paused) drawOverlayCenter([['PAUSED', 44, '#ffd84a'], ['PRESS P OR CLICK TO RESUME', 15, '#ffffff']]);
+  }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,140,60,0.25)'; ctx.lineWidth = 2; ctx.strokeRect(0, 0, W, H);
+}
+
+// ---------- loop (fixed 60 Hz simulation) ----------
+let last = performance.now(), acc = 0;
+const STEP = 1000 / 60;
+function loop(now) {
+  acc += Math.min(now - last, 100); last = now;
+  try {
+    while (acc >= STEP) { update(); acc -= STEP; }
+    render();
+  } catch (err) { console.error(err); acc = 0; }
+  requestAnimationFrame(loop);
+}
+toTitle();
+requestAnimationFrame(loop);
+window.WL = { G, update, startGame, toTitle, keys, mouse, shieldInfo, kingWorld, spawnBall, killCastle, PLEN, Snd };
+</script>
+</body>
+</html>

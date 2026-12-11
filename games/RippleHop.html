@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>RIPPLE HOP</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none}
+  canvas{display:block;width:100vw;height:100vh;outline:none;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  RIPPLE HOP — a lane-crossing arcade game that plays like Konami/Sega's
+//  1981 arcade Frogger. The hero (Pip), the vehicles, river critters, art, music and
+//  sound effects are all original and generated in the browser.
+//  No ROMs, images, samples or network assets.
+// ============================================================
+const CELL = 48, COLS = 14, W = COLS * CELL, H = 16 * CELL, TAU = Math.PI * 2;      // 672 x 768 (224x256 arcade grid at 3x, 14 x 16 tiles)
+const FONT = '"SF Mono", "Menlo", "Monaco", "Consolas", "Courier New", monospace';
+const FPS = 60;
+// rows, bottom to top: 0 start strip, 1-5 road, 6 median, 7-11 river, 12 home bays
+const ROW_START = 0, ROW_MEDIAN = 6, ROW_BAYS = 12;
+const rowY = r => (14 - r) * CELL + CELL / 2;           // centre y of a play row (row 12 = y 120, row 0 = y 696)
+const BAY_X = [72, 204, 336, 468, 600], BAY_HALF = 36;  // five home bays
+const HOP_FRAMES = 8;
+const TIME_LIMIT = 30;                                  // seconds per frog (arcade: 60 half-second ticks)
+const PTS_STEP = 10, PTS_HOME = 50, PTS_FLY = 200, PTS_LADY = 200, PTS_ALL = 1000, PTS_TICK = 10;  // StrategyWiki / Wikipedia scoring
+const EXTRA_AT = 20000;                                 // a single bonus frog at 20,000
+const FROG_R = 13;                                      // frog collision half-width (px)
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const midi = n => 440 * Math.pow(2, (n - 69) / 12);
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * dpr); cv.height = Math.floor(innerHeight * dpr);
+  scale = Math.min(cv.width / W, cv.height / H);
+  offX = (cv.width - W * scale) / 2; offY = (cv.height - H * scale) / 2;
+}
+addEventListener('resize', resize); resize();
+
+let hi = 10000; try { hi = Math.max(hi, +localStorage.getItem('ripplehop_hi') || 0); } catch (e) {}
+function saveHi() { try { localStorage.setItem('ripplehop_hi', String(hi)); } catch (e) {} }
+
+// ---------- sound (Web Audio, synthesized, original) ----------
+const Snd = {
+  ctx: null, master: null, muted: false, noiseBuf: null, last: {}, musicOn: false, nextT: 0, step: 0, musicLevel: 1,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      this.ctx = new AC(); this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.5; this.master.connect(this.ctx.destination);
+      const len = this.ctx.sampleRate * 2, b = this.ctx.createBuffer(1, len, this.ctx.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noiseBuf = b;
+    } catch (e) { this.ctx = null; }
+  },
+  ok(name, gapMs) { const n = performance.now(); if (this.last[name] && n - this.last[name] < gapMs) return false; this.last[name] = n; return true; },
+  tone(f0, f1, dur, type = 'square', vol = 0.15, delay = 0) {
+    if (!this.ctx || this.muted) return; const c = this.ctx, t = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.03);
+  },
+  noise(dur, vol, freq, type = 'lowpass', q = 1, delay = 0, f1) {
+    if (!this.ctx || this.muted || !this.noiseBuf) return; const c = this.ctx, t = c.currentTime + delay;
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf;
+    const f = c.createBiquadFilter(); f.type = type; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
+    if (f1) f.frequency.exponentialRampToValueAtTime(Math.max(40, f1), t + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(this.master); s.start(t, Math.random()); s.stop(t + dur + 0.05);
+  },
+  seq(notes, bpm, type = 'square', vol = 0.05, oct = 0, delay = 0) {
+    const b = 60 / bpm; let t = delay;
+    for (const [n, l] of notes) { if (n != null) this.tone(midi(n + oct * 12), midi(n + oct * 12), l * b * 0.9, type, vol, t); t += l * b; }
+    return t;
+  },
+  toggleMute() { this.muted = !this.muted; if (this.master) this.master.gain.value = this.muted ? 0 : 0.5; },
+  hop() { if (!this.ok('hop', 25)) return; this.tone(330, 760, 0.07, 'square', 0.05); this.tone(660, 1320, 0.05, 'sine', 0.03, 0.02); },
+  splash() { this.noise(0.5, 0.3, 2800, 'bandpass', 0.8, 0, 300); this.tone(500, 90, 0.35, 'sine', 0.1); [0.1, 0.2].forEach(d => this.tone(300 - d * 400, 90, 0.2, 'sine', 0.05, d)); },
+  squash() { this.noise(0.25, 0.4, 900, 'lowpass', 0.8, 0, 100); this.tone(180, 40, 0.4, 'sawtooth', 0.12); this.tone(90, 35, 0.5, 'square', 0.08, 0.05); },
+  chomp() { this.tone(200, 90, 0.08, 'sawtooth', 0.1); this.tone(180, 70, 0.1, 'square', 0.08, 0.1); this.noise(0.18, 0.2, 1500, 'bandpass', 1, 0.02, 400); },
+  buzz() { this.tone(110, 70, 0.7, 'sawtooth', 0.12); this.tone(113, 60, 0.7, 'square', 0.06); },
+  timeout() { [392, 330, 262, 196].forEach((f, i) => this.tone(f, f * 0.96, 0.16, 'square', 0.07, i * 0.13)); },
+  tick() { this.tone(1500, 1400, 0.04, 'square', 0.04); },
+  home() { this.seq([[72, .25], [76, .25], [79, .25], [84, .5]], 300, 'square', 0.06); this.seq([[60, 1]], 300, 'triangle', 0.08); },
+  fly() { [1568, 2093, 2637].forEach((f, i) => this.tone(f, f, 0.07, 'triangle', 0.08, i * 0.05)); },
+  lady() { this.seq([[79, .25], [83, .25], [86, .25], [91, .5]], 320, 'triangle', 0.08); this.seq([[67, .25], [71, .25], [74, .25], [79, .5]], 320, 'square', 0.03); },
+  pickup() { this.tone(900, 1500, 0.1, 'sine', 0.08); this.tone(1200, 1800, 0.1, 'triangle', 0.05, 0.06); },
+  extra() { [1046, 1318, 1568, 2093, 1568, 2093, 2637].forEach((f, i) => this.tone(f, f, 0.08, 'square', 0.05, i * 0.07)); },
+  allHome() {
+    const m = [[72, .25], [76, .25], [79, .25], [84, .5], [79, .25], [84, .25], [88, .5], [84, .25], [88, .25], [91, 1.5]];
+    this.seq(m, 230, 'square', 0.05); this.seq(m, 230, 'triangle', 0.04, -1); this.seq([[48, 2], [53, 2], [55, 2.5]], 230, 'triangle', 0.08);
+  },
+  croc() { this.tone(140, 60, 0.18, 'sawtooth', 0.06); },
+  otter() { this.noise(0.18, 0.12, 2200, 'bandpass', 1.2, 0, 500); this.tone(900, 500, 0.1, 'triangle', 0.04); },
+  start() {
+    const mel = [[60, .5], [64, .5], [67, .5], [72, 1], [71, .5], [67, .5], [69, .5], [71, 1.5], [null, .5],
+      [65, .5], [69, .5], [72, .5], [77, 1], [76, .5], [72, .5], [74, .5], [79, 2]];
+    const bass = [[36, 2], [43, 2], [41, 2], [47, 2], [41, 2], [48, 2], [43, 3]];
+    this.seq(mel, 210, 'square', 0.04); this.seq(mel, 210, 'triangle', 0.03, -1); this.seq(bass, 210, 'triangle', 0.08);
+  },
+  over() { const m = [[67, .5], [64, .5], [60, .5], [55, 1.5]]; this.seq(m, 150, 'square', 0.05); this.seq([[43, 2]], 150, 'triangle', 0.1); },
+  // background loop: a bouncy original bass + arp pattern; speeds up a little with level; scheduled ahead of the audio clock
+  musicTick() {
+    if (!this.ctx || this.muted) return;
+    const c = this.ctx; if (!this.musicOn) { this.nextT = 0; return; }
+    if (this.nextT < c.currentTime) this.nextT = c.currentTime + 0.05;
+    const beat = 60 / (118 + Math.min(40, (this.musicLevel - 1) * 4)) / 2;   // eighth notes
+    while (this.nextT < c.currentTime + 0.25) {
+      const s = this.step++, bar = (s >> 4) & 3, pos = s & 15, t = this.nextT - c.currentTime;
+      const root = [48, 53, 55, 50][bar];
+      if (pos % 4 === 0) this.tone(midi(root - 12), midi(root - 12), beat * 1.6, 'triangle', 0.07, t);
+      if (pos % 2 === 1) { const arp = [0, 7, 12, 7, 15, 12, 7, 3][(pos >> 1) % 8]; this.tone(midi(root + 12 + arp), midi(root + 12 + arp), beat * 0.8, 'square', 0.018, t); }
+      if (pos === 6 || pos === 14) this.noise(0.04, 0.03, 7000, 'highpass', 1, t);
+      this.nextT += beat;
+    }
+  },
+};
+
+// ---------- sprite baking: every critter is drawn here in code, then cached with its neon glow ----------
+const SS = 2, PAD = 12;
+function mk(w, h, fn) {
+  const c = document.createElement('canvas'); c.width = (w + PAD * 2) * SS; c.height = (h + PAD * 2) * SS;
+  const g = c.getContext('2d'); g.scale(SS, SS); g.translate(w / 2 + PAD, h / 2 + PAD); g.lineJoin = 'round'; g.lineCap = 'round';
+  fn(g, w, h); return { c, w: w + PAD * 2, h: h + PAD * 2, fc: null };
+}
+function flipped(s) {
+  if (!s.fc) { const c = document.createElement('canvas'); c.width = s.c.width; c.height = s.c.height; const g = c.getContext('2d'); g.translate(c.width, 0); g.scale(-1, 1); g.drawImage(s.c, 0, 0); s.fc = c; }
+  return s.fc;
+}
+function put(s, x, y, o) {   // o: {flip, rot, alpha, sc}
+  const sc = (o && o.sc) || 1, a = o && o.alpha != null ? o.alpha : 1;
+  if (a <= 0) return;
+  const src = o && o.flip ? flipped(s) : s.c;
+  if (a !== 1) ctx.globalAlpha = a;
+  if (o && o.rot) { ctx.save(); ctx.translate(x, y); ctx.rotate(o.rot); ctx.drawImage(src, -s.w * sc / 2, -s.h * sc / 2, s.w * sc, s.h * sc); ctx.restore(); }
+  else ctx.drawImage(src, x - s.w * sc / 2, y - s.h * sc / 2, s.w * sc, s.h * sc);
+  if (a !== 1) ctx.globalAlpha = 1;
+}
+function glowOn(g, col, b) { g.shadowColor = col; g.shadowBlur = b; }
+function rr(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+function ell(g, x, y, rx, ry, rot = 0) { g.beginPath(); g.ellipse(x, y, rx, ry, rot, 0, TAU); }
+
+const SP = {};
+// ----- hero "Pip": a glowing lime hopper with periscope eyes, folded hind legs and a spring tail (drawn facing up) -----
+function drawHopper(g, pose, body, belly, eyeCol, bow) {
+  // pose 0 = sitting, 1 = mid-leap (legs stretched)
+  glowOn(g, body, 10);
+  g.fillStyle = body; g.strokeStyle = '#eaffd8'; g.lineWidth = 1.2;
+  // spring tail
+  g.strokeStyle = '#38e8ff'; g.lineWidth = 2; g.beginPath(); const ty = pose ? 20 : 15;
+  g.moveTo(0, ty - 4); for (let i = 0; i < 4; i++) g.lineTo(i % 2 ? -4 : 4, ty + i * 2.5); g.stroke();
+  // hind legs
+  g.fillStyle = body; g.strokeStyle = '#d6ffb0'; g.lineWidth = 1.2;
+  for (const s of [-1, 1]) {
+    if (!pose) { ell(g, s * 13, 7, 5.5, 10, s * -0.35); g.fill(); g.stroke(); ell(g, s * 14, 15, 7, 3.2, 0); g.fill(); g.stroke(); }
+    else { g.lineWidth = 6; g.strokeStyle = body; g.beginPath(); g.moveTo(s * 7, 6); g.lineTo(s * 10, 17); g.lineTo(s * 8, 25); g.stroke(); ell(g, s * 8, 26, 6, 3, 0); g.fillStyle = body; g.fill(); g.lineWidth = 1.2; }
+  }
+  // front legs
+  g.lineWidth = 4.5; g.strokeStyle = body;
+  for (const s of [-1, 1]) { g.beginPath(); if (!pose) { g.moveTo(s * 8, -4); g.lineTo(s * 13, -2); g.lineTo(s * 13, 3); } else { g.moveTo(s * 7, -5); g.lineTo(s * 12, -14); g.lineTo(s * 11, -21); } g.stroke(); }
+  // body
+  g.lineWidth = 1.3; g.strokeStyle = '#eaffd8';
+  const gr = g.createRadialGradient(0, -2, 2, 0, 2, 17); gr.addColorStop(0, belly); gr.addColorStop(1, body);
+  g.fillStyle = gr; ell(g, 0, 3, 13, pose ? 15 : 14); g.fill(); g.stroke();
+  g.shadowBlur = 0;
+  // back stripes
+  g.strokeStyle = 'rgba(10,60,30,.55)'; g.lineWidth = 2;
+  for (let i = 0; i < 3; i++) { g.beginPath(); g.moveTo(-6, 4 + i * 4); g.quadraticCurveTo(0, 7 + i * 4, 6, 4 + i * 4); g.stroke(); }
+  // periscope eyes
+  for (const s of [-1, 1]) {
+    glowOn(g, eyeCol, 6); g.fillStyle = '#ffffff'; ell(g, s * 7, -10, 5.6, 6.2); g.fill();
+    g.shadowBlur = 0; g.fillStyle = eyeCol; ell(g, s * 7, -12, 3.1, 3.4); g.fill();
+    g.fillStyle = '#0a0414'; ell(g, s * 7, -12.4, 1.5, 1.8); g.fill();
+    g.fillStyle = '#fff'; g.fillRect(s * 7 - 2.2, -14.2, 1.4, 1.4);
+  }
+  if (bow) { g.fillStyle = '#ffe14a'; glowOn(g, '#ffe14a', 6); g.beginPath(); g.moveTo(0, -16); g.lineTo(-7, -21); g.lineTo(-7, -12); g.closePath(); g.moveTo(0, -16); g.lineTo(7, -21); g.lineTo(7, -12); g.closePath(); g.fill(); g.shadowBlur = 0; }
+}
+SP.pip = [mk(44, 52, g => drawHopper(g, 0, '#7dff4a', '#d7ff8a', '#ff4fd8')), mk(44, 60, g => drawHopper(g, 1, '#7dff4a', '#d7ff8a', '#ff4fd8'))];
+SP.lulu = [mk(44, 52, g => drawHopper(g, 0, '#ff6ad5', '#ffc4f0', '#38e8ff', true)), mk(44, 60, g => drawHopper(g, 1, '#ff6ad5', '#ffc4f0', '#38e8ff', true))];
+SP.pipHome = mk(44, 52, g => { g.scale(.8, .8); drawHopper(g, 0, '#7dff4a', '#d7ff8a', '#ff4fd8'); });
+
+// ----- road vehicles (facing right) -----
+function wheel(g, x, y, r) { glowOn(g, '#38e8ff', 6); g.fillStyle = '#05141f'; g.strokeStyle = '#38e8ff'; g.lineWidth = 1.6; ell(g, x, y, r, r); g.fill(); g.stroke(); g.shadowBlur = 0; g.fillStyle = '#38e8ff'; ell(g, x, y, r * .35, r * .35); g.fill(); }
+SP.scooter = mk(40, 28, g => {   // "Scooter": pink pod with a cyan bubble canopy
+  glowOn(g, '#ff3fa4', 10); g.fillStyle = '#ff3fa4'; g.strokeStyle = '#ffd0ec'; g.lineWidth = 1.4; rr(g, -19, -6, 38, 15, 7); g.fill(); g.stroke();
+  g.shadowBlur = 0; g.fillStyle = 'rgba(56,232,255,.85)'; g.beginPath(); g.ellipse(-2, -6, 11, 8, 0, Math.PI, 0); g.fill();
+  g.fillStyle = '#fff6a8'; glowOn(g, '#fff6a8', 8); g.fillRect(16, -3, 4, 5); g.shadowBlur = 0;
+  wheel(g, -11, 9, 5); wheel(g, 11, 9, 5);
+});
+SP.plow = mk(46, 34, g => {   // "Plow": yellow dozer with a magenta blade and tracks
+  glowOn(g, '#ffd23a', 10); g.fillStyle = '#ffd23a'; g.strokeStyle = '#fff2b0'; g.lineWidth = 1.4; rr(g, -18, -10, 28, 16, 3); g.fill(); g.stroke();
+  g.shadowBlur = 0; g.fillStyle = '#2a1b00'; g.fillRect(-12, -7, 11, 7); g.fillStyle = '#38e8ff'; g.fillRect(-11, -6, 9, 5);
+  glowOn(g, '#ff2fb3', 9); g.fillStyle = '#ff2fb3'; g.strokeStyle = '#ffc4ec'; g.beginPath(); g.moveTo(14, -15); g.lineTo(22, -13); g.lineTo(22, 11); g.lineTo(14, 13); g.closePath(); g.fill(); g.stroke(); g.shadowBlur = 0;
+  glowOn(g, '#38e8ff', 6); g.fillStyle = '#06161f'; g.strokeStyle = '#38e8ff'; g.lineWidth = 1.6; rr(g, -20, 5, 34, 10, 5); g.fill(); g.stroke();
+  g.shadowBlur = 0; g.fillStyle = '#38e8ff'; for (let i = 0; i < 5; i++) g.fillRect(-14 + i * 7, 9, 2, 2);
+});
+SP.cruiser = mk(46, 28, g => {   // "Cruiser": violet coupe
+  glowOn(g, '#a45bff', 10); g.fillStyle = '#a45bff'; g.strokeStyle = '#e4ccff'; g.lineWidth = 1.4;
+  g.beginPath(); g.moveTo(-21, 7); g.lineTo(-21, -1); g.lineTo(-10, -4); g.lineTo(-4, -11); g.lineTo(8, -11); g.lineTo(14, -4); g.lineTo(21, -2); g.lineTo(21, 7); g.closePath(); g.fill(); g.stroke();
+  g.shadowBlur = 0; g.fillStyle = 'rgba(56,232,255,.85)'; g.beginPath(); g.moveTo(-3, -4); g.lineTo(-1, -9); g.lineTo(7, -9); g.lineTo(11, -4); g.closePath(); g.fill();
+  g.fillStyle = '#ff5050'; g.fillRect(-21, 0, 3, 4); glowOn(g, '#fff6a8', 8); g.fillStyle = '#fff6a8'; g.fillRect(18, 0, 3, 4); g.shadowBlur = 0;
+  wheel(g, -12, 8, 5); wheel(g, 12, 8, 5);
+});
+SP.comet = mk(46, 24, g => {   // "Comet": low white-cyan racer with a tail fin and stripe
+  glowOn(g, '#e8fbff', 10); g.fillStyle = '#e8fbff'; g.strokeStyle = '#ffffff'; g.lineWidth = 1.2;
+  g.beginPath(); g.moveTo(-22, 6); g.lineTo(-22, -7); g.lineTo(-17, -7); g.lineTo(-14, 0); g.lineTo(0, -2); g.lineTo(8, -7); g.lineTo(14, -2); g.lineTo(23, 2); g.lineTo(23, 7); g.closePath(); g.fill(); g.stroke();
+  g.shadowBlur = 0; g.fillStyle = '#ff2fb3'; g.fillRect(-12, 1, 30, 2.5); g.fillStyle = '#12304a'; g.beginPath(); g.moveTo(1, -2); g.lineTo(7, -6); g.lineTo(11, -2); g.closePath(); g.fill();
+  wheel(g, -13, 8, 4.5); wheel(g, 14, 8, 4.5);
+});
+SP.hauler = mk(92, 34, g => {   // "Hauler": orange truck with a glowing cargo box
+  glowOn(g, '#ff8a2a', 10); g.fillStyle = '#ff8a2a'; g.strokeStyle = '#ffd8b0'; g.lineWidth = 1.4;
+  rr(g, -44, -14, 56, 26, 3); g.fill(); g.stroke();
+  g.beginPath(); g.moveTo(15, -8); g.lineTo(28, -8); g.lineTo(40, 1); g.lineTo(44, 1); g.lineTo(44, 12); g.lineTo(15, 12); g.closePath(); g.fill(); g.stroke();
+  g.shadowBlur = 0; g.fillStyle = 'rgba(56,232,255,.85)'; g.beginPath(); g.moveTo(21, -5); g.lineTo(27, -5); g.lineTo(34, 1); g.lineTo(21, 1); g.closePath(); g.fill();
+  g.strokeStyle = '#2b1100'; g.lineWidth = 2; for (let i = 0; i < 4; i++) { g.beginPath(); g.moveTo(-36 + i * 13, -10); g.lineTo(-36 + i * 13, 8); g.stroke(); }
+  wheel(g, -30, 13, 5.5); wheel(g, -12, 13, 5.5); wheel(g, 30, 13, 5.5);
+});
+
+// ----- river: logs, crocodile, snake, otter, turtles -----
+function logSprite(len) {
+  const w = len * CELL - 6;
+  return mk(w, 34, g => {
+    glowOn(g, '#ffa63a', 9); g.strokeStyle = '#ffd08a'; g.lineWidth = 1.6;
+    const gr = g.createLinearGradient(0, -17, 0, 17); gr.addColorStop(0, '#8a5222'); gr.addColorStop(.5, '#5a3016'); gr.addColorStop(1, '#3a1d0c');
+    g.fillStyle = gr; rr(g, -w / 2, -16, w, 32, 15); g.fill(); g.stroke(); g.shadowBlur = 0;
+    g.strokeStyle = 'rgba(255,190,110,.35)'; g.lineWidth = 1.4;
+    for (let i = 0; i < len * 2; i++) { const x = -w / 2 + 24 + i * (w - 48) / Math.max(1, len * 2 - 1), y = (i % 2 ? 6 : -6); g.beginPath(); g.moveTo(x - 7, y); g.lineTo(x + 7, y + (i % 3 - 1) * 1.5); g.stroke(); }
+    for (const s of [-1, 1]) { g.strokeStyle = '#ffd08a'; g.lineWidth = 1.2; ell(g, s * (w / 2 - 14), 0, 7, 10); g.stroke(); ell(g, s * (w / 2 - 14), 0, 3, 5); g.stroke(); }
+  });
+}
+SP.log = { 3: logSprite(3), 4: logSprite(4), 6: logSprite(6) };
+function crocSprite(open) {   // "Snapjaw": teal river crocodile, head on the right
+  const w = 4 * CELL - 8;
+  return mk(w, 44, g => {
+    glowOn(g, '#38ff9c', 9); g.fillStyle = '#1aa56b'; g.strokeStyle = '#b8ffd8'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(-w / 2, 0); g.lineTo(-w / 2 + 34, -9); g.lineTo(-20, -14); g.lineTo(34, -13); g.lineTo(w / 2 - 6, -7); g.lineTo(w / 2, -5);
+    if (open) { g.lineTo(w / 2 - 36, -2); } else { g.lineTo(w / 2, 6); g.lineTo(w / 2 - 6, 8); }
+    g.lineTo(34, 13); g.lineTo(-20, 14); g.lineTo(-w / 2 + 34, 9); g.closePath(); g.fill(); g.stroke();
+    if (open) {   // lower jaw hanging open, red mouth and teeth
+      g.fillStyle = '#c41b4a'; g.beginPath(); g.moveTo(w / 2 - 36, -2); g.lineTo(w / 2, -5); g.lineTo(w / 2 - 2, 8); g.lineTo(w / 2 - 8, 17); g.lineTo(w / 2 - 38, 11); g.closePath(); g.fill();
+      g.fillStyle = '#1aa56b'; g.beginPath(); g.moveTo(w / 2 - 38, 11); g.lineTo(w / 2 - 8, 17); g.lineTo(w / 2 - 4, 21); g.lineTo(w / 2 - 40, 15); g.closePath(); g.fill();
+      g.fillStyle = '#fff'; for (let i = 0; i < 4; i++) { g.beginPath(); g.moveTo(w / 2 - 8 - i * 7, -4); g.lineTo(w / 2 - 5 - i * 7, 3); g.lineTo(w / 2 - 11 - i * 7, 3); g.fill(); }
+    }
+    g.shadowBlur = 0; g.fillStyle = '#0d6b44';
+    for (let i = 0; i < 7; i++) { g.beginPath(); g.moveTo(-w / 2 + 40 + i * 16, -8); g.lineTo(-w / 2 + 46 + i * 16, -15); g.lineTo(-w / 2 + 52 + i * 16, -8); g.fill(); }
+    g.fillStyle = '#ffe14a'; ell(g, w / 2 - 44, -11, 4, 3.4); g.fill(); g.fillStyle = '#100'; g.fillRect(w / 2 - 45, -13, 2, 4);
+  });
+}
+SP.croc = [crocSprite(false), crocSprite(true)];
+function snakeSprite(ph, len) {   // "Zigzag": magenta snake, head on the right
+  const w = len;
+  return mk(w, 26, g => {
+    glowOn(g, '#ff44c8', 8); g.strokeStyle = '#ff44c8'; g.lineWidth = 8; g.beginPath();
+    for (let i = 0; i <= 20; i++) { const x = -w / 2 + 4 + i * (w - 18) / 20, y = Math.sin(i * 0.9 + ph) * 6; i ? g.lineTo(x, y) : g.moveTo(x, y); }
+    g.stroke(); g.shadowBlur = 0; g.strokeStyle = '#ffe14a'; g.lineWidth = 2; g.setLineDash([4, 8]); g.beginPath();
+    for (let i = 0; i <= 20; i++) { const x = -w / 2 + 4 + i * (w - 18) / 20, y = Math.sin(i * 0.9 + ph) * 6; i ? g.lineTo(x, y) : g.moveTo(x, y); } g.stroke(); g.setLineDash([]);
+    const hx = w / 2 - 6, hy = Math.sin(20 * 0.9 + ph) * 6;
+    glowOn(g, '#ff44c8', 8); g.fillStyle = '#ff77d8'; ell(g, hx, hy, 9, 7); g.fill(); g.shadowBlur = 0;
+    g.fillStyle = '#ffe14a'; ell(g, hx + 1, hy - 3, 2.4, 2.4); g.fill(); g.fillStyle = '#100'; g.fillRect(hx + 1, hy - 5, 1.6, 4);
+    g.strokeStyle = '#ff2040'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(hx + 9, hy); g.lineTo(hx + 14, hy); g.lineTo(hx + 17, hy - 2); g.moveTo(hx + 14, hy); g.lineTo(hx + 17, hy + 2); g.stroke();
+  });
+}
+SP.snake = [0, 1.6, 3.2, 4.8].map(p => snakeSprite(p, 2.5 * CELL));
+SP.otter = mk(46, 26, g => {   // "Dasher": cyan-brown otter
+  glowOn(g, '#38e8ff', 8); g.fillStyle = '#a0623a'; g.strokeStyle = '#ffd0a8'; g.lineWidth = 1.4;
+  g.beginPath(); g.moveTo(-22, 2); g.quadraticCurveTo(-14, -8, 0, -7); g.quadraticCurveTo(10, -8, 16, -9); g.lineTo(22, -4); g.lineTo(21, 4); g.quadraticCurveTo(0, 12, -22, 2); g.closePath(); g.fill(); g.stroke();
+  g.shadowBlur = 0; g.fillStyle = '#e8c49a'; ell(g, 16, 0, 6, 5); g.fill(); g.fillStyle = '#100'; ell(g, 21, -3, 2, 2); g.fill(); ell(g, 14, -5, 1.6, 1.6); g.fill();
+  g.strokeStyle = '#fff'; g.lineWidth = 1; g.beginPath(); g.moveTo(22, 0); g.lineTo(28, -2); g.moveTo(22, 1); g.lineTo(28, 3); g.stroke();
+});
+function turtleSprite(state, frame) {   // "Shellback": teal glowing turtle, head on the left
+  return mk(44, 42, g => {
+    if (state === 2) { g.strokeStyle = 'rgba(120,230,255,.5)'; g.lineWidth = 1.5; for (let i = 0; i < 3; i++) { ell(g, 0, 0, 6 + i * 6 + frame * 2, 3 + i * 3); g.stroke(); } return; }
+    const sc = state === 1 ? .78 : 1; g.scale(sc, sc);
+    if (state === 1) g.globalAlpha = .6;
+    glowOn(g, '#19e6c0', 9); g.fillStyle = '#19e6c0'; g.strokeStyle = '#d0fff3'; g.lineWidth = 1.4;
+    const fl = frame ? 3 : -3;
+    for (const [fx, fy, s] of [[-9, -1, -1], [-9, 1, 1], [11, -1, -1], [11, 1, 1]]) { ell(g, fx + (fx > 0 ? -fl * .3 : fl * .3), s * 17, 7, 4, s * (fx > 0 ? .5 : -.5) + fl * .05); g.fill(); g.stroke(); }
+    g.beginPath(); g.moveTo(-17, -4); g.lineTo(-27, -4); g.lineTo(-30, 0); g.lineTo(-27, 4); g.lineTo(-17, 4); g.fill(); g.stroke();   // neck + head
+    ell(g, 16, 0, 5, 3); g.fill();
+    const gr = g.createRadialGradient(-3, -4, 3, 0, 0, 20); gr.addColorStop(0, '#ffcf5a'); gr.addColorStop(.55, '#0fa58a'); gr.addColorStop(1, '#075a55');
+    g.fillStyle = gr; ell(g, 0, 0, 19, 16); g.fill(); g.stroke(); g.shadowBlur = 0;
+    g.strokeStyle = 'rgba(210,255,240,.6)'; g.lineWidth = 1.2; ell(g, 0, 0, 9, 8); g.stroke();
+    for (let i = 0; i < 6; i++) { const a = i * TAU / 6 + .5; g.beginPath(); g.moveTo(Math.cos(a) * 9, Math.sin(a) * 8); g.lineTo(Math.cos(a) * 18, Math.sin(a) * 15); g.stroke(); }
+    g.fillStyle = '#100'; ell(g, -27, -2, 1.5, 1.5); g.fill();
+    g.globalAlpha = 1;
+  });
+}
+SP.turtle = [0, 1, 2].map(s => [0, 1].map(f => turtleSprite(s, f)));
+SP.crocHead = [0, 1].map(open => mk(64, 60, g => {   // bay crocodile head, facing down out of the wall
+  glowOn(g, '#38ff9c', 10); g.fillStyle = '#1aa56b'; g.strokeStyle = '#b8ffd8'; g.lineWidth = 1.5;
+  g.beginPath(); g.moveTo(-17, -28); g.lineTo(17, -28); g.lineTo(21, 4); g.lineTo(13, 26); g.lineTo(-13, 26); g.lineTo(-21, 4); g.closePath(); g.fill(); g.stroke(); g.shadowBlur = 0;
+  if (open) { g.fillStyle = '#c41b4a'; g.beginPath(); g.moveTo(-12, 10); g.lineTo(12, 10); g.lineTo(10, 26); g.lineTo(-10, 26); g.closePath(); g.fill(); g.fillStyle = '#fff'; for (let i = 0; i < 4; i++) { g.beginPath(); g.moveTo(-11 + i * 7, 10); g.lineTo(-8 + i * 7, 17); g.lineTo(-5 + i * 7, 10); g.fill(); g.beginPath(); g.moveTo(-10 + i * 7, 26); g.lineTo(-7 + i * 7, 19); g.lineTo(-4 + i * 7, 26); g.fill(); } }
+  else { g.strokeStyle = '#0d6b44'; g.lineWidth = 2; g.beginPath(); g.moveTo(-12, 20); g.lineTo(12, 20); g.stroke(); }
+  g.fillStyle = '#ffe14a'; ell(g, -12, -6, 5, 4.5); g.fill(); ell(g, 12, -6, 5, 4.5); g.fill(); g.fillStyle = '#100'; g.fillRect(-13, -8, 2, 5); g.fillRect(11, -8, 2, 5);
+}));
+SP.fly = [0, 1].map(f => mk(30, 30, g => {   // "Glimmer": a glowing firefly
+  glowOn(g, '#fff06a', 12); g.fillStyle = 'rgba(190,240,255,.8)'; ell(g, -6, f ? -9 : -5, 7, 3.4, -.6); g.fill(); ell(g, 6, f ? -9 : -5, 7, 3.4, .6); g.fill();
+  g.fillStyle = '#fff06a'; ell(g, 0, 3, 4.5, 6); g.fill(); g.shadowBlur = 0; g.fillStyle = '#ff9a1a'; ell(g, 0, 7, 3, 3); g.fill();
+  g.fillStyle = '#ff2fb3'; ell(g, 0, -4, 3, 3); g.fill();
+}));
+
+// ----- static backdrop and wave overlay (neon night: lilac pavers, dark road, midnight river, hedge-wall bays) -----
+function bakeBackdrop() {
+  const c = document.createElement('canvas'); c.width = W * SS; c.height = H * SS; const g = c.getContext('2d'); g.scale(SS, SS);
+  g.fillStyle = '#040212'; g.fillRect(0, 0, W, H);
+  // river + bay zone
+  const rg = g.createLinearGradient(0, 144, 0, 384); rg.addColorStop(0, '#04304f'); rg.addColorStop(1, '#021a3a'); g.fillStyle = rg; g.fillRect(0, 144, W, 240);
+  // home-bay wall
+  g.fillStyle = '#0a0a2e'; g.fillRect(0, 96, W, 48);
+  for (let i = 0; i < 14; i++) for (let j = 0; j < 1; j++) { g.strokeStyle = 'rgba(160,100,255,.22)'; g.strokeRect(i * CELL + .5, 96.5, CELL - 1, 47); }
+  for (let i = 0; i < 5; i++) {
+    const x = BAY_X[i];
+    const bg = g.createLinearGradient(0, 100, 0, 144); bg.addColorStop(0, '#02131f'); bg.addColorStop(1, '#055a5a');
+    g.fillStyle = bg; g.fillRect(x - BAY_HALF, 100, BAY_HALF * 2, 44);
+    g.shadowColor = '#38e8ff'; g.shadowBlur = 10; g.strokeStyle = '#38e8ff'; g.lineWidth = 2; g.beginPath(); g.moveTo(x - BAY_HALF, 144); g.lineTo(x - BAY_HALF, 100); g.lineTo(x + BAY_HALF, 100); g.lineTo(x + BAY_HALF, 144); g.stroke(); g.shadowBlur = 0;
+    // lily pad
+    g.fillStyle = '#10a060'; g.beginPath(); g.ellipse(x, 136, 22, 6, 0, 0, TAU); g.fill(); g.strokeStyle = '#7dffb0'; g.lineWidth = 1; g.stroke();
+  }
+  g.shadowColor = '#a45bff'; g.shadowBlur = 8; g.strokeStyle = '#a45bff'; g.lineWidth = 2; g.beginPath(); g.moveTo(0, 97); g.lineTo(W, 97); g.stroke(); g.shadowBlur = 0;
+  // pavers helper
+  function pavers(y, h, base, line) {
+    g.fillStyle = base; g.fillRect(0, y, W, h);
+    g.strokeStyle = line; g.lineWidth = 1;
+    for (let i = 0; i < 14 * 2; i++) { const x = i * CELL / 2; g.beginPath(); g.moveTo(x + .5, y); g.lineTo(x + .5, y + h); g.stroke(); }
+    for (let j = 0; j <= 2; j++) { g.beginPath(); g.moveTo(0, y + j * h / 2 + .5); g.lineTo(W, y + j * h / 2 + .5); g.stroke(); }
+    g.shadowColor = '#ff2fb3'; g.shadowBlur = 8; g.strokeStyle = '#ff2fb3'; g.lineWidth = 2; g.beginPath(); g.moveTo(0, y + 1); g.lineTo(W, y + 1); g.moveTo(0, y + h - 1); g.lineTo(W, y + h - 1); g.stroke(); g.shadowBlur = 0;
+  }
+  pavers(384, 48, '#1b0f3c', 'rgba(255,120,220,.18)');   // median (row 6)
+  pavers(672, 48, '#10213f', 'rgba(56,232,255,.18)');     // start strip (row 0)
+  // road
+  g.fillStyle = '#0c0a18'; g.fillRect(0, 432, W, 240);
+  for (let i = 1; i < 5; i++) {
+    const y = 432 + i * CELL; g.strokeStyle = 'rgba(255,200,60,.55)'; g.lineWidth = 2; g.setLineDash([22, 18]); g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); g.setLineDash([]);
+  }
+  // HUD bands
+  g.fillStyle = '#05030f'; g.fillRect(0, 0, W, 96); g.fillRect(0, 720, W, 48);
+  g.strokeStyle = 'rgba(160,100,255,.35)'; g.lineWidth = 1; g.beginPath(); g.moveTo(0, 720.5); g.lineTo(W, 720.5); g.stroke();
+  return c;
+}
+SP.bg = bakeBackdrop();
+SP.wave = (() => {   // seamless drifting ripple lines for the river
+  const c = document.createElement('canvas'); c.width = W * 2; c.height = 240 * 2; const g = c.getContext('2d'); g.scale(2, 2);
+  g.strokeStyle = 'rgba(80,200,255,.22)'; g.lineWidth = 1.4;
+  for (let r = 0; r < 12; r++) { g.beginPath(); const y = 10 + r * 20 + (r % 2) * 5; for (let x = 0; x <= W; x += 6) { const yy = y + Math.sin(x / 672 * TAU * 6 + r) * 3; x ? g.lineTo(x, yy) : g.moveTo(x, yy); } g.stroke(); }
+  return c;
+})();
+
+// ============================================================
+//  GAME LOGIC
+// ============================================================
+// lane tables (speeds in tiles/second at level 1; bottom to top). Layout follows the arcade: five road lanes (alternating
+// directions, different vehicles and speeds), a median, then turtles / medium logs / long logs / turtles / short logs.
+const LANE_DEFS = {
+  1: { type: 'road', kind: 'scooter', dir: -1, spd: 1.8, len: 1, n: 3, per: 18, hw: 20 },
+  2: { type: 'road', kind: 'plow', dir: 1, spd: 1.2, len: 1, n: 3, per: 18, hw: 23 },
+  3: { type: 'road', kind: 'cruiser', dir: -1, spd: 2.2, len: 1, n: 3, per: 21, hw: 23 },
+  4: { type: 'road', kind: 'comet', dir: 1, spd: 3.0, len: 1, n: 2, per: 18, hw: 23 },
+  5: { type: 'road', kind: 'hauler', dir: -1, spd: 1.5, len: 2, n: 3, per: 24, hw: 46 },
+  7: { type: 'river', kind: 'turtle', dir: -1, spd: 1.0, len: 3, n: 4, per: 20 },
+  8: { type: 'river', kind: 'log', dir: 1, spd: 1.3, len: 4, n: 3, per: 21 },
+  9: { type: 'river', kind: 'log', dir: 1, spd: 2.1, len: 6, n: 2, per: 21 },
+  10: { type: 'river', kind: 'turtle', dir: -1, spd: 1.5, len: 2, n: 4, per: 20 },
+  11: { type: 'river', kind: 'log', dir: 1, spd: 1.0, len: 3, n: 3, per: 21 },
+};
+const effLevel = L => L <= 5 ? L : L - 3;                      // after five levels the difficulty eases, then climbs again
+const speedMult = L => Math.min(1.9, 1 + 0.09 * (effLevel(L) - 1));
+const dive = L => { const e = effLevel(L); return { surface: Math.max(150, 330 - 20 * (e - 1)), sink: 45, under: Math.min(130, 70 + 6 * (e - 1)) }; };
+
+const G = {
+  state: 'title', stateT: 0, paused: false, frames: 0, fps: 60, n: 1, startLives: 3, players: [], cur: 0,
+  lanes: {}, frog: null, hopQ: -1, hopQT: 0, timeLeft: TIME_LIMIT, levelFrames: 0, fly: null, bc: null, lady: null, otters: [],
+  msnake: null, popups: [], parts: [], banner: '', sub: '', hiNew: false, god: false, flyT: 400, bcT: 300, ladyT: 420, otterT: { 8: 500, 11: 700 },
+  muted: false, lastTickSec: 99, deaths: [], homedCount: 0,
+};
+const cur = () => G.players[G.cur];
+const lvl = () => (G.players[G.cur] ? G.players[G.cur].level : 1);
+
+function buildLanes(L) {
+  const e = effLevel(L), lanes = {};
+  for (const k in LANE_DEFS) {
+    const d = LANE_DEFS[k], row = +k, lane = Object.assign({ row, objs: [], maxLen: d.len }, d);
+    const crocs = d.row === 11 || row === 11 ? 0 : 0;
+    const spacing = d.per / d.n, phase = rand(0, d.per);
+    let crocIdx = [];
+    if (row === 11 && e >= 2) {                                  // crocodiles replace some short logs from round two
+      lane.maxLen = 4; const nc = e >= 4 ? 2 : 1; const ids = [0, 1, 2].sort(() => Math.random() - .5); crocIdx = ids.slice(0, nc);
+    }
+    const lo = -(lane.maxLen + 1) * CELL, perPx = d.per * CELL; lane.lo = lo; lane.perPx = perPx;
+    for (let i = 0; i < d.n; i++) {
+      const o = { x: lo + (((i * spacing + phase) % d.per) * CELL), len: d.len, kind: d.kind, i, dph: i * 131 + row * 37 };
+      if (crocIdx.includes(i)) { o.kind = 'croc'; o.len = 4; o.dph = Math.floor(rand(0, 260)); }
+      if (d.kind === 'turtle') o.dive = e >= 4 ? true : row === 7 ? i % 2 === 0 : i % 2 === 1;
+      if (row === 9 && e >= 3 && i === 0) o.snake = { off: 40, dir: 1 };      // snakes ride the long log from round three
+      lane.objs.push(o);
+    }
+    lanes[row] = lane;
+  }
+  return lanes;
+}
+function laneV(lane) {
+  let m = speedMult(lvl());
+  if (lane.row === 4 || lane.row === 3) { const t = G.levelFrames / 60; if (t > 45) m *= 1 + Math.min(0.5, (t - 45) / 120) * (lane.row === 4 ? 1 : .5); }   // dawdle and the white cars speed up
+  return lane.dir * lane.spd * CELL / FPS * m;
+}
+function turtleState(o) {                                       // 0 surface, 1 sinking/rising (still safe), 2 fully under (deadly)
+  if (!o.dive) return 0;
+  const d = dive(lvl()), cyc = d.surface + d.sink * 2 + d.under, t = (G.frames + o.dph * 7) % cyc;
+  if (t < d.surface) return 0; if (t < d.surface + d.sink) return 1; if (t < d.surface + d.sink + d.under) return 2; return 1;
+}
+const crocOpen = o => ((G.frames + o.dph) % 260) > 180;
+function platformAt(row, x) {
+  const lane = G.lanes[row]; if (!lane || lane.type !== 'river') return null;
+  for (const o of lane.objs) {
+    const x0 = o.x, x1 = o.x + o.len * CELL;
+    if (x >= x0 - 4 && x <= x1 + 4) return { o, lane, x0, x1 };
+  }
+  return null;
+}
+function logSnakeHead(o) {   // returns [hitX0, hitX1] of the snake's deadly head on a long log
+  const s = o.snake, len = 2.5 * CELL, left = o.x + s.off;
+  return s.dir > 0 ? [left + len - 26, left + len + 8] : [left - 8, left + 26];
+}
+function msnakeHead(s) { const len = 2.5 * CELL; return s.dir > 0 ? [s.x + len / 2 - 26, s.x + len / 2 + 8] : [s.x - len / 2 - 8, s.x - len / 2 + 26]; }
+
+// ---------- scoring ----------
+function addScore(n) {
+  const p = cur(); p.score += n;
+  if (!p.extra && p.score >= EXTRA_AT) { p.extra = true; p.lives++; Snd.extra(); popup(W / 2, rowY(6), 'EXTRA FROG!', '#ffe14a', 90); }
+  if (p.score > hi) { hi = p.score; G.hiNew = true; }
+}
+function popup(x, y, txt, col = '#fff', life = 55) { G.popups.push({ x, y, txt, col, t: 0, life }); }
+
+// ---------- frog ----------
+function resetFrog() {
+  G.frog = { x: W / 2, row: 0, px: W / 2, py: rowY(0), state: 'idle', hopF: 0, dir: 0, maxRow: 0, lift: 0, carry: false, dead: null, deadT: 0, fromX: 0, toX: 0, fromRow: 0, toRow: 0, pose: 0 };
+  G.timeLeft = TIME_LIMIT; G.lastTickSec = 99; G.hopQ = -1; G.lady = null; G.ladyT = Math.floor(rand(420, 700));
+  G.homedCount = 0;
+}
+const DX = [0, 1, 0, -1], DY = [1, 0, -1, 0];
+function tryHop(dir) {
+  const f = G.frog; if (!f || G.state !== 'play') return false;
+  if (f.state !== 'idle') { G.hopQ = dir; G.hopQT = 10; return false; }
+  let nx = f.x + DX[dir] * CELL, nr = f.row + DY[dir];
+  if (nr < 0 || nr > 12) return false;
+  if (DX[dir] && (nx < 18 || nx > W - 18)) return false;
+  f.state = 'hop'; f.hopF = 0; f.dir = dir; f.fromX = f.x; f.toX = nx; f.fromRow = f.row; f.toRow = nr; f.pose = 1;
+  Snd.hop(); return true;
+}
+function killFrog(type) {
+  const f = G.frog; if (!f || f.state === 'dead' || f.state === 'home') return;
+  if (G.god) return;
+  f.state = 'dead'; f.dead = type; f.deadT = 0; f.carry = false;
+  if (G.lady) { G.lady = null; G.ladyT = 300; }
+  G.hopQ = -1;
+  const p = cur(); p.lives--;
+  if (type === 'drown') { Snd.splash(); for (let i = 0; i < 12; i++) G.parts.push({ x: f.px, y: f.py, vx: rand(-1.8, 1.8), vy: rand(-3.2, -.8), t: 0, life: 40, col: '#7fd8ff', r: rand(1.5, 3) }); }
+  else if (type === 'squash') { Snd.squash(); for (let i = 0; i < 12; i++) G.parts.push({ x: f.px, y: f.py, vx: rand(-2.5, 2.5), vy: rand(-2.5, 1), t: 0, life: 36, col: pick(['#7dff4a', '#ffe14a', '#ff3fa4']), r: rand(1.5, 3) }); }
+  else if (type === 'bite' || type === 'otter' || type === 'snake') { Snd.chomp(); for (let i = 0; i < 10; i++) G.parts.push({ x: f.px, y: f.py, vx: rand(-2.2, 2.2), vy: rand(-2.2, 1.2), t: 0, life: 34, col: pick(['#ff2040', '#ffe14a']), r: rand(1.5, 3) }); }
+  else if (type === 'time') Snd.timeout(); else if (type === 'off') Snd.splash(); else Snd.buzz();
+  G.deaths.push(type);
+}
+function collideVehicles(fx, fy) {
+  for (let r = 1; r <= 5; r++) {
+    if (Math.abs(fy - rowY(r)) > 27) continue;
+    const lane = G.lanes[r];
+    for (const o of lane.objs) {
+      const cx = o.x + o.len * CELL / 2;
+      if (Math.abs(fx - cx) < lane.hw + FROG_R - 2) return true;
+    }
+  }
+  return false;
+}
+function snakeKillsAt(fx, row) {
+  if (row === ROW_MEDIAN && G.msnake && G.msnake.on) { const [a, b] = msnakeHead(G.msnake); if (fx >= a - FROG_R + 6 && fx <= b + FROG_R - 6) return true; }
+  if (row === 9) { const lane = G.lanes[9]; for (const o of lane.objs) if (o.snake) { const [a, b] = logSnakeHead(o); if (fx >= a - 4 && fx <= b + 4 && fx >= o.x && fx <= o.x + o.len * CELL) return true; } }
+  return false;
+}
+function landed() {
+  const f = G.frog, row = f.row;
+  if (row === ROW_BAYS) return enterBay();
+  if (row >= 7 && row <= 11) {
+    const pl = platformAt(row, f.x);
+    if (!pl) return killFrog('drown');
+    if (pl.o.kind === 'turtle' && turtleState(pl.o) === 2) return killFrog('drown');
+    if (pl.o.kind === 'croc' && crocOpen(pl.o) && f.x > pl.o.x + 3 * CELL) return killFrog('bite');
+    if (snakeKillsAt(f.x, row)) return killFrog('snake');
+    ladyPickup();
+  } else if (row >= 1 && row <= 5) {
+    if (collideVehicles(f.x, f.py)) return killFrog('squash');
+  } else if (row === ROW_MEDIAN) { if (snakeKillsAt(f.x, row)) return killFrog('snake'); }
+}
+function ladyPickup() {
+  const f = G.frog, l = G.lady; if (!l || l.carried || f.row !== 8) return;
+  if (Math.abs(f.x - (l.obj.x + l.off)) < 30) { l.carried = true; f.carry = true; Snd.pickup(); popup(f.x, f.py - 30, 'GOT HER!', '#ff6ad5', 45); }
+}
+function enterBay() {
+  const f = G.frog, p = cur();
+  let bi = -1; for (let i = 0; i < 5; i++) if (Math.abs(f.x - BAY_X[i]) <= BAY_HALF) bi = i;
+  if (bi < 0 || p.bays[bi]) return killFrog('wall');
+  if (G.bc && G.bc.bay === bi && G.bc.t >= 50 && G.bc.t < 170) return killFrog('bite');
+  // success
+  p.bays[bi] = 1; f.state = 'home'; f.deadT = 0; f.x = BAY_X[bi]; f.px = f.x; f.py = rowY(12) + 6; f.bay = bi;
+  const ticks = Math.max(0, Math.floor(G.timeLeft * 2));
+  let pts = PTS_HOME; addScore(PTS_HOME); popup(f.x, 118, '50', '#7dff4a', 60);
+  const tb = ticks * PTS_TICK; if (tb > 0) { addScore(tb); popup(f.x, 165, 'TIME ' + tb, '#38e8ff', 70); }
+  f.timeBonus = tb;
+  if (G.fly && G.fly.bay === bi) { addScore(PTS_FLY); Snd.fly(); popup(f.x - 30, 85, '200 FLY!', '#fff06a', 70); G.fly = null; G.flyT = Math.floor(rand(360, 560)); f.ate = true; }
+  if (G.lady && G.lady.carried) { addScore(PTS_LADY); Snd.lady(); popup(f.x + 30, 85, '200 LADY!', '#ff6ad5', 70); G.lady = null; G.ladyT = 500; f.lady = true; }
+  if (G.bc && G.bc.bay === bi) G.bc = null;
+  const all = p.bays.every(b => b);
+  if (all) { addScore(PTS_ALL); popup(W / 2, 250, 'ALL HOME! +1000', '#ffe14a', 110); Snd.allHome(); } else Snd.home();
+  if (hi === p.score) saveHi();
+  f.all = all;
+}
+
+// ---------- turns / game flow ----------
+function newPlayer() { return { score: 0, lives: G.startLives, level: 1, bays: [0, 0, 0, 0, 0], extra: false }; }
+function setupLevel() {
+  const p = cur(); G.lanes = buildLanes(p.level); G.levelFrames = 0; Snd.musicLevel = p.level;
+  G.fly = null; G.bc = null; G.lady = null; G.otters = []; G.parts = []; G.flyT = Math.floor(rand(200, 420)); G.bcT = Math.floor(rand(240, 420)); G.otterT = { 8: Math.floor(rand(300, 600)), 11: Math.floor(rand(500, 800)) };
+  G.msnake = { x: -200, dir: 1, on: false, wait: Math.floor(rand(60, 240)) };
+  resetFrog();
+}
+function startGame(n) {
+  Snd.init(); G.n = n; G.players = [newPlayer()]; if (n === 2) G.players.push(newPlayer()); G.cur = 0; G.hiNew = false; G.deaths = [];
+  beginTurn(true);
+}
+function beginTurn(first) {
+  setupLevel(); G.state = 'ready'; G.stateT = 0; G.readyLen = first ? 170 : 110;
+  G.banner = G.n === 2 ? 'PLAYER ' + (G.cur + 1) : ''; G.sub = 'LEVEL ' + cur().level;
+  if (first) Snd.start();
+}
+function afterDeath() {
+  const p = cur();
+  if (p.lives > 0) {
+    const other = G.players[1 - G.cur];
+    if (G.n === 2 && other && other.lives > 0) { G.cur = 1 - G.cur; beginTurn(false); }
+    else { resetFrog(); G.state = 'play'; }
+    return;
+  }
+  const other = G.players[1 - G.cur];
+  if (G.n === 2 && other && other.lives > 0) { G.state = 'pover'; G.stateT = 0; G.banner = 'PLAYER ' + (G.cur + 1); G.sub = 'GAME OVER'; Snd.over(); return; }
+  endGame();
+}
+function endGame() { G.state = 'gameover'; G.stateT = 0; Snd.over(); Snd.musicOn = false; saveHi(); }
+function toTitle() { G.state = 'title'; G.stateT = 0; G.players = []; G.cur = 0; G.frog = null; G.lanes = buildLanes(1); G.fly = G.bc = G.lady = null; G.otters = []; G.msnake = { x: -200, dir: 1, on: false, wait: 60 }; G.popups = []; G.parts = []; Snd.musicOn = false; }
+function canPause() { return ['play', 'ready', 'clear', 'pover'].includes(G.state); }
+function doPause() { G.paused = true; Snd.musicOn = false; }
+function autoPause() { if (canPause()) doPause(); }
+function resumeIfPaused() { if (G.paused) { G.paused = false; Snd.init(); for (const k in keys) keys[k] = false; return true; } return false; }
+
+// ---------- per-frame update ----------
+function updateLanes() {
+  for (const k in G.lanes) {
+    const lane = G.lanes[k], v = laneV(lane);
+    for (const o of lane.objs) {
+      o.x += v;
+      if (!o.park) { if (o.x >= lane.lo + lane.perPx) o.x -= lane.perPx; else if (o.x < lane.lo) o.x += lane.perPx; }   // park: test hook only
+      if (o.snake) { const s = o.snake, sp = 1.1 * CELL / FPS * (1 + .05 * (effLevel(lvl()) - 3)); s.off += s.dir * sp; const lim = o.len * CELL - 2.5 * CELL; if (s.off > lim) { s.off = lim; s.dir = -1; } else if (s.off < 0) { s.off = 0; s.dir = 1; } }
+    }
+  }
+  const e = effLevel(lvl());
+  // median snake (round 3 on)
+  const m = G.msnake;
+  if (m && e >= 3) {
+    if (!m.on) { if (--m.wait <= 0) { m.on = true; m.dir = Math.random() < .5 ? 1 : -1; m.x = m.dir > 0 ? -2.5 * CELL / 2 - 10 : W + 2.5 * CELL / 2 + 10; } }
+    else { m.x += m.dir * 1.9 * CELL / FPS; if ((m.dir > 0 && m.x > W + 150) || (m.dir < 0 && m.x < -150)) { m.on = false; m.wait = Math.floor(rand(120, 360)); } }
+  }
+}
+function updateSpecials() {
+  const p = cur(); if (!p) return;
+  const e = effLevel(p.level);
+  // fly in an empty bay
+  if (G.fly) { G.fly.t++; if (G.fly.t > 330 || p.bays[G.fly.bay]) { G.fly = null; G.flyT = Math.floor(rand(360, 560)); } }
+  else if (--G.flyT <= 0) {
+    const open = [0, 1, 2, 3, 4].filter(i => !p.bays[i] && !(G.bc && G.bc.bay === i));
+    if (open.length) G.fly = { bay: pick(open), t: 0 }; else G.flyT = 120;
+  }
+  // crocodile peeking in a bay (round 2 on)
+  if (G.bc) { G.bc.t++; if (G.bc.t > 210 || p.bays[G.bc.bay]) { G.bc = null; G.bcT = Math.floor(rand(240, 480)); } else if (G.bc.t === 50) Snd.croc(); }
+  else if (e >= 2 && --G.bcT <= 0) {
+    const open = [0, 1, 2, 3, 4].filter(i => !p.bays[i] && !(G.fly && G.fly.bay === i));
+    if (open.length) G.bc = { bay: pick(open), t: 0 }; else G.bcT = 120;
+  }
+  // lady frog on a medium log
+  if (G.frog && G.frog.state !== 'dead' && G.frog.state !== 'home') {
+    if (!G.lady) {
+      if (--G.ladyT <= 0) {
+        const lane = G.lanes[8], cand = lane.objs.filter(o => o.x > 10 && o.x + o.len * CELL < W - 10);
+        if (cand.length) G.lady = { obj: pick(cand), off: 2 * CELL, carried: false, t: 0 }; else G.ladyT = 90;
+      }
+    } else if (!G.lady.carried) {
+      G.lady.t++; const l = G.lady, x = l.obj.x + l.off; if (x > W - 10 || x < 10) { G.lady = null; G.ladyT = 240; }
+    }
+  }
+  // otters chase the logs (round 3 on)
+  if (e >= 3) for (const r of [8, 11]) {
+    if (--G.otterT[r] <= 0) { G.otterT[r] = Math.floor(rand(420, 900)); G.otters.push({ row: r, x: -50, dead: false }); }
+  }
+  for (const ot of G.otters) {
+    const lane = G.lanes[ot.row]; ot.x += laneV(lane) + 1.6 * CELL / FPS;
+    // nearest log ahead
+    let tgt = null; for (const o of lane.objs) if (o.x > ot.x - 10 && o.x < W && (!tgt || o.x < tgt.x)) tgt = o;
+    if (tgt && ot.x + 22 >= tgt.x) {
+      ot.dead = true; Snd.otter();
+      const f = G.frog; if (f && f.state === 'idle' && f.row === ot.row && f.x >= tgt.x - 2 && f.x <= tgt.x + tgt.len * CELL && f.x - tgt.x < 0.9 * CELL) killFrog('otter');
+      for (let i = 0; i < 6; i++) G.parts.push({ x: tgt.x, y: rowY(ot.row), vx: rand(-1.5, 1.5), vy: rand(-2.5, -.5), t: 0, life: 30, col: '#9fe8ff', r: 2 });
+    } else if (ot.x > W + 60) ot.dead = true;
+  }
+  G.otters = G.otters.filter(o => !o.dead);
+}
+function updateFrog() {
+  const f = G.frog; if (!f) return;
+  if (f.state === 'dead') { f.deadT++; if (f.deadT >= 100) afterDeath(); return; }
+  if (f.state === 'home') {
+    f.deadT++;
+    if (f.deadT >= (f.all ? 130 : 55)) {
+      if (f.all) { G.state = 'clear'; G.stateT = 0; G.banner = 'LEVEL ' + cur().level + ' CLEAR'; G.sub = ''; }
+      else resetFrog();
+    }
+    return;
+  }
+  // timer
+  G.timeLeft -= 1 / FPS;
+  const sec = Math.ceil(G.timeLeft); if (G.timeLeft < 10 && sec !== G.lastTickSec && G.timeLeft > 0) { G.lastTickSec = sec; Snd.tick(); }
+  if (G.timeLeft <= 0) { G.timeLeft = 0; return killFrog('time'); }
+  if (f.state === 'hop') {
+    f.hopF++; const p = f.hopF / HOP_FRAMES;
+    f.px = f.fromX + (f.toX - f.fromX) * p; f.py = rowY(f.fromRow) + (rowY(f.toRow) - rowY(f.fromRow)) * p; f.lift = Math.sin(p * Math.PI) * 9; f.pose = p > .1 && p < .9 ? 1 : 0;
+    if (f.fromRow >= 1 && f.fromRow <= 5 || f.toRow >= 1 && f.toRow <= 5) { if (collideVehicles(f.px, f.py)) return killFrog('squash'); }
+    if (f.hopF >= HOP_FRAMES) {
+      f.state = 'idle'; f.x = f.toX; f.row = f.toRow; f.px = f.x; f.py = rowY(f.row); f.lift = 0; f.pose = 0;
+      if (f.row > f.maxRow) { f.maxRow = f.row; addScore(PTS_STEP); }
+      landed();
+    }
+    return;
+  }
+  // idle: ride the river, watch for hazards
+  f.px = f.x; f.py = rowY(f.row);
+  if (f.row >= 7 && f.row <= 11) {
+    const pl = platformAt(f.row, f.x);
+    if (!pl) return killFrog('drown');
+    f.x += laneV(pl.lane); f.px = f.x;
+    if (pl.o.kind === 'turtle' && turtleState(pl.o) === 2) return killFrog('drown');
+    if (pl.o.kind === 'croc' && crocOpen(pl.o) && f.x > pl.o.x + 3 * CELL) return killFrog('bite');
+    if (snakeKillsAt(f.x, f.row)) return killFrog('snake');
+    if (f.x < 0 || f.x > W) return killFrog('off');
+    ladyPickup();
+  } else if (f.row >= 1 && f.row <= 5) { if (collideVehicles(f.x, f.py)) return killFrog('squash'); }
+  else if (f.row === ROW_MEDIAN) { if (snakeKillsAt(f.x, f.row)) return killFrog('snake'); }
+  if (G.hopQ >= 0) { const d = G.hopQ; G.hopQ = -1; tryHop(d); }
+}
+
+function update() {
+  G.frames++; G.stateT++;
+  if (G.hopQ >= 0 && --G.hopQT < 0) G.hopQ = -1;
+  if (G.state === 'title') { updateLanes(); return; }
+  if (G.state !== 'gameover') G.levelFrames++;
+  updateLanes();
+  if (G.state === 'ready') { Snd.musicOn = false; if (G.stateT >= G.readyLen) { G.state = 'play'; G.stateT = 0; Snd.musicOn = true; } }
+  else if (G.state === 'play') { Snd.musicOn = true; updateSpecials(); updateFrog(); }
+  else if (G.state === 'clear') {
+    Snd.musicOn = false;
+    if (G.stateT >= 170) { const p = cur(); p.level++; p.bays = [0, 0, 0, 0, 0]; beginTurn(false); G.readyLen = 100; }
+  }
+  else if (G.state === 'pover') { if (G.stateT >= 110) { G.cur = 1 - G.cur; beginTurn(false); } }
+  else if (G.state === 'gameover') { Snd.musicOn = false; }
+  for (const q of G.popups) q.t++; G.popups = G.popups.filter(q => q.t < q.life);
+  for (const q of G.parts) { q.t++; q.x += q.vx; q.y += q.vy; q.vy += .12; } G.parts = G.parts.filter(q => q.t < q.life);
+  if (G.state === 'play' && G.frog && G.frog.state === 'dead') { /* handled in updateFrog */ }
+}
+
+// ============================================================
+//  INPUT
+// ============================================================
+const keys = {};
+const DIR_KEYS = { ArrowUp: 0, KeyW: 0, ArrowRight: 1, KeyD: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 3, KeyA: 3 };
+const GAME_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Enter', 'Escape'];
+addEventListener('keydown', e => {
+  Snd.init();
+  if (GAME_KEYS.includes(e.code)) e.preventDefault();
+  if (!e.repeat) onKeyPress(e.code);
+  keys[e.code] = true;
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });   // clear held keys only, NEVER pause on blur
+document.addEventListener('visibilitychange', () => { if (document.hidden) autoPause(); });
+function onKeyPress(code) {
+  if (code === 'KeyM') { Snd.toggleMute(); return; }
+  if (G.paused) { if (['KeyP', 'Escape', 'Enter', 'Space', 'NumpadEnter'].includes(code)) resumeIfPaused(); return; }
+  if (G.state === 'title') {
+    if (['Enter', 'Space', 'Digit1', 'Numpad1', 'NumpadEnter'].includes(code)) startGame(1);
+    else if (code === 'Digit2' || code === 'Numpad2') startGame(2);
+    else if (code === 'KeyL') G.startLives = G.startLives === 3 ? 5 : 3;
+    return;
+  }
+  if (G.state === 'gameover') {
+    if (G.stateT > 90) { if (['Enter', 'Space', 'Escape', 'NumpadEnter'].includes(code)) toTitle(); else if (code === 'Digit1') startGame(1); else if (code === 'Digit2') startGame(2); }
+    return;
+  }
+  if (code === 'KeyP' || code === 'Escape') { if (canPause()) doPause(); return; }
+  if (code in DIR_KEYS) tryHop(DIR_KEYS[code]);
+}
+function toLogical(e) {
+  const r = cv.getBoundingClientRect(), px = (e.clientX - r.left) * cv.width / r.width, py = (e.clientY - r.top) * cv.height / r.height;
+  return { x: (px - offX) / scale, y: (py - offY) / scale };
+}
+const BTN = { one: { x: 40, y: 600, w: 270, h: 54 }, two: { x: 362, y: 600, w: 270, h: 54 }, lives: { x: 206, y: 664, w: 260, h: 38 } };
+const inBtn = (b, p) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+let ptr = null;
+cv.addEventListener('pointerdown', e => { Snd.init(); cv.focus(); ptr = { x: e.clientX, y: e.clientY, t: performance.now(), type: e.pointerType }; e.preventDefault(); });
+cv.addEventListener('pointerup', e => {
+  const st = ptr; ptr = null; if (!st) return;
+  if (resumeIfPaused()) return;
+  const p = toLogical(e);
+  if (G.state === 'title') {
+    if (inBtn(BTN.two, p)) startGame(2); else if (inBtn(BTN.lives, p)) G.startLives = G.startLives === 3 ? 5 : 3; else startGame(1);
+    return;
+  }
+  if (G.state === 'gameover') { if (G.stateT > 90) toTitle(); return; }
+  const dx = e.clientX - st.x, dy = e.clientY - st.y;
+  if (st.type === 'mouse') return;                                   // mouse clicks only start / resume; touch and pen hop
+  if (Math.hypot(dx, dy) > 22) tryHop(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 1 : 3) : (dy > 0 ? 2 : 0));
+  else tryHop(0);
+});
+cv.addEventListener('pointercancel', () => { ptr = null; });
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+const pad = { prev: [0, 0, 0, 0], prevA: false, prevStart: false, prevSel: false };
+function pollPads() {
+  const list = navigator.getGamepads ? [...navigator.getGamepads()].filter(p => p) : [];
+  const gp = list[0];
+  if (!gp) { pad.prev = [0, 0, 0, 0]; pad.prevA = pad.prevStart = pad.prevSel = false; return; }
+  const b = k => gp.buttons[k] && gp.buttons[k].pressed;
+  const ax = gp.axes[0] || 0, ay = gp.axes[1] || 0;
+  const d = [b(12) || ay < -0.5, b(15) || ax > 0.5, b(13) || ay > 0.5, b(14) || ax < -0.5];
+  for (let i = 0; i < 4; i++) { if (d[i] && !pad.prev[i]) onPadDir(i); pad.prev[i] = d[i] ? 1 : 0; }
+  const a = b(0) || b(1) || b(2) || b(3), st = b(9), sel = b(8);
+  if (a && !pad.prevA) onPadPress('a'); if (st && !pad.prevStart) onPadPress('start'); if (sel && !pad.prevSel) onPadPress('select');
+  pad.prevA = a; pad.prevStart = st; pad.prevSel = sel;
+}
+function onPadDir(i) { Snd.init(); if (G.paused) return; if (G.state === 'play') tryHop(i); }
+function onPadPress(what) {
+  Snd.init();
+  if (G.paused) { resumeIfPaused(); return; }
+  if (G.state === 'title') { startGame(what === 'select' ? 2 : 1); return; }
+  if (G.state === 'gameover') { if (G.stateT > 90) toTitle(); return; }
+  if (what === 'start') { if (canPause()) doPause(); }
+}
+
+// ============================================================
+//  RENDERING
+// ============================================================
+function text(s, x, y, size, col, align = 'center', blur = 0, weight = 700) {
+  ctx.font = weight + ' ' + size + 'px ' + FONT; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  if (blur) { ctx.shadowColor = col; ctx.shadowBlur = blur * scale; }
+  ctx.fillStyle = col; ctx.fillText(s, x, y); ctx.shadowBlur = 0;
+}
+const DIR_ROT = [0, Math.PI / 2, Math.PI, -Math.PI / 2];
+function drawLane(lane) {
+  const y = rowY(lane.row), fr = G.frames;
+  for (const o of lane.objs) {
+    const x = o.x, cx = x + o.len * CELL / 2;
+    if (cx < -120 || cx > W + 120) continue;
+    if (lane.type === 'road') put(SP[lane.kind], cx, y, { flip: lane.dir < 0 });
+    else if (o.kind === 'log') {
+      put(SP.log[o.len], cx, y);
+      if (o.snake) { const s = o.snake, w = 2.5 * CELL; put(SP.snake[(fr >> 3) & 3], o.x + s.off + w / 2, y - 1, { flip: s.dir < 0 }); }
+    }
+    else if (o.kind === 'croc') put(SP.croc[crocOpen(o) ? 1 : 0], cx, y);
+    else if (o.kind === 'turtle') {
+      const st = turtleState(o), fm = ((fr >> 4) + o.i) & 1;
+      for (let k = 0; k < o.len; k++) put(SP.turtle[st][st === 2 ? ((fr >> 3) + k) % 2 : fm], x + k * CELL + CELL / 2, y);
+    }
+  }
+}
+function drawFrogSprite(f, x, y, alpha = 1, sc = 1) {
+  const pose = f.state === 'hop' ? f.pose : 0, rot = DIR_ROT[f.dir];
+  put(SP.pip[pose], x, y - f.lift, { rot, alpha, sc });
+}
+function drawFrog() {
+  const f = G.frog; if (!f) return;
+  const x = f.px, y = f.py;
+  if (f.state === 'home') return;      // drawn in its bay
+  if (f.state === 'dead') {
+    const t = f.deadT, type = f.dead;
+    if (type === 'squash') {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(DIR_ROT[f.dir]); ctx.scale(1.5, .38); ctx.globalAlpha = t < 70 ? 1 : 1 - (t - 70) / 30;
+      ctx.drawImage(SP.pip[0].c, -SP.pip[0].w / 2, -SP.pip[0].h / 2, SP.pip[0].w, SP.pip[0].h); ctx.restore(); ctx.globalAlpha = 1;
+    } else if (type === 'drown') {
+      ctx.save(); ctx.beginPath(); ctx.rect(x - 30, y - 30, 60, 30 + Math.max(0, 14 - t * .35)); ctx.clip();
+      put(SP.pip[0], x, y + t * .45, { rot: DIR_ROT[f.dir] + t * .06, alpha: Math.max(0, 1 - t / 45), sc: 1 - t * .006 }); ctx.restore();
+      ctx.strokeStyle = 'rgba(160,230,255,' + Math.max(0, .8 - t / 60) + ')'; ctx.lineWidth = 2;
+      for (let i = 0; i < 3; i++) { const r = t * .5 - i * 8; if (r > 0) { ctx.beginPath(); ctx.ellipse(x, y + 4, r * 1.1, r * .55, 0, 0, TAU); ctx.stroke(); } }
+    } else if (type === 'bite' || type === 'otter' || type === 'snake') {
+      const a = Math.max(0, 1 - t / 60); put(SP.pip[1], x, y - t * .5, { rot: DIR_ROT[f.dir] + t * .12, alpha: a, sc: 1 - t * .004 });
+      ctx.strokeStyle = 'rgba(255,60,80,' + a + ')'; ctx.lineWidth = 3; for (let i = 0; i < 8; i++) { const an = i * TAU / 8, r1 = 10 + t * .6, r2 = r1 + 8; ctx.beginPath(); ctx.moveTo(x + Math.cos(an) * r1, y + Math.sin(an) * r1); ctx.lineTo(x + Math.cos(an) * r2, y + Math.sin(an) * r2); ctx.stroke(); }
+    } else {
+      const a = Math.max(0, 1 - t / 70); put(SP.pip[1], x, y, { rot: t * .25, alpha: a, sc: 1 + t * .01 });
+      ctx.strokeStyle = 'rgba(255,225,74,' + a + ')'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, 14 + t * .8, 0, TAU); ctx.stroke();
+    }
+    // X eyes marker
+    if (t > 8 && t < 80 && type !== 'drown') { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; const ex = x, ey = y - 4; ctx.beginPath(); ctx.moveTo(ex - 8, ey - 3); ctx.lineTo(ex - 3, ey + 2); ctx.moveTo(ex - 3, ey - 3); ctx.lineTo(ex - 8, ey + 2); ctx.moveTo(ex + 3, ey - 3); ctx.lineTo(ex + 8, ey + 2); ctx.moveTo(ex + 8, ey - 3); ctx.lineTo(ex + 3, ey + 2); ctx.stroke(); }
+    return;
+  }
+  // shadow while hopping
+  if (f.lift > 0) { ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(x, y + 6, 14, 6, 0, 0, TAU); ctx.fill(); }
+  drawFrogSprite(f, x, y);
+  if (f.carry) put(SP.lulu[0], x, y - f.lift - 2, { rot: DIR_ROT[f.dir], sc: .55 });
+}
+function drawWorld() {
+  ctx.drawImage(SP.bg, 0, 0, W, H);
+  // river shimmer
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 144, W, 240); ctx.clip();
+  const o1 = (G.frames * .35) % W, o2 = (G.frames * .6) % W;
+  ctx.globalAlpha = .9; ctx.drawImage(SP.wave, -o1, 144, W, 240); ctx.drawImage(SP.wave, W - o1, 144, W, 240);
+  ctx.globalAlpha = .6; ctx.drawImage(SP.wave, o2 - W, 150, W, 240); ctx.drawImage(SP.wave, o2, 150, W, 240); ctx.globalAlpha = 1;
+  ctx.restore();
+  const p = G.players[G.cur];
+  // filled bays
+  if (p && G.state !== 'title') for (let i = 0; i < 5; i++) if (p.bays[i]) put(SP.pipHome, BAY_X[i], 124);
+  // fly in a bay, croc in a bay
+  if (G.fly) { const x = BAY_X[G.fly.bay], t = G.fly.t, bob = Math.sin(t * .15) * 5, vis = t < 300 || ((t >> 2) & 1); if (vis) put(SP.fly[(t >> 2) & 1], x + Math.sin(t * .09) * 8, 122 + bob); }
+  if (G.bc) {
+    const x = BAY_X[G.bc.bay], t = G.bc.t; let cy;
+    if (t < 50) cy = 92 + (t / 50) * 14; else if (t < 170) cy = 122; else cy = 122 - ((t - 170) / 40) * 30;
+    ctx.save(); ctx.beginPath(); ctx.rect(x - BAY_HALF, 100, BAY_HALF * 2, 44); ctx.clip();
+    put(SP.crocHead[t >= 50 && t < 170 ? 1 : 0], x, cy); ctx.restore();
+  }
+  for (let r = 1; r <= 5; r++) if (G.lanes[r]) drawLane(G.lanes[r]);
+  for (let r = 7; r <= 11; r++) if (G.lanes[r]) drawLane(G.lanes[r]);
+  // median snake
+  const m = G.msnake; if (m && m.on) put(SP.snake[(G.frames >> 3) & 3], m.x, rowY(6), { flip: m.dir < 0 });
+  // otters
+  for (const ot of G.otters) {
+    const y = rowY(ot.row); ctx.strokeStyle = 'rgba(160,230,255,.5)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.ellipse(ot.x - 6, y + 8, 22, 6, 0, 0, TAU); ctx.stroke();
+    put(SP.otter, ot.x, y + Math.sin(G.frames * .2) * 1.5);
+  }
+  // lady frog waiting on a log
+  const l = G.lady; if (l && !l.carried) put(SP.lulu[(G.frames >> 4) & 1 ? 1 : 0], l.obj.x + l.off, rowY(8) - 2 - Math.abs(Math.sin(G.frames * .08)) * 3, { sc: .78 });
+  drawFrog();
+  for (const q of G.parts) { ctx.globalAlpha = Math.max(0, 1 - q.t / q.life); ctx.fillStyle = q.col; ctx.beginPath(); ctx.arc(q.x, q.y, q.r, 0, TAU); ctx.fill(); } ctx.globalAlpha = 1;
+  // frogs home
+  const f = G.frog; if (f && f.state === 'home') { const t = f.deadT; put(SP.pipHome, f.x, 124 - Math.abs(Math.sin(t * .3)) * (t < 40 ? 6 : 0)); }
+  for (const q of G.popups) { const a = Math.min(1, (q.life - q.t) / 15); ctx.globalAlpha = a; text(q.txt, q.x, q.y - q.t * .45, 18, q.col, 'center', 6, 800); ctx.globalAlpha = 1; }
+}
+function drawHUD() {
+  const p = G.players[G.cur], blink = (G.frames >> 4) & 1;
+  const s1 = G.players[0], s2 = G.players[1];
+  text('1UP', 74, 24, 17, G.cur === 0 && G.state !== 'title' && blink ? '#554' : '#ff4fa0', 'center', 6, 800);
+  text(String(s1 ? s1.score : 0).padStart(5, '0'), 74, 50, 22, '#ffffff', 'center', 4, 700);
+  text('HI-SCORE', W / 2, 24, 17, '#38e8ff', 'center', 8, 800);
+  text(String(hi).padStart(5, '0'), W / 2, 50, 22, '#ffe14a', 'center', 4, 700);
+  if (G.n === 2 && G.state !== 'title') {
+    text('2UP', W - 74, 24, 17, G.cur === 1 && blink ? '#554' : '#ff4fa0', 'center', 6, 800);
+    text(String(s2 ? s2.score : 0).padStart(5, '0'), W - 74, 50, 22, '#ffffff', 'center', 4, 700);
+  }
+  if (G.state !== 'title' && p) text('LEVEL ' + p.level, W / 2, 78, 14, '#a9a0ff', 'center', 0, 700);
+  if (Snd.muted) text('MUTED', W - 50, 78, 13, '#ff7080', 'center', 0, 700);
+  if (p && G.state !== 'title') {
+    for (let i = 0; i < Math.min(7, p.lives - (G.frog && G.frog.state === 'dead' ? 0 : 1)); i++) put(SP.pip[0], 24 + i * 28, 744, { sc: .5 });
+    text('TIME', 218, 744, 16, '#ffe14a', 'center', 0, 800);
+    const frac = clamp(G.timeLeft / TIME_LIMIT, 0, 1), bx = 252, bw = W - bx - 20;
+    ctx.fillStyle = '#10102a'; ctx.fillRect(bx, 734, bw, 20);
+    const col = frac > .5 ? '#3dff7a' : frac > .25 ? '#ffe14a' : ((G.frames >> 3) & 1 ? '#ff3050' : '#ff8090');
+    ctx.fillStyle = col; ctx.fillRect(bx + 2, 736, (bw - 4) * frac, 16);
+    ctx.strokeStyle = 'rgba(160,100,255,.8)'; ctx.lineWidth = 2; ctx.strokeRect(bx, 734, bw, 20);
+  }
+}
+function panel(lines, y = rowY(6) - 6) {
+  ctx.fillStyle = 'rgba(4,2,18,.78)'; ctx.fillRect(40, y - 52, W - 80, lines.length * 40 + 24);
+  ctx.strokeStyle = 'rgba(160,100,255,.8)'; ctx.lineWidth = 2; ctx.strokeRect(40, y - 52, W - 80, lines.length * 40 + 24);
+  lines.forEach((l, i) => text(l[0], W / 2, y - 24 + i * 40, l[1], l[2], 'center', 8, 800));
+}
+function drawTitle() {
+  ctx.fillStyle = 'rgba(3,2,16,.9)'; ctx.fillRect(0, 96, W, 624);
+  const t = G.frames;
+  text('RIPPLE HOP', W / 2, 168, 70, '#7dff4a', 'center', 24, 900);
+  text('RIPPLE HOP', W / 2, 168, 70, '#e9ffd8', 'center', 0, 900);
+  ctx.globalAlpha = .55; ctx.fillStyle = '#7dff4a'; ctx.fillRect(110, 214, W - 220, 3); ctx.globalAlpha = 1;
+  text('CROSS THE ROAD  ·  RIDE THE RIVER  ·  REACH HOME', W / 2, 242, 15, '#38e8ff', 'center', 6, 700);
+  // cast
+  const hop = Math.abs(Math.sin(t * .06));
+  put(SP.pip[hop > .6 ? 1 : 0], 120, 330 - hop * 14, { sc: 1.9 });
+  put(SP.lulu[0], 552, 332 - Math.abs(Math.sin(t * .06 + 1)) * 8, { sc: 1.5 });
+  text('PIP', 120, 392, 16, '#7dff4a', 'center', 6, 800); text('LULU', 552, 392, 16, '#ff6ad5', 'center', 6, 800);
+  const row = [['scooter', 'SCOOTER'], ['plow', 'PLOW'], ['cruiser', 'CRUISER'], ['comet', 'COMET']];
+  row.forEach((r, i) => { put(SP[r[0]], 238 + i * 66 - 34 + 20, 308, { sc: .72 }); });
+  put(SP.turtle[0][(t >> 4) & 1], 250, 356, { sc: .85 }); put(SP.log[3], 340, 356, { sc: .62 }); put(SP.croc[(t >> 6) & 1], 450, 356, { sc: .5 });
+  text('SHELLBACKS · DRIFT LOGS · SNAPJAW', W / 2, 392, 13, '#8fa8ff', 'center', 0, 700);
+  const rows = [['HOP FORWARD', '10'], ['FROG HOME', '50'], ['FLY IN A BAY / LADY LULU RIDE', '200'], ['ALL FIVE HOME', '1000'], ['TIME LEFT, PER ½ SECOND', '10']];
+  rows.forEach((r, i) => { text(r[0], 118, 432 + i * 24, 15, '#cfd2ff', 'left', 0, 700); text(r[1], W - 118, 432 + i * 24, 15, '#ffe14a', 'right', 0, 800); });
+  text('EXTRA FROG AT 20,000', W / 2, 560, 14, '#ff4fa0', 'center', 4, 800);
+  // buttons
+  for (const [b, label, col] of [[BTN.one, '1  ·  ONE PLAYER', '#7dff4a'], [BTN.two, '2  ·  TWO PLAYERS', '#38e8ff']]) {
+    ctx.fillStyle = 'rgba(20,10,50,.9)'; ctx.fillRect(b.x, b.y, b.w, b.h); ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.strokeRect(b.x, b.y, b.w, b.h);
+    text(label, b.x + b.w / 2, b.y + b.h / 2, 20, col, 'center', 6, 800);
+  }
+  const lb = BTN.lives; ctx.strokeStyle = 'rgba(255,225,74,.6)'; ctx.lineWidth = 1.5; ctx.strokeRect(lb.x, lb.y, lb.w, lb.h);
+  text('L · FROGS PER GAME: ' + G.startLives, lb.x + lb.w / 2, lb.y + lb.h / 2, 15, '#ffe14a', 'center', 0, 800);
+  text('ARROWS / WASD HOP  ·  SWIPE OR TAP ON TOUCH  ·  GAMEPAD D-PAD', W / 2, 722 - 0, 12, '#8d86c8', 'center', 0, 700);
+  if ((t >> 5) & 1) text('PRESS 1 OR 2 TO START', W / 2, 580, 14, '#ffffff', 'center', 0, 700);
+}
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(scale, 0, 0, scale, offX, offY);
+  ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+  drawWorld(); drawHUD();
+  const p = G.players[G.cur];
+  if (G.state === 'title') drawTitle();
+  else if (G.state === 'ready') panel(G.banner ? [[G.banner, 26, '#ff4fa0'], ['READY!', 34, '#ffe14a'], [G.sub, 15, '#a9a0ff']] : [['READY!', 34, '#ffe14a'], [G.sub, 15, '#a9a0ff']]);
+  else if (G.state === 'clear') panel([[G.banner, 28, '#7dff4a'], ['NEXT: LEVEL ' + (p.level + 1), 16, '#a9a0ff']]);
+  else if (G.state === 'pover') panel([[G.banner, 26, '#ff4fa0'], [G.sub, 34, '#ff3050']]);
+  else if (G.state === 'gameover') {
+    const l = [['GAME OVER', 44, '#ff3050']];
+    G.players.forEach((q, i) => l.push([(G.n === 2 ? 'PLAYER ' + (i + 1) + '   ' : 'SCORE   ') + q.score + '   LEVEL ' + q.level, 18, '#ffffff']));
+    if (G.hiNew) l.push(['NEW HIGH SCORE!', 20, '#ffe14a']);
+    if (G.stateT > 90 && (G.frames >> 5) & 1) l.push(['PRESS ENTER OR TAP', 14, '#38e8ff']);
+    panel(l, rowY(7));
+  }
+  if (G.paused) panel([['PAUSED', 40, '#ffe14a'], ['P · ESC · ENTER · SPACE · CLICK TO RESUME', 14, '#cfd2ff'], ['M MUTES', 14, '#8fa8ff']]);
+}
+
+// ============================================================
+//  MAIN LOOP (fixed 60 Hz step)
+// ============================================================
+let last = performance.now(), acc = 0, fpsN = 0, fpsT = last;
+function loop(now) {
+  let dt = now - last; last = now; if (dt > 100) dt = 100;
+  pollPads();
+  if (!G.paused) { acc += dt; let n = 0; while (acc >= 1000 / FPS && n < 4) { update(); acc -= 1000 / FPS; n++; } if (n === 4) acc = 0; }
+  else acc = 0;
+  Snd.musicTick();
+  draw();
+  fpsN++; if (now - fpsT >= 1000) { G.fps = Math.round(fpsN * 1000 / (now - fpsT)); fpsN = 0; fpsT = now; }
+  requestAnimationFrame(loop);
+}
+G.lanes = buildLanes(1); G.msnake = { x: -200, dir: 1, on: false, wait: 60 };
+requestAnimationFrame(loop);
+// test hooks (harmless in play)
+window.RH = { G, update, draw, startGame, tryHop, killFrog, cur, platformAt, turtleState, crocOpen, buildLanes, setupLevel, enterBay, addScore, afterDeath, toTitle, keys, doPause, resumeIfPaused, onKeyPress, rowY, CELL, W, H, BAY_X, effLevel, speedMult, laneV, hiRef: () => hi, setHi: v => { hi = v; }, Snd, collideVehicles, snakeKillsAt, resetFrog, dive };
+</script>
+</body>
+</html>

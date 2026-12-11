@@ -1,0 +1,899 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>SPORE RUSH — Neon Thicket</title>
+<style>
+  html,body{margin:0;height:100%;background:#02030a;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;outline:none;touch-action:none;-webkit-user-select:none;user-select:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  SPORE RUSH — a neon tribute to the 1981 Atari arcade classic of a
+//  segmented crawler winding down through a mushroom field.
+//  Rules follow the published references: Andy McFadden's annotated rev-4
+//  disassembly (6502disassembly.com/va-centipede), Atari's Centipede manual
+//  TM-189 (arcade-museum.com), StrategyWiki, Wikipedia and computerarcheology.com.
+//  All code, art, names and sound are original and synthesized in the
+//  browser. No ROMs, samples or network assets.
+// ============================================================
+// Playfield = the arcade's 30 x 32 grid of 8x8 tiles (240 x 256). 1 arcade pixel = 4 logical px.
+const K = 4, AW = 240, AH = 256, COLS = 30, ROWS = 32;
+const VW = AW * K, VH = AH * K, TAU = Math.PI * 2;
+const HZ = 60, STEP_MS = 1000 / HZ;
+const FONT = '"SF Mono","Menlo","Monaco","Consolas","Courier New",monospace';
+// row numbering as in the disassembly: row 31 = score line (top), row 0 = bottom strip below the gun
+const TOP_ROW = 30, ZONE_TOP = 5, ZONE_BOT = 1;          // the gun lives in rows 1..5 (bottom fifth)
+const ZONE_Y0 = (31 - ZONE_TOP) * 8, ZONE_Y1 = (31 - ZONE_BOT) * 8;   // gun top-left y range 208..240
+const PX_MAX = AW - 8;
+const START_LIVES = 3, MAX_LIVES = 6, EXTRA_EVERY = 12000;
+const PTS = { head: 100, body: 10, mush: 1, flea: 200, scorp: 1000, restore: 5 };
+const HI_KEY = 'spore-rush-hi', MUTE_KEY = 'spore-rush-mute';
+const mi = (c, r) => c + r * COLS;                       // mushroom grid index (r = arcade row)
+const rowToY = r => (31 - r) * 8;
+const yToRow = y => 31 - Math.floor(y / 8);
+
+// ---- ten-plus colour sets: [mushroom cap, body, head, skitter, bg tint]. One per wave, cycling. ----
+const PAL = [
+  ['#ff4fd8', '#3dff7a', '#ffe23d', '#38e8ff', '#0b0420'],
+  ['#38e8ff', '#ff9a3c', '#f2f6ff', '#ff4fd8', '#03111c'],
+  ['#ffe23d', '#ff4fd8', '#38e8ff', '#5dff7a', '#151203'],
+  ['#5dff7a', '#38e8ff', '#f2f6ff', '#ff9a3c', '#03150a'],
+  ['#ff9a3c', '#4d86ff', '#ffe23d', '#ff4fd8', '#170a03'],
+  ['#ff3b55', '#ffe23d', '#38e8ff', '#5dff7a', '#1a030a'],
+  ['#4d86ff', '#ff6bd0', '#f2f6ff', '#ffe23d', '#050a24'],
+  ['#c9b8ff', '#9dff2a', '#ff9a3c', '#38e8ff', '#0e0a1e'],
+  ['#19ffc6', '#ff4a6a', '#ffe23d', '#ff4fd8', '#021813'],
+  ['#ff7ab8', '#38e8ff', '#c5ff3a', '#ffe23d', '#1a0414'],
+  ['#c5ff3a', '#b06bff', '#f2f6ff', '#ff6b4a', '#101703'],
+  ['#ffcf3a', '#5dffc0', '#ff4fd8', '#4d86ff', '#161003'],
+];
+const palFor = n => PAL[(n - 1) % PAL.length];
+const POISON = ['#d8ff3a', '#ffffff'];
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0, dprK = 1, bgCache = null;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.floor(innerWidth * dpr); cv.height = Math.floor(innerHeight * dpr);
+  scale = Math.min(cv.width / VW, cv.height / VH);
+  offX = (cv.width - VW * scale) / 2; offY = (cv.height - VH * scale) / 2;
+  dprK = cv.width / Math.max(1, innerWidth);
+  bgCache = null;
+}
+addEventListener('resize', resize);
+const rnd = n => Math.floor(Math.random() * n);
+const rr = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+function lsGet(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } }
+function lsSet(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { } }
+
+// ---------- sound (Web Audio, all synthesized) ----------
+const Snd = {
+  ctx: null, master: null, muted: lsGet(MUTE_KEY, '0') === '1', noise: null, L: {}, lastStep: 0, lastPop: 0, lastBoom: 0,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended' && !G.paused) this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      const c = this.ctx = new AC();
+      this.master = c.createGain(); this.master.gain.value = this.muted ? 0 : 0.5; this.master.connect(c.destination);
+      const len = c.sampleRate * 2, b = c.createBuffer(1, len, c.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      this.noise = b;
+      // looping voices: osc -> lowpass -> gain, with an optional wobble LFO
+      const mk = (type, f0, cut, lfoHz, lfoDepth) => {
+        const o = c.createOscillator(); o.type = type; o.frequency.value = f0;
+        if (lfoHz) { const lfo = c.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = lfoHz; const lg = c.createGain(); lg.gain.value = lfoDepth; lfo.connect(lg); lg.connect(o.frequency); lfo.start(); }
+        const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = cut;
+        const g = c.createGain(); g.gain.value = 0; o.connect(lp); lp.connect(g); g.connect(this.master); o.start();
+        return { o, g };
+      };
+      this.L.spider = mk('triangle', 300, 1800, 8, 90);       // warbling skitter
+      this.L.flea = mk('sawtooth', 900, 2200, 0, 0);          // falling whistle (pitch follows y)
+      this.L.moth = mk('square', 82, 700, 6, 14);             // low buzz
+    } catch (e) { this.ctx = null; }
+  },
+  setMuted(m) { this.muted = m; lsSet(MUTE_KEY, m ? '1' : '0'); if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.5, this.ctx.currentTime, 0.02); },
+  suspend() { if (this.ctx && this.ctx.state === 'running') this.ctx.suspend(); },
+  resume() { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
+  tone(type, f0, f1, dur, vol, delay = 0) {
+    const c = this.ctx; if (!c) return; const t = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain(); o.type = type;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + Math.min(0.01, dur / 4)); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.02);
+  },
+  noiseHit(dur, vol, f0, f1, delay = 0) {
+    const c = this.ctx; if (!c || !this.noise) return; const t = c.currentTime + delay;
+    const s = c.createBufferSource(); s.buffer = this.noise; s.loop = true;
+    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(f0, t); lp.frequency.exponentialRampToValueAtTime(Math.max(40, f1), t + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.012); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(lp); lp.connect(g); g.connect(this.master); s.start(t, Math.random()); s.stop(t + dur + 0.05);
+  },
+  shot() { this.tone('square', 1500, 420, 0.08, 0.09); },
+  mushHit() { this.tone('triangle', 520, 330, 0.06, 0.12); },
+  mushDie() { this.tone('triangle', 420, 120, 0.12, 0.16); this.noiseHit(0.08, 0.08, 2400, 600); },
+  segHit(head) { this.tone('sawtooth', head ? 700 : 480, 90, 0.2, 0.17); this.noiseHit(0.14, 0.12, 3000, 500); },
+  crawl(f) { const n = performance.now(); if (n - this.lastStep < 60) return; this.lastStep = n; this.tone('square', f, f * 0.92, 0.05, 0.05); },
+  fleaHit() { this.tone('square', 1200, 2200, 0.1, 0.12); },
+  fleaDie() { this.tone('sawtooth', 1800, 150, 0.3, 0.16); this.noiseHit(0.2, 0.12, 3500, 400); },
+  spiderDie(v) { const b = v === 900 ? 1.5 : v === 600 ? 1.25 : 1; [0, 1, 2].forEach(i => this.tone('square', 360 * b * (1 + i * 0.25), 140 * b, 0.12, 0.13, i * 0.06)); this.noiseHit(0.25, 0.12, 3200, 400); },
+  mothDie() { for (let i = 0; i < 6; i++) this.tone('square', 600 + i * 160, 1400 + i * 160, 0.09, 0.1, i * 0.05); this.noiseHit(0.35, 0.15, 3000, 300); },
+  poison() { this.tone('sine', 1100, 1500, 0.04, 0.05); },
+  spawn() { this.tone('triangle', 200, 900, 0.18, 0.1); },
+  death() { this.noiseHit(1.1, 0.5, 2600, 80); this.tone('sawtooth', 600, 40, 1.0, 0.22); this.tone('sine', 180, 30, 1.1, 0.4); },
+  restore(i) { const f = 300 + Math.min(i, 30) * 22; this.tone('triangle', f, f * 1.02, 0.05, 0.11); },
+  extra() { [523, 659, 784, 1047, 1319].forEach((f, k) => this.tone('triangle', f, f, 0.18, 0.15, k * 0.09)); },
+  waveStart() { [330, 392, 494, 659].forEach((f, i) => this.tone('square', f, f * 1.01, 0.1, 0.09, i * 0.08)); },
+  start() { [330, 440, 587, 784].forEach((f, i) => this.tone('triangle', f, f, 0.16, 0.14, i * 0.09)); },
+  over() { [440, 370, 311, 220].forEach((f, i) => this.tone('sawtooth', f, f * 0.97, 0.3, 0.13, i * 0.22)); },
+  loops(sp, fl, mo, fy) {
+    if (!this.ctx) return; const t = this.ctx.currentTime, on = !this.muted;
+    this.L.spider.g.gain.setTargetAtTime(sp && on ? 0.06 : 0, t, 0.04);
+    this.L.flea.g.gain.setTargetAtTime(fl && on ? 0.045 : 0, t, 0.04);
+    this.L.moth.g.gain.setTargetAtTime(mo && on ? 0.07 : 0, t, 0.05);
+    if (fl) this.L.flea.o.frequency.setTargetAtTime(Math.max(180, 1500 - fy * 5), t, 0.03);
+  },
+};
+
+// ============================================================
+//  game state & rules
+// ============================================================
+const G = { mode: 'title', paused: false, frame: 0, np: 1, cur: 0, players: [], w: null, hi: parseInt(lsGet(HI_KEY, '0'), 10) || 0,
+  fps: 60, titleT: 0, overT: 0, newHi: false, demo: null, fx: [], pops: [], msg: null };
+const I = { mdx: 0, mdy: 0, padx: 0, pady: 0, hold: 0, tap: 0, mouseDown: false, padFire: false };
+const keys = {};
+
+function initField() {
+  const M = new Uint8Array(COLS * ROWS);
+  // 46 mushrooms: walk rows 27 down to 2, one random column per row, wrapping (disassembly $28e4)
+  for (let i = 0, r = 27; i < 46; i++) { M[mi(rnd(COLS), r)] = 4; r = r === 2 ? 27 : r - 1; }
+  return M;
+}
+function newPlayer() { return { score: 0, lives: START_LIVES, wave: 1, mush: initField(), nextLife: EXTRA_EVERY, done: false }; }
+const chainLen = n => 12 - ((n - 1) % 12);
+const fleaThreshold = score => score < 20000 ? 5 : Math.min(12, 6 + Math.floor(score / 20000));
+function zoneMushCount(M) { let n = 0; for (let r = 1; r <= 11; r++) for (let c = 0; c < COLS; c++) if (M[mi(c, r)]) n++; return n; }
+
+function makeWave(p, ready) {
+  const n = p.wave, L = chainLen(n), chains = [], hc = 14, used = new Set();
+  const segs = [];
+  for (let i = 0; i < L; i++) { segs.push({ cx: hc + i, cy: TOP_ROW, px: hc + i, py: TOP_ROW }); used.add(hc + i); }
+  chains.push({ segs, prog: 0, spd: p.score >= 40000 ? 2 : 1, dir: -1, vd: -1, dive: false });
+  for (let i = 0; i < 12 - L; i++) {                       // each later wave swaps one body segment for a lone fast head
+    let c; do c = rnd(COLS); while (used.has(c)); used.add(c);
+    chains.push({ segs: [{ cx: c, cy: TOP_ROW, px: c, py: TOP_ROW }], prog: 0, spd: 2, dir: Math.random() < 0.5 ? -1 : 1, vd: -1, dive: false });
+  }
+  if (ready > 0) Snd.waveStart();
+  return { n, pl: p, phase: ready > 0 ? 'ready' : 'play', pt: ready, t: 0, chains, flea: null, spider: null, scorp: null, bullet: null,
+    px: 116, py: ZONE_Y1, spT: 96, slotT: 90, scT: rr(300, 900) | 0, reinf: false, reinfT: 192, made: 0, shake: 0, rl: null, ri: 0, wait: 0, steps: 0 };
+}
+function newGame(np) {
+  G.np = np; G.players = []; for (let i = 0; i < np; i++) G.players.push(newPlayer());
+  G.cur = 0; G.mode = 'play'; G.paused = false; G.demo = null; G.newHi = false; G.fx.length = 0; G.pops.length = 0; G.msg = null;
+  G.w = makeWave(G.players[0], 110); Snd.start();
+}
+function toTitle() { Snd.loops(false, false, false, 0); G.mode = 'title'; G.w = null; G.paused = false; G.demo = null; G.titleT = 0; G.fx.length = 0; G.pops.length = 0; G.msg = null; releaseLock(); }
+
+// ---------- fx ----------
+function burst(x, y, col, n, sp, life) {
+  for (let i = 0; i < n; i++) { const a = Math.random() * TAU, v = rr(0.2, 1) * sp; G.fx.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: (life || 30) * rr(0.6, 1), max: life || 30, col, sz: rr(0.6, 1.4) }); }
+}
+function popup(x, y, txt, col) { G.pops.push({ x, y, txt, col: col || '#fff', life: 55 }); }
+function stepFx() {
+  for (let i = G.fx.length - 1; i >= 0; i--) { const f = G.fx[i]; f.x += f.vx; f.y += f.vy; f.vx *= 0.96; f.vy *= 0.96; if (--f.life <= 0) G.fx.splice(i, 1); }
+  for (let i = G.pops.length - 1; i >= 0; i--) { const p = G.pops[i]; p.y -= 0.25; if (--p.life <= 0) G.pops.splice(i, 1); }
+  if (G.msg && --G.msg.t <= 0) G.msg = null;
+}
+
+// ---------- scoring ----------
+function addScore(w, n) {
+  const p = w.pl; p.score += n;
+  if (p.score > G.hi) { G.hi = p.score; G.newHi = true; }
+  while (p.score >= p.nextLife) {                          // extra life every 12,000 (max 6 lives)
+    p.nextLife += EXTRA_EVERY; if (p.lives < MAX_LIVES) p.lives++;
+    Snd.extra(); popup(AW / 2, 120, 'EXTRA LIFE', '#ffe23d'); G.msg = { txt: 'EXTRA LIFE', t: 80 };
+  }
+}
+
+// ---------- centipede chains ----------
+const segPos = (ch, i) => { const s = ch.segs[i], f = ch.prog / 8; return [(s.px + (s.cx - s.px) * f) * 8, rowToY(s.py + (s.cy - s.py) * f)]; };
+function vertRow(ch, r) {
+  if (ch.vd < 0 && r <= ZONE_BOT) ch.vd = 1;               // bottom reached: turn around and climb inside the gun zone
+  if (ch.vd > 0 && r >= ZONE_TOP) ch.vd = -1;              // top of the gun zone: descend again
+  return r + ch.vd;
+}
+function chainStep(w, ch) {
+  const M = w.pl.mush, S = ch.segs, h = S[0];
+  let nx = h.cx, ny = h.cy, moved = false;
+  if (ch.dive) {                                           // poisoned: charge straight down until the bottom
+    if (h.cy > ZONE_BOT) { ny = h.cy - 1; moved = true; } else { ch.dive = false; ch.vd = 1; }
+  }
+  if (!moved) {
+    const tx = h.cx + ch.dir; let blocked = false, poison = false;
+    if (tx < 0 || tx >= COLS) blocked = true;
+    else { const m = M[mi(tx, h.cy)]; if (m) { blocked = true; poison = !!(m & 8); } }
+    if (blocked) { ch.dir = -ch.dir; if (poison && h.cy > ZONE_BOT) { ch.dive = true; ch.vd = -1; ny = h.cy - 1; } else ny = vertRow(ch, h.cy); }
+    else nx = tx;
+  }
+  for (let i = S.length - 1; i >= 1; i--) { const s = S[i], q = S[i - 1]; s.px = s.cx; s.py = s.cy; s.cx = q.cx; s.cy = q.cy; }
+  h.px = h.cx; h.py = h.cy; h.cx = nx; h.cy = ny;
+  if (ny <= ZONE_TOP && !w.reinf) { w.reinf = true; w.reinfT = 192; }   // a crawler reached the gun zone: reinforcements start
+  w.steps++;
+}
+function nearestCell(ch, i) { const s = ch.segs[i]; return ch.prog >= 4 ? [s.cx, s.cy] : [s.px, s.py]; }
+function killSeg(w, ch, i) {
+  const s = ch.segs[i], [cx, cy] = nearestCell(ch, i), [x, y] = segPos(ch, i);
+  addScore(w, i === 0 ? PTS.head : PTS.body);
+  w.pl.mush[mi(cx, cy)] = 4;                               // the shot segment turns into a fresh mushroom
+  Snd.segHit(i === 0); burst(x + 4, y + 4, i === 0 ? palFor(w.n)[2] : palFor(w.n)[1], i === 0 ? 14 : 8, 1.4, 26);
+  const front = ch.segs.slice(0, i), tail = ch.segs.slice(i + 1);
+  w.chains.splice(w.chains.indexOf(ch), 1);
+  if (front.length) w.chains.push({ segs: front, prog: ch.prog, spd: ch.spd, dir: ch.dir, vd: ch.vd, dive: ch.dive });
+  if (tail.length) {                                       // the part behind becomes a new head with its own course
+    const t = tail[0], dx = t.cx - t.px;
+    w.chains.push({ segs: tail, prog: ch.prog, spd: ch.spd, dir: dx ? Math.sign(dx) : ch.dir, vd: ch.vd, dive: ch.dive });
+  }
+}
+const aliveSegs = w => w.chains.reduce((a, c) => a + c.segs.length, 0);
+function spawnReinforce(w) {
+  const left = Math.random() < 0.5, r = 2 + rnd(4);
+  const c = left ? 0 : COLS - 1;
+  w.chains.push({ segs: [{ cx: c, cy: r, px: c, py: r }], prog: 0, spd: 2, dir: left ? 1 : -1, vd: 1, dive: false });
+  w.made++; Snd.spawn(); burst(c * 8 + 4, rowToY(r) + 4, palFor(w.n)[2], 10, 1.2, 24);
+  // delay: 192 frames, -8 per head created (min 96), -2 per 10,000 points (arcade pace)
+  w.reinfT = Math.max(40, Math.max(96, 192 - 8 * w.made) - 2 * Math.floor(w.pl.score / 10000));
+}
+
+// ---------- fleas, spiders, scorpions ----------
+function spiderBounds(w) { const ub = 96 - 40 * clamp((w.pl.score - 60000) / 120000, 0, 1); return [AH - ub, AH - 8]; }
+function spawnSpider(w) {
+  const left = Math.random() < 0.5, [y0, y1] = spiderBounds(w);
+  w.spider = { x: left ? -16 : AW, y: rr(y0 + 16, y1 - 4), hx: left ? 1 : -1, hm: 1, v: Math.random() < 0.5 ? -1 : 1, t: 0 };
+}
+function stepSpider(w) {
+  const sp = w.spider, spd = w.pl.score >= 5000 ? 2 : 1, [y0, y1] = spiderBounds(w);
+  if (++sp.t >= 48) { sp.t = 0; if (Math.random() < 0.5) { sp.v = Math.random() < 0.5 ? -1 : 1; sp.hm = Math.random() < 0.55 ? 1 : 0; } }
+  if (sp.y <= y0) sp.v = 1; else if (sp.y >= y1) sp.v = -1;       // reverses at the limits at once
+  sp.x += sp.hx * sp.hm * spd; sp.y += sp.v * spd;
+  for (const ox of [4, 12]) {                                       // eats any mushroom it touches
+    const c = Math.floor((sp.x + ox) / 8), r = yToRow(sp.y + 4);
+    if (c >= 0 && c < COLS && r >= 1 && w.pl.mush[mi(c, r)]) { w.pl.mush[mi(c, r)] = 0; burst(c * 8 + 4, rowToY(r) + 4, palFor(w.n)[0], 6, 0.9, 18); Snd.mushDie(); }
+  }
+  if (sp.x < -17 || sp.x > AW + 1) { w.spider = null; w.spT = 128; }
+}
+function spawnFlea(w) { w.flea = { x: rnd(COLS) * 8, y: 8, hits: 0, t: 0 }; }
+function stepFlea(w) {
+  const f = w.flea; f.t++;
+  const spd = f.hits ? 4 : w.pl.score >= 60000 ? 3 : 2; f.y += spd;
+  if (f.t % 4 === 0 && Math.random() < 0.25) {                       // 25% chance per 4 frames to plant a mushroom
+    const c = Math.floor(f.x / 8), r = yToRow(f.y + 4);
+    if (r >= 1 && r <= TOP_ROW - 1 && !w.pl.mush[mi(c, r)] && !rectHitsPlayer(w, c * 8, rowToY(r), 8, 8, 0)) w.pl.mush[mi(c, r)] = 4;
+  }
+  if (f.y >= AH) { w.flea = null; w.slotT = rr(60, 160) | 0; }
+}
+function spawnScorp(w) {
+  const left = Math.random() < 0.5, row = 13 + rnd(13);
+  w.scorp = { x: left ? -16 : AW, y: rowToY(row), hx: left ? 1 : -1, spd: w.pl.score >= 20000 && Math.random() < 0.75 ? 2 : 1 };
+}
+function stepScorp(w) {
+  const s = w.scorp; s.x += s.hx * s.spd;
+  if (w.t % 4 === 0) burst(s.x + 8, s.y + 5, '#b6ff2b', 1, 0.3, 28);
+  for (const ox of [4, 12]) {                                        // poisons every mushroom it passes over
+    const c = Math.floor((s.x + ox) / 8), r = yToRow(s.y + 4);
+    if (c >= 0 && c < COLS && w.pl.mush[mi(c, r)] && !(w.pl.mush[mi(c, r)] & 8)) { w.pl.mush[mi(c, r)] |= 8; Snd.poison(); }
+  }
+  if (s.x < -17 || s.x > AW + 1) { w.scorp = null; w.slotT = rr(60, 160) | 0; }
+}
+
+// ---------- player ----------
+function blockedAt(M, x, y) {                                        // the 6x6 core of the gun against mushroom tiles
+  const c0 = Math.floor((x + 1) / 8), c1 = Math.floor((x + 6.99) / 8), r0 = yToRow(y + 1), r1 = yToRow(y + 6.99);
+  for (let r = r1; r <= r0; r++) for (let c = c0; c <= c1; c++) if (c >= 0 && c < COLS && r >= 0 && r < ROWS && M[mi(c, r)]) return true;
+  return false;
+}
+function moveAxis(w, d, axis) {
+  const M = w.pl.mush; let rem = d;
+  while (Math.abs(rem) > 1e-6) {
+    const s = Math.sign(rem) * Math.min(1, Math.abs(rem));
+    let nx = w.px, ny = w.py;
+    if (axis === 0) nx = clamp(w.px + s, 0, PX_MAX); else ny = clamp(w.py + s, ZONE_Y0, ZONE_Y1);
+    if (nx === w.px && ny === w.py) break;
+    if (blockedAt(M, nx, ny) && !blockedAt(M, w.px, w.py)) break;    // mushrooms block the gun (unless it is already inside one)
+    w.px = nx; w.py = ny; rem -= s;
+  }
+}
+const fireKeyDown = () => !!(keys.Space || keys.KeyJ || keys.KeyZ || keys.KeyX);
+function stepPlayer(w) {
+  const kx = (keys.ArrowRight || keys.KeyD ? 1 : 0) - (keys.ArrowLeft || keys.KeyA ? 1 : 0);
+  const ky = (keys.ArrowDown || keys.KeyS ? 1 : 0) - (keys.ArrowUp || keys.KeyW ? 1 : 0);
+  let dx = 0, dy = 0;
+  if (kx || ky) { I.hold = Math.min(I.hold + 1, 40); const sp = 1.5 + I.hold * 0.05, n = Math.hypot(kx, ky); dx += kx / n * sp; dy += ky / n * sp; } else I.hold = 0;
+  dx += I.mdx + I.padx; dy += I.mdy + I.pady; I.mdx = I.mdy = 0;
+  if (dx) moveAxis(w, dx, 0);
+  if (dy) moveAxis(w, dy, 1);
+  if (!w.bullet && (fireKeyDown() || I.mouseDown || I.padFire || I.tap > 0)) { w.bullet = { x: w.px + 4, y: w.py }; I.tap = 0; Snd.shot(); }
+  if (I.tap > 0) I.tap--;
+}
+function rectHitsPlayer(w, x, y, ww, hh, pad) {
+  const ax = w.px + 1.5 + pad, ay = w.py + 1.5 + pad, aw = 5 - 2 * pad, ah = 5 - 2 * pad;
+  return ax < x + ww && ax + aw > x && ay < y + hh && ay + ah > y;
+}
+
+// ---------- the one shot ----------
+function bulletHit(w, b) {
+  const f = w.flea, sc = w.scorp, sp = w.spider;
+  if (f && b.x >= f.x - 0.5 && b.x <= f.x + 8.5 && b.y >= f.y && b.y <= f.y + 8) {
+    f.hits++;
+    if (f.hits >= 2) { addScore(w, PTS.flea); Snd.fleaDie(); burst(f.x + 4, f.y + 4, '#ff9a3c', 14, 1.5, 26); popup(f.x + 4, f.y, '200', '#ff9a3c'); w.flea = null; w.slotT = rr(60, 160) | 0; }
+    else { Snd.fleaHit(); burst(f.x + 4, f.y + 4, '#ffd9a0', 6, 1, 14); }
+    return true;
+  }
+  if (sc && b.x >= sc.x && b.x <= sc.x + 16 && b.y >= sc.y && b.y <= sc.y + 8) {
+    addScore(w, PTS.scorp); Snd.mothDie(); burst(sc.x + 8, sc.y + 4, '#b6ff2b', 22, 1.8, 34); popup(sc.x + 8, sc.y, '1000', '#b6ff2b'); w.scorp = null; w.slotT = rr(60, 160) | 0; return true;
+  }
+  if (sp && b.x >= sp.x && b.x <= sp.x + 16 && b.y >= sp.y && b.y <= sp.y + 8) {
+    const d = Math.abs((w.py + 4) - (sp.y + 4)), v = d <= 24 ? 900 : d <= 48 ? 600 : 300;    // payout grows as the spider gets closer
+    addScore(w, v); Snd.spiderDie(v); burst(sp.x + 8, sp.y + 4, palFor(w.n)[3], 18, 1.6, 30); popup(sp.x + 8, sp.y, String(v), palFor(w.n)[3]);
+    w.spider = null; w.spT = 128; return true;
+  }
+  for (const ch of w.chains) for (let i = 0; i < ch.segs.length; i++) {
+    const [x, y] = segPos(ch, i);
+    if (b.x >= x - 0.5 && b.x <= x + 8.5 && b.y >= y && b.y <= y + 8) { killSeg(w, ch, i); return true; }
+  }
+  const c = Math.floor(b.x / 8), r = yToRow(b.y);
+  if (r >= 1 && r <= TOP_ROW && c >= 0 && c < COLS) {
+    const k = mi(c, r), m = w.pl.mush[k];
+    if (m) {
+      const hp = (m & 7) - 1;
+      if (hp <= 0) { w.pl.mush[k] = 0; addScore(w, PTS.mush); Snd.mushDie(); burst(c * 8 + 4, rowToY(r) + 4, palFor(w.n)[0], 8, 1, 20); }
+      else { w.pl.mush[k] = (m & 8) | hp; Snd.mushHit(); burst(c * 8 + 4, rowToY(r) + 4, palFor(w.n)[0], 3, 0.8, 10); }
+      return true;
+    }
+  }
+  return false;
+}
+function stepBullet(w) {
+  const b = w.bullet; if (!b) return;
+  for (let s = 0; s < 4; s++) {
+    b.y -= 2;
+    if (b.y < 8) { w.bullet = null; return; }
+    if (bulletHit(w, b)) { w.bullet = null; return; }
+  }
+}
+
+// ---------- the wave ----------
+function playerDies(w) {
+  w.phase = 'dying'; w.pt = 80; w.pl.lives--; w.shake = 12; w.bullet = null;
+  Snd.death(); Snd.loops(false, false, false, 0);
+  burst(w.px + 4, w.py + 4, '#ffffff', 26, 2.4, 40); burst(w.px + 4, w.py + 4, '#38e8ff', 22, 1.8, 50);
+  lsSet(HI_KEY, G.hi);
+}
+function stepPlay(w) {
+  w.t++;
+  stepPlayer(w);
+  stepBullet(w);
+  // crawlers
+  let first = true;
+  for (const ch of w.chains) {
+    ch.prog += ch.spd;
+    while (ch.prog >= 8) { ch.prog -= 8; chainStep(w, ch); if (first) { first = false; Snd.crawl(95 + (30 - ch.segs[0].cy) * 5 * (w.steps & 1 ? 1 : 1.12)); } }
+  }
+  if (w.chains.length === 0) { endWave(w); return; }
+  // reinforcements replace destroyed segments once a crawler has reached the gun zone
+  if (w.reinf && aliveSegs(w) < 12 && --w.reinfT <= 0) spawnReinforce(w);
+  // spider (wave 1 on)
+  if (w.spider) stepSpider(w); else if (--w.spT <= 0) spawnSpider(w);
+  // flea / scorpion share one slot
+  if (w.flea) stepFlea(w);
+  else if (w.scorp) stepScorp(w);
+  else {
+    if (w.scT > 0) w.scT--;
+    if (--w.slotT <= 0) {
+      if (chainLen(w.n) < 12 && zoneMushCount(w.pl.mush) <= fleaThreshold(w.pl.score)) spawnFlea(w);
+      else if (w.n >= 4 && w.scT <= 0) { spawnScorp(w); w.scT = rr(1200, 2400) | 0; }
+      else w.slotT = 40;
+    }
+  }
+  Snd.loops(!!w.spider, !!w.flea, !!w.scorp, w.flea ? w.flea.y : 0);
+  // contact kills the gun
+  let dead = false;
+  for (const ch of w.chains) { for (let i = 0; i < ch.segs.length && !dead; i++) { const [x, y] = segPos(ch, i); if (rectHitsPlayer(w, x + 1, y + 1, 6, 6, 0)) dead = true; } }
+  if (w.spider && rectHitsPlayer(w, w.spider.x + 1, w.spider.y + 1, 14, 6, 0)) dead = true;
+  if (w.flea && rectHitsPlayer(w, w.flea.x + 1, w.flea.y + 1, 6, 6, 0)) dead = true;
+  if (w.scorp && rectHitsPlayer(w, w.scorp.x + 1, w.scorp.y + 1, 14, 6, 0)) dead = true;
+  if (dead) playerDies(w);
+}
+function endWave(w) {
+  w.phase = 'clear'; w.pt = 75; w.flea = w.spider = w.scorp = null; Snd.loops(false, false, false, 0); lsSet(HI_KEY, G.hi);
+}
+function nextWave() {
+  const p = G.players[G.cur]; p.wave++; G.w = makeWave(p, 70);
+}
+function beginRestore(w) {
+  w.flea = w.spider = w.scorp = null; w.chains = [];
+  const M = w.pl.mush, list = [];
+  for (let r = TOP_ROW; r >= 0; r--) for (let c = 0; c < COLS; c++) { const m = M[mi(c, r)]; if (m && (m !== 4)) list.push(mi(c, r)); }
+  w.rl = list; w.ri = 0; w.phase = 'restore'; w.pt = 0; w.wait = 0;
+}
+function stepRestore(w) {
+  const M = w.pl.mush; w.pt++;
+  if (w.ri < w.rl.length) {
+    if (w.pt % 2 === 0) {
+      const b = Math.max(1, Math.ceil(w.rl.length / 60));
+      for (let k = 0; k < b && w.ri < w.rl.length; k++, w.ri++) { M[w.rl[w.ri]] = 4; addScore(w, PTS.restore); }
+      Snd.restore(w.ri); burst((w.rl[w.ri - 1] % COLS) * 8 + 4, rowToY(Math.floor(w.rl[w.ri - 1] / COLS)) + 4, palFor(w.n)[0], 3, 0.8, 14);
+    }
+  } else if (++w.wait >= 50) endTurn();
+}
+function endTurn() {
+  const p = G.players[G.cur]; lsSet(HI_KEY, G.hi);
+  if (p.lives <= 0) { p.done = true; if (G.np === 2) G.msg = { txt: 'PLAYER ' + (G.cur + 1) + ' GAME OVER', t: 100 }; }
+  let nxt = -1;
+  if (G.np === 2) { const o = 1 - G.cur; if (!G.players[o].done) nxt = o; else if (!p.done) nxt = G.cur; }
+  else if (!p.done) nxt = G.cur;
+  if (nxt < 0) { gameOver(); return; }
+  const sw = nxt !== G.cur; G.cur = nxt; G.w = makeWave(G.players[nxt], sw ? 100 : 60);
+}
+function gameOver() {
+  G.mode = 'over'; G.overT = 0; Snd.loops(false, false, false, 0); Snd.over(); lsSet(HI_KEY, G.hi); releaseLock();
+}
+function stepWave(w) {
+  if (w.shake > 0) w.shake--;
+  switch (w.phase) {
+    case 'ready': if (--w.pt <= 0) w.phase = 'play'; break;
+    case 'play': stepPlay(w); break;
+    case 'dying': if (--w.pt <= 0) beginRestore(w); break;
+    case 'restore': stepRestore(w); break;
+    case 'clear': if (--w.pt <= 0) nextWave(); break;
+  }
+}
+// title-screen backdrop: a crawler winds through a field with nobody at the gun
+function stepDemo() {
+  if (!G.demo || G.titleT % 1800 === 0) { const p = { mush: initField(), score: 0, wave: 1 + (G.titleT / 1800 | 0) % 12 }; G.demo = makeWave(p, 0); G.demo.phase = 'demo'; }
+  const w = G.demo;
+  for (const ch of w.chains) { ch.prog += ch.spd; while (ch.prog >= 8) { ch.prog -= 8; chainStep(w, ch); } }
+}
+
+// ============================================================
+//  input
+//   mouse / trackpad : relative motion = the trackball. Click on the playfield (play) asks the browser for
+//                      pointer lock so the cursor never runs out of room; without it, plain relative motion still
+//                      works. Hold the left button for rapid fire. Esc leaves the lock and pauses.
+//   touch            : drag to steer, hold to fire.
+//   keyboard         : arrows or WASD move (they accelerate while held); Space, J, Z or X fire (hold = rapid fire).
+//   gamepad          : left stick / d-pad moves; A, B, X, Y, bumpers and triggers fire; Start pauses; Back mutes.
+//   1 / 2 / Enter / Space / click start a game. P or Esc pauses; P, Esc, Enter, Space or a click resumes.
+//   M mutes. Auto-pause only when the page is hidden; losing focus just releases held keys.
+// ============================================================
+const GAME_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Enter', 'Escape', 'Tab'];
+const TBTN = [{ np: 1, x: 140, y: 800, w: 330, h: 62 }, { np: 2, x: 490, y: 800, w: 330, h: 62 }];
+const padSt = { prev: [], wait: false };
+const swallow = {};
+let lockOn = false;
+function wantLock() {
+  try { if (cv.requestPointerLock && document.pointerLockElement !== cv) { const r = cv.requestPointerLock(); if (r && r.catch) r.catch(() => { }); } } catch (e) { }
+}
+function releaseLock() { lockOn = false; try { if (document.pointerLockElement) document.exitPointerLock(); } catch (e) { } }
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement === cv) lockOn = true;
+  else { if (lockOn && G.mode === 'play' && !G.paused) setPaused(true); lockOn = false; }
+});
+document.addEventListener('pointerlockerror', () => { lockOn = false; });
+
+function clearHeld() {
+  for (const k in keys) keys[k] = false;
+  I.mouseDown = false; I.tap = 0; I.hold = 0; I.mdx = I.mdy = 0; I.padx = I.pady = 0; I.padFire = false;
+}
+function canPause() { return G.mode === 'play' && !!G.w; }
+function setPaused(p) {
+  if (p === G.paused) return;
+  G.paused = p;
+  if (p) { Snd.suspend(); Snd.loops(false, false, false, 0); releaseLock(); } else { Snd.init(); Snd.resume(); }
+  clearHeld();
+}
+function startGame(np) { Snd.init(); newGame(np); clearHeld(); }
+function onKeyPress(code) {                       // true = consumed by a menu (never becomes a held game key)
+  if (code === 'KeyM') { Snd.setMuted(!Snd.muted); return true; }
+  if (G.paused) { if (['KeyP', 'Escape', 'Enter', 'Space', 'NumpadEnter'].includes(code)) setPaused(false); return true; }
+  if (code === 'KeyP' || code === 'Escape') { if (canPause()) setPaused(true); return true; }
+  if (G.mode === 'title') {
+    if (code === 'Digit2' || code === 'Numpad2') startGame(2);
+    else if (['Digit1', 'Numpad1', 'Enter', 'Space', 'NumpadEnter'].includes(code)) startGame(1);
+    return true;
+  }
+  if (G.mode === 'over') { if (G.overT > 45 && ['Enter', 'Space', 'Digit1', 'Digit2', 'NumpadEnter'].includes(code)) toTitle(); return true; }
+  return false;
+}
+addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (GAME_KEYS.includes(e.code)) e.preventDefault();
+  Snd.init();
+  if (swallow[e.code]) return;
+  if (e.repeat) { if (e.code === 'Space') return; keys[e.code] = true; return; }
+  if (onKeyPress(e.code)) { swallow[e.code] = true; return; }
+  keys[e.code] = true;
+});
+addEventListener('keyup', e => { keys[e.code] = false; delete swallow[e.code]; });
+// losing focus only releases held keys; the game never pauses on blur
+addEventListener('blur', () => { clearHeld(); for (const k in swallow) delete swallow[k]; });
+// the only automatic pause: the page is hidden (tab switch / minimized)
+document.addEventListener('visibilitychange', () => { if (document.hidden && canPause() && !G.paused) setPaused(true); if (document.hidden) lsSet(HI_KEY, G.hi); });
+
+const arcPerCss = () => 1.6 / (K * Math.max(0.2, scale / dprK));
+function toLogical(e) { return [(e.clientX * dprK - offX) / scale, (e.clientY * dprK - offY) / scale]; }
+cv.addEventListener('contextmenu', e => e.preventDefault());
+let tLast = null;
+addEventListener('mousemove', e => {
+  if (G.mode !== 'play' || G.paused) return;
+  const g = arcPerCss(); I.mdx += clamp(e.movementX || 0, -120, 120) * g; I.mdy += clamp(e.movementY || 0, -120, 120) * g;
+});
+cv.addEventListener('pointerdown', e => {
+  Snd.init(); e.preventDefault();
+  if (G.paused) { setPaused(false); if (e.pointerType === 'mouse') wantLock(); return; }       // the resume click never fires
+  const [lx, ly] = toLogical(e);
+  if (G.mode === 'title') {
+    let np = 1; for (const b of TBTN) if (lx >= b.x && lx <= b.x + b.w && ly >= b.y && ly <= b.y + b.h) np = b.np;
+    startGame(np); if (e.pointerType === 'mouse') wantLock(); return;
+  }
+  if (G.mode === 'over') { if (G.overT > 45) toTitle(); return; }
+  if (G.mode !== 'play') return;
+  I.mouseDown = true; I.tap = 6;
+  if (e.pointerType === 'mouse') wantLock(); else tLast = [e.clientX, e.clientY];
+});
+addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse' || !tLast || G.mode !== 'play' || G.paused) return;
+  const g = arcPerCss(); I.mdx += (e.clientX - tLast[0]) * g; I.mdy += (e.clientY - tLast[1]) * g; tLast = [e.clientX, e.clientY];
+});
+const upAll = () => { I.mouseDown = false; tLast = null; };
+addEventListener('pointerup', upAll); addEventListener('pointercancel', upAll);
+
+function pollPad() {
+  let gp = null;
+  try { const l = navigator.getGamepads ? navigator.getGamepads() : []; for (const g of l) if (g && g.connected) { gp = g; break; } } catch (e) { }
+  I.padx = I.pady = 0; I.padFire = false;
+  if (!gp) { padSt.prev = []; return; }
+  const b = i => !!(gp.buttons[i] && gp.buttons[i].pressed), edge = i => b(i) && !padSt.prev[i];
+  const FIRE = [0, 1, 2, 3, 4, 5, 6, 7];
+  const any = FIRE.concat([8, 9]).some(edge);
+  if (any) Snd.init();
+  if (!FIRE.some(b)) padSt.wait = false;
+  if (edge(8)) Snd.setMuted(!Snd.muted);
+  if (G.paused) { if (edge(9) || edge(0)) { setPaused(false); padSt.wait = true; } }
+  else if (G.mode === 'title') { if (edge(0) || edge(9)) { startGame(1); padSt.wait = true; } else if (edge(1) || edge(2)) { startGame(2); padSt.wait = true; } }
+  else if (G.mode === 'over') { if (G.overT > 45 && (edge(0) || edge(9))) { toTitle(); padSt.wait = true; } }
+  else if (G.mode === 'play') {
+    if (edge(9)) { if (canPause()) setPaused(true); }
+    else {
+      if (!padSt.wait) { I.padFire = FIRE.some(b); if (FIRE.some(edge)) I.tap = 6; }
+      let ax = gp.axes[0] || 0, ay = gp.axes[1] || 0;
+      if (b(14)) ax -= 1; if (b(15)) ax += 1; if (b(12)) ay -= 1; if (b(13)) ay += 1;
+      const m = Math.hypot(ax, ay);
+      if (m > 0.18) { const k = Math.min(1, (m - 0.18) / 0.82), sp = 0.6 + 3.4 * k * k; I.padx = ax / m * sp; I.pady = ay / m * sp; }
+    }
+  }
+  padSt.prev = gp.buttons.map((_, i) => b(i));
+}
+
+// ============================================================
+//  rendering — everything is vector art drawn in code, in arcade pixels (1 unit = 4 logical px)
+// ============================================================
+const hexRGB = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+function mix(a, b, t) { const A = hexRGB(a), B = hexRGB(b); return '#' + A.map((v, i) => Math.round(v + (B[i] - v) * t).toString(16).padStart(2, '0')).join(''); }
+const lighten = (c, t) => mix(c, '#ffffff', t), darken = (c, t) => mix(c, '#000000', t);
+const glowCache = {};
+function glowSprite(col) {
+  if (glowCache[col]) return glowCache[col];
+  const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32); const [r, gg, b] = hexRGB(col);
+  gr.addColorStop(0, `rgba(${r},${gg},${b},0.95)`); gr.addColorStop(0.35, `rgba(${r},${gg},${b},0.35)`); gr.addColorStop(1, `rgba(${r},${gg},${b},0)`);
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64); return glowCache[col] = c;
+}
+function glow(x, y, r, col, a) {
+  ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = a; ctx.drawImage(glowSprite(col), x - r, y - r, r * 2, r * 2); ctx.restore();
+}
+function text(s, x, y, size, col, align, gl, weight) {
+  ctx.font = (weight || 'bold') + ' ' + size + 'px ' + FONT; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  if (gl) { ctx.shadowColor = col; ctx.shadowBlur = gl * scale; }
+  ctx.fillStyle = col; ctx.fillText(s, x, y);
+  if (gl) { ctx.shadowBlur = 0; ctx.shadowColor = 'transparent'; }
+}
+
+// ---- mushroom sprites (a spore cap on a stem), pre-rendered per colour and damage state ----
+const mushCache = {};
+function mushSprite(hp, cap, pv) {
+  const key = hp + '|' + cap + '|' + pv;
+  if (mushCache[key]) return mushCache[key];
+  const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d');
+  g.scale(4, 4); g.translate(4, 4);                      // sprite space = the 8x8 tile, with 4px of margin for the glow
+  const poison = pv >= 0, capCol = poison ? POISON[pv] : cap;
+  g.globalCompositeOperation = 'lighter'; g.globalAlpha = poison ? 0.55 : 0.3;
+  g.drawImage(glowSprite(capCol), -3, -3, 14, 14); g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
+  // stem
+  const stemCol = poison ? '#8a2fc8' : darken(cap, 0.35);
+  g.fillStyle = stemCol; g.beginPath(); g.moveTo(3.1, 4); g.lineTo(4.9, 4); g.lineTo(5.2, 7.6); g.lineTo(2.8, 7.6); g.closePath(); g.fill();
+  // cap, clipped to the part that survived the hits
+  g.save(); g.beginPath(); g.rect(-1, -1, [0, 2.9, 4.8, 6.6, 10][hp], 10); g.clip();
+  const gr = g.createLinearGradient(0, 0.6, 0, 4.4); gr.addColorStop(0, lighten(capCol, 0.55)); gr.addColorStop(0.5, capCol); gr.addColorStop(1, darken(capCol, 0.35));
+  g.fillStyle = gr; g.beginPath(); g.moveTo(0.1, 4.4); g.bezierCurveTo(0.1, 0.4, 7.9, 0.4, 7.9, 4.4); g.closePath(); g.fill();
+  g.strokeStyle = lighten(capCol, 0.7); g.lineWidth = 0.35; g.stroke();
+  g.fillStyle = poison ? '#1a0630' : lighten(cap, 0.8);                  // spots
+  for (const [sx, sy, sr] of [[2.2, 3, 0.65], [4.2, 1.9, 0.6], [5.9, 3.1, 0.7]]) { g.beginPath(); g.arc(sx, sy, sr, 0, TAU); g.fill(); }
+  g.fillStyle = darken(capCol, 0.55); g.fillRect(0.1, 4.1, 7.8, 0.55);   // gills
+  g.restore();
+  return mushCache[key] = c;
+}
+function drawMushrooms(w, f) {
+  const M = w.pl.mush, cap = palFor(w.n)[0], pv = (f >> 3) & 1;
+  for (let r = TOP_ROW; r >= 0; r--) for (let c = 0; c < COLS; c++) {
+    const m = M[mi(c, r)]; if (!m) continue;
+    ctx.drawImage(mushSprite(m & 7, cap, (m & 8) ? pv : -1), c * 8 - 4, rowToY(r) - 4, 16, 16);
+  }
+}
+
+// ---- Gloomwyrm: glowing segmented crawler ----
+function drawSeg(x, y, head, dir, down, col, f, i) {
+  const cx = x + 4, cy = y + 4, wig = Math.sin(f * 0.45 + i * 1.3);
+  glow(cx, cy, head ? 11 : 9, col, head ? 0.55 : 0.4);
+  ctx.strokeStyle = darken(col, 0.25); ctx.lineWidth = 0.75; ctx.lineCap = 'round';
+  ctx.beginPath();                                                       // wiggling legs
+  ctx.moveTo(cx - 1, cy - 2.5); ctx.lineTo(cx - 1 + wig * 1.2, cy - 4.4); ctx.moveTo(cx + 1, cy - 2.5); ctx.lineTo(cx + 1 - wig * 1.2, cy - 4.4);
+  ctx.moveTo(cx - 1, cy + 2.5); ctx.lineTo(cx - 1 - wig * 1.2, cy + 4.4); ctx.moveTo(cx + 1, cy + 2.5); ctx.lineTo(cx + 1 + wig * 1.2, cy + 4.4);
+  ctx.stroke();
+  const gr = ctx.createRadialGradient(cx - 1, cy - 1.2, 0.3, cx, cy, head ? 4.3 : 3.8);
+  gr.addColorStop(0, lighten(col, 0.7)); gr.addColorStop(0.55, col); gr.addColorStop(1, darken(col, 0.45));
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(cx, cy, head ? 4.1 : 3.6, 0, TAU); ctx.fill();
+  ctx.strokeStyle = lighten(col, 0.6); ctx.lineWidth = 0.4; ctx.beginPath(); ctx.arc(cx, cy, head ? 4.1 : 3.6, 0, TAU); ctx.stroke();
+  if (!head) { ctx.strokeStyle = darken(col, 0.5); ctx.lineWidth = 0.5; ctx.beginPath(); ctx.arc(cx, cy, 1.9, 0, TAU); ctx.stroke(); return; }
+  const ex = down ? 0 : dir * 1.5, ey = down ? 1.4 : -0.2;               // eyes look where it is heading
+  for (const s of [-1, 1]) {
+    const px = cx + (down ? s * 1.7 : ex), py = cy + (down ? ey : s * 1.6 + ey);
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(px, py, 1.15, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#10051f'; ctx.beginPath(); ctx.arc(px + (down ? 0 : dir * 0.45), py + (down ? 0.45 : 0), 0.55, 0, TAU); ctx.fill();
+  }
+  ctx.strokeStyle = lighten(col, 0.5); ctx.lineWidth = 0.55;             // mandibles
+  ctx.beginPath();
+  if (down) { ctx.moveTo(cx - 1.2, cy + 3.7); ctx.lineTo(cx - 0.4, cy + 5); ctx.moveTo(cx + 1.2, cy + 3.7); ctx.lineTo(cx + 0.4, cy + 5); }
+  else { ctx.moveTo(cx + dir * 3.7, cy - 1.2); ctx.lineTo(cx + dir * 5, cy - 0.4); ctx.moveTo(cx + dir * 3.7, cy + 1.2); ctx.lineTo(cx + dir * 5, cy + 0.4); }
+  ctx.stroke();
+}
+function drawChains(w, f) {
+  const pal = palFor(w.n);
+  for (const ch of w.chains) {
+    for (let i = ch.segs.length - 1; i >= 0; i--) {
+      const [x, y] = segPos(ch, i); const s = ch.segs[i];
+      let dir = ch.dir, down = ch.dive;
+      if (i > 0) { const dx = s.cx - s.px; if (dx) dir = Math.sign(dx); }
+      drawSeg(x, y, i === 0, dir, down, i === 0 ? pal[2] : (ch.dive ? mix(pal[1], '#ff3b55', 0.45) : pal[1]), f, i);
+    }
+  }
+}
+
+// ---- Thorn: the gun ----
+function drawShip(x, y, f, flash) {
+  const cx = x + 4;
+  glow(cx, y + 4, 12, '#38e8ff', 0.5);
+  const fl = 1.5 + Math.sin(f * 0.8) * 0.9;
+  ctx.fillStyle = '#ff9a3c'; ctx.beginPath(); ctx.moveTo(cx - 1.2, y + 6); ctx.lineTo(cx, y + 6 + fl + 1.5); ctx.lineTo(cx + 1.2, y + 6); ctx.closePath(); ctx.fill();   // exhaust
+  const gr = ctx.createLinearGradient(0, y, 0, y + 8); gr.addColorStop(0, '#e9fdff'); gr.addColorStop(0.5, '#38e8ff'); gr.addColorStop(1, '#1b5bd8');
+  ctx.fillStyle = flash ? '#fff' : gr; ctx.beginPath();
+  ctx.moveTo(cx, y - 0.4); ctx.lineTo(cx + 1.5, y + 3.2); ctx.lineTo(cx + 3.9, y + 7.4); ctx.lineTo(cx + 1.2, y + 6); ctx.lineTo(cx, y + 6.6);
+  ctx.lineTo(cx - 1.2, y + 6); ctx.lineTo(cx - 3.9, y + 7.4); ctx.lineTo(cx - 1.5, y + 3.2); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 0.4; ctx.stroke();
+  ctx.fillStyle = '#ff4fd8'; ctx.beginPath(); ctx.arc(cx, y + 3.9, 0.95, 0, TAU); ctx.fill();               // core
+  ctx.strokeStyle = '#7ef6ff'; ctx.lineWidth = 0.5; ctx.beginPath(); ctx.moveTo(cx - 2.6, y + 6.2); ctx.lineTo(cx - 3.6, y + 3.6); ctx.moveTo(cx + 2.6, y + 6.2); ctx.lineTo(cx + 3.6, y + 3.6); ctx.stroke();  // thorn fins
+}
+function drawBullet(b) {
+  glow(b.x, b.y, 5, '#9ff7ff', 0.7);
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.2; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(b.x, b.y); ctx.lineTo(b.x, b.y + 5); ctx.stroke();
+}
+
+// ---- Skitter: clockwork spider-bug ----
+function drawSkitter(sp, f, col) {
+  const cx = sp.x + 8, cy = sp.y + 4, ph = f * 0.35;
+  glow(cx, cy, 14, col, 0.45);
+  ctx.strokeStyle = lighten(col, 0.2); ctx.lineWidth = 0.7; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (let k = 0; k < 3; k++) for (const s of [-1, 1]) {
+    const o = (k - 1) * 3.2, w = Math.sin(ph + k * 2.1 + (s > 0 ? 1 : 0)) * 1.4;
+    ctx.beginPath(); ctx.moveTo(cx + o * 0.6, cy); ctx.lineTo(cx + o + w, cy + s * 2.6); ctx.lineTo(cx + o * 1.5 + w * 2, cy + s * 4.3); ctx.stroke();
+  }
+  const gr = ctx.createLinearGradient(0, cy - 3, 0, cy + 3); gr.addColorStop(0, lighten(col, 0.6)); gr.addColorStop(1, darken(col, 0.4));
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.ellipse(cx, cy, 5, 2.8, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 0.35; ctx.stroke();
+  ctx.save(); ctx.translate(cx - sp.hx * 1.2, cy); ctx.rotate(f * 0.08 * sp.hx);                 // spinning cog on its back
+  ctx.strokeStyle = darken(col, 0.55); ctx.lineWidth = 0.5; ctx.beginPath(); ctx.arc(0, 0, 1.4, 0, TAU);
+  for (let k = 0; k < 4; k++) { ctx.moveTo(0, 0); ctx.lineTo(Math.cos(k * Math.PI / 2) * 2, Math.sin(k * Math.PI / 2) * 2); } ctx.stroke(); ctx.restore();
+  ctx.fillStyle = '#ff3b55'; ctx.beginPath(); ctx.arc(cx + sp.hx * 3.8, cy - 0.4, 1, 0, TAU); ctx.fill();   // eye
+  glow(cx + sp.hx * 3.8, cy - 0.4, 3, '#ff3b55', 0.8);
+}
+// ---- Dripper: falling glow-drop ----
+function drawDripper(fl, f) {
+  const cx = fl.x + 4, cy = fl.y + 4.6, hit = fl.hits > 0, col = hit ? '#ff3b55' : '#ff9a3c', wob = Math.sin(fl.t * 0.5) * 0.5;
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  for (let k = 1; k <= 4; k++) { ctx.globalAlpha = 0.25 / k; ctx.fillStyle = col; ctx.beginPath(); ctx.arc(cx + wob * k * 0.3, cy - k * (hit ? 4 : 3), 2.3 - k * 0.3, 0, TAU); ctx.fill(); }
+  ctx.restore();
+  glow(cx, cy, 10, col, 0.5);
+  const gr = ctx.createRadialGradient(cx - 0.8, cy + 0.2, 0.3, cx, cy + 0.6, 3.6); gr.addColorStop(0, '#fff6dc'); gr.addColorStop(0.5, col); gr.addColorStop(1, darken(col, 0.5));
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(cx + wob, cy - 4); ctx.bezierCurveTo(cx + 1.2, cy - 1.6, cx + 3.6, cy - 0.6, cx + 3.2, cy + 1.6);
+  ctx.bezierCurveTo(cx + 2.6, cy + 3.6, cx - 2.6, cy + 3.6, cx - 3.2, cy + 1.6); ctx.bezierCurveTo(cx - 3.6, cy - 0.6, cx - 1.2, cy - 1.6, cx + wob, cy - 4); ctx.fill();
+  ctx.fillStyle = '#1a0630'; ctx.beginPath(); ctx.arc(cx - 1.2, cy + 1, 0.6, 0, TAU); ctx.arc(cx + 1.2, cy + 1, 0.6, 0, TAU); ctx.fill();
+}
+// ---- Blight Moth: toxic moth that crosses the field poisoning caps ----
+function drawMoth(sc, f) {
+  const cx = sc.x + 8, cy = sc.y + 4, flap = Math.cos(f * 0.5), col = '#b6ff2b';
+  glow(cx, cy, 15, col, 0.45);
+  for (const s of [-1, 1]) {
+    ctx.save(); ctx.translate(cx, cy); ctx.scale(1, 0.55 + 0.45 * flap * s);
+    const gr = ctx.createLinearGradient(0, 0, 0, -6); gr.addColorStop(0, col); gr.addColorStop(1, '#ff2bd6');
+    ctx.fillStyle = gr; ctx.globalAlpha = 0.9; ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(-7, -6, -3, -0.5); ctx.quadraticCurveTo(-5, 1, 0, 0); ctx.moveTo(0, 0); ctx.quadraticCurveTo(7, -6, 3, -0.5); ctx.quadraticCurveTo(5, 1, 0, 0); ctx.fill();
+    ctx.restore();
+  }
+  ctx.fillStyle = '#1a0630'; ctx.beginPath(); ctx.ellipse(cx, cy, 1.1, 3, Math.PI / 2, 0, TAU); ctx.fill();
+  ctx.strokeStyle = col; ctx.lineWidth = 0.5; ctx.beginPath(); ctx.ellipse(cx, cy, 1.1, 3, Math.PI / 2, 0, TAU); ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(cx + sc.hx * 3.1, cy - 0.3, 0.7, 0, TAU); ctx.fill();
+}
+
+// ---- world ----
+function drawBackdrop(w, f) {
+  const pal = palFor(w ? w.n : 1);
+  const gr = ctx.createLinearGradient(0, 0, 0, AH); gr.addColorStop(0, '#02030a'); gr.addColorStop(0.55, pal[4]); gr.addColorStop(1, mix(pal[4], pal[0], 0.16));
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, AW, AH);
+  ctx.strokeStyle = 'rgba(160,140,255,0.055)'; ctx.lineWidth = 0.25; ctx.beginPath();
+  for (let x = 0; x <= AW; x += 8) { ctx.moveTo(x, 8); ctx.lineTo(x, AH); }
+  for (let y = 8; y <= AH; y += 8) { ctx.moveTo(0, y); ctx.lineTo(AW, y); }
+  ctx.stroke();
+  // the gun's zone
+  const zg = ctx.createLinearGradient(0, ZONE_Y0, 0, AH); zg.addColorStop(0, 'rgba(56,232,255,0)'); zg.addColorStop(1, 'rgba(56,232,255,0.1)');
+  ctx.fillStyle = zg; ctx.fillRect(0, ZONE_Y0, AW, AH - ZONE_Y0);
+  ctx.strokeStyle = 'rgba(56,232,255,0.25)'; ctx.lineWidth = 0.35; ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(0, ZONE_Y0); ctx.lineTo(AW, ZONE_Y0); ctx.stroke(); ctx.setLineDash([]);
+  ctx.strokeStyle = mix(pal[0], '#ffffff', 0.1); ctx.globalAlpha = 0.5; ctx.lineWidth = 0.7; ctx.strokeRect(0.35, 8.35, AW - 0.7, AH - 8.7); ctx.globalAlpha = 1;
+}
+function drawWorld(w, f) {
+  drawBackdrop(w, f);
+  drawMushrooms(w, f);
+  drawChains(w, f);
+  const pal = palFor(w.n);
+  if (w.scorp) drawMoth(w.scorp, f);
+  if (w.flea) drawDripper(w.flea, f);
+  if (w.spider) drawSkitter(w.spider, f, pal[3]);
+  if (w.phase !== 'demo') {
+    const alive = w.phase === 'ready' || w.phase === 'play' || w.phase === 'clear';
+    if (alive || (w.phase === 'dying' && w.pt > 66 && (w.pt & 2))) drawShip(w.px, w.py, f, false);
+    if (w.bullet) drawBullet(w.bullet);
+  }
+}
+function drawFx() {
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  for (const p of G.fx) { const a = Math.max(0, p.life / p.max); ctx.globalAlpha = a; ctx.fillStyle = p.col; ctx.beginPath(); ctx.arc(p.x, p.y, p.sz * (0.5 + a), 0, TAU); ctx.fill(); }
+  ctx.restore();
+  for (const p of G.pops) { ctx.globalAlpha = Math.min(1, p.life / 20); text(p.txt, p.x, p.y, 5.5, p.col, 'center', 6); ctx.globalAlpha = 1; }
+}
+const pad6 = n => String(n).padStart(6, '0');
+function drawLifeIcon(x, y) { ctx.save(); ctx.translate(x, y); ctx.scale(0.62, 0.62); drawShip(0, 0, 0, false); ctx.restore(); }
+function drawHUD(w, f) {
+  const act = G.mode === 'play' && !G.paused && (f >> 4) & 1;
+  const lab = (i) => (G.mode === 'play' && G.cur === i && act) ? '#ffffff' : (i ? '#ffe23d' : '#38e8ff');
+  const p0 = G.players[0], p1 = G.players[1];
+  text('1UP', 3, 4.3, 5, lab(0), 'left', 4); text(pad6(p0 ? p0.score : 0), 18, 4.3, 6, '#f2f6ff', 'left', 3);
+  text('HI', AW / 2 - 14, 4.3, 5, '#ff4fd8', 'left', 4); text(pad6(G.hi), AW / 2 - 6, 4.3, 6, '#f2f6ff', 'left', 3);
+  if (G.np === 2 && p1) { text('2UP', AW - 56, 4.3, 5, lab(1), 'left', 4); text(pad6(p1.score), AW - 41, 4.3, 6, '#f2f6ff', 'left', 3); }
+  // reserve guns along the bottom strip, wave number in the middle
+  for (let i = 0; i < G.players.length; i++) {
+    const p = G.players[i], n = Math.max(0, p.lives - (G.cur === i && G.mode === 'play' && w && (w.phase === 'play' || w.phase === 'ready' || w.phase === 'clear') ? 1 : 0));
+    for (let k = 0; k < Math.min(n, 6); k++) drawLifeIcon(i === 0 ? 4 + k * 8 : AW - 12 - k * 8, 249);
+  }
+  if (w && w.n) text('WAVE ' + w.n, AW / 2, 252.3, 4.6, palFor(w.n)[0], 'center', 4);
+}
+function drawBanner(w, f) {
+  if (w.phase === 'ready') {
+    if (G.np === 2) text('PLAYER ' + (G.cur + 1), AW / 2, 112, 11, G.cur ? '#ffe23d' : '#38e8ff', 'center', 10);
+    text('WAVE ' + w.n, AW / 2, G.np === 2 ? 128 : 116, 9, palFor(w.n)[0], 'center', 10);
+    text(chainLen(w.n) === 12 ? 'THE GLOOMWYRM ENTERS' : 'GLOOMWYRM · ' + chainLen(w.n) + ' LINKS + ' + (12 - chainLen(w.n)) + ' LONE HEADS', AW / 2, G.np === 2 ? 140 : 128, 4.4, '#cdd6ff', 'center', 3, 'normal');
+  } else if (w.phase === 'restore' && w.rl && w.rl.length) text('CAPS RESTORED  +5 EACH', AW / 2, 120, 5.5, '#b6ff2b', 'center', 6);
+  if (G.msg) text(G.msg.txt, AW / 2, 100, 8, '#ffe23d', 'center', 8);
+}
+function drawTitle(f) {
+  const w = G.demo; if (w) { drawWorld(w, f); } else drawBackdrop(null, f);
+  ctx.fillStyle = 'rgba(2,3,12,0.62)'; ctx.fillRect(10, 18, AW - 20, 214);
+  ctx.strokeStyle = 'rgba(120,90,255,0.5)'; ctx.lineWidth = 0.5; ctx.strokeRect(10, 18, AW - 20, 214);
+  const t = f * 0.03;
+  ctx.save(); ctx.font = 'bold 22px ' + FONT; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const gx = ctx.createLinearGradient(30, 0, 210, 0); gx.addColorStop(0, '#ff4fd8'); gx.addColorStop((Math.sin(t) + 1) / 2, '#ffe23d'); gx.addColorStop(1, '#38e8ff');
+  ctx.shadowColor = '#ff4fd8'; ctx.shadowBlur = 14 * scale; ctx.fillStyle = gx; ctx.fillText('SPORE RUSH', AW / 2, 36); ctx.restore();
+  text('NEON THICKET · A CREEPY-CRAWLY ARCADE CLASSIC', AW / 2, 50, 4.2, '#9fb4ff', 'center', 3, 'normal');
+  // the cast
+  const pal = palFor(1), rows = [
+    ['THORN', 'YOUR GUN. ONE SHOT AT A TIME', null],
+    ['GLOOMWYRM', 'LINK 10 · HEAD 100 · SPLITS WHEN HIT', 1],
+    ['SPORE CAP', '4 SHOTS · 1 PT · LINKS HIT BECOME CAPS', 2],
+    ['SKITTER', '300 / 600 / 900 · CLOSER IS BETTER', 3],
+    ['DRIPPER', '200 · 2 HITS · PLANTS CAPS WHEN THIN', 4],
+    ['BLIGHT MOTH', '1000 · POISONS CAPS: WYRMS DIVE', 5]];
+  rows.forEach((r, i) => {
+    const y = 68 + i * 15;
+    if (i === 0) drawShip(20, y - 4, f, false);
+    else if (i === 1) { drawSeg(14, y - 4, true, 1, false, pal[2], f, 0); drawSeg(22, y - 4, false, 1, false, pal[1], f, 1); }
+    else if (i === 2) { ctx.drawImage(mushSprite(4, pal[0], -1), 14, y - 8, 16, 16); }
+    else if (i === 3) drawSkitter({ x: 10, y: y - 4, hx: 1 }, f, pal[3]);
+    else if (i === 4) drawDripper({ x: 20, y: y - 5, hits: 0, t: f }, f);
+    else drawMoth({ x: 10, y: y - 4, hx: 1 }, f);
+    text(r[0], 38, y - 2.2, 5.4, '#ffffff', 'left', 3);
+    text(r[1], 38, y + 3.4, 3.8, '#aab8ff', 'left', 0, 'normal');
+  });
+  text('MOUSE / TRACKBALL · ARROWS / WASD · PAD STICK', AW / 2, 166, 4.2, '#cdd6ff', 'center', 0, 'normal');
+  text('HOLD SPACE · J · CLICK TO RAPID-FIRE', AW / 2, 173, 4.2, '#cdd6ff', 'center', 0, 'normal');
+  text('EXTRA GUN EVERY 12,000 · CAPS RESTORED +5 EACH ON DEATH', AW / 2, 181, 3.8, '#8fa2ff', 'center', 0, 'normal');
+  text('P / ESC PAUSE   M MUTE   1 OR 2 PLAYERS TAKE TURNS', AW / 2, 188, 3.8, '#8fa2ff', 'center', 0, 'normal');
+  TBTN.forEach((b, i) => {
+    const x = b.x / K, y = b.y / K, ww = b.w / K, hh = b.h / K, col = i ? '#ffe23d' : '#38e8ff', on = ((f >> 5) & 1) === i;
+    ctx.fillStyle = on ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.03)'; ctx.fillRect(x, y, ww, hh);
+    ctx.strokeStyle = col; ctx.lineWidth = 0.6; ctx.shadowColor = col; ctx.shadowBlur = 8 * scale; ctx.strokeRect(x, y, ww, hh); ctx.shadowBlur = 0;
+    text(i ? '2 PLAYERS  [2]' : '1 PLAYER  [1 · ENTER]', x + ww / 2, y + hh / 2, 5.6, col, 'center', 4);
+  });
+  text('HI ' + pad6(G.hi), AW / 2, 224, 6, '#f2f6ff', 'center', 4);
+}
+function drawOver(f) {
+  ctx.fillStyle = 'rgba(2,3,12,0.55)'; ctx.fillRect(0, 70, AW, 110);
+  text('GAME OVER', AW / 2, 96, 17, '#ff4a6a', 'center', 14);
+  G.players.forEach((p, i) => text((G.np === 2 ? 'PLAYER ' + (i + 1) + '  ' : 'SCORE  ') + pad6(p.score) + '   WAVE ' + p.wave, AW / 2, 118 + i * 11, 6, i ? '#ffe23d' : '#38e8ff', 'center', 4));
+  if (G.newHi) text('NEW HIGH SCORE!', AW / 2, 146, 7, '#ffe23d', 'center', 8);
+  if (G.overT > 45 && (f >> 4) & 1) text('PRESS ENTER OR CLICK', AW / 2, 166, 5, '#ffffff', 'center', 3);
+}
+function render() {
+  const f = G.frame;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#02030a'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(scale * K, 0, 0, scale * K, offX, offY);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, AW, AH); ctx.clip();
+  const w = G.w;
+  if (w && w.shake > 0) ctx.translate(rr(-0.5, 0.5) * w.shake * 0.25, rr(-0.5, 0.5) * w.shake * 0.25);
+  if (G.mode === 'title') { drawTitle(f); drawHUD(null, f); }
+  else if (w) { drawWorld(w, f); drawFx(); drawHUD(w, f); if (G.mode === 'play') drawBanner(w, f); else drawOver(f); }
+  if (G.mode === 'title') drawFx();
+  if (G.paused) {
+    ctx.fillStyle = 'rgba(2,3,12,0.66)'; ctx.fillRect(0, 0, AW, AH);
+    text('PAUSED', AW / 2, AH / 2 - 10, 18, '#ffd34a', 'center', 14);
+    text('P · ESC · ENTER · SPACE · CLICK TO RESUME', AW / 2, AH / 2 + 8, 4.8, '#ffffff', 'center', 4);
+    text('M MUTES SOUND', AW / 2, AH / 2 + 17, 4, '#9fb4ff', 'center', 0, 'normal');
+  }
+  ctx.restore();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.strokeStyle = 'rgba(120,90,255,0.35)'; ctx.lineWidth = 2; ctx.strokeRect(offX, offY, VW * scale, VH * scale);
+  const cur = G.mode === 'play' && !G.paused ? 'none' : 'default';
+  if (cv.style.cursor !== cur) cv.style.cursor = cur;
+}
+
+// ---------- main loop ----------
+function step() {
+  pollPad();
+  if (G.paused) return;
+  G.frame++;
+  stepFx();
+  if (G.mode === 'title') { G.titleT++; stepDemo(); }
+  else if (G.mode === 'play') stepWave(G.w);
+  else if (G.mode === 'over') G.overT++;
+}
+let freeze = false;                        // test hook: halt the fixed-step clock
+let last = performance.now(), acc = 0, fN = 0, fT = last;
+function loop(now) {
+  let dt = now - last; last = now; if (dt > 250) dt = 250;
+  acc += dt; let n = 0;
+  if (freeze) acc = 0;
+  while (acc >= STEP_MS && n < 5) { step(); acc -= STEP_MS; n++; }
+  if (n >= 5) acc = 0;
+  render();
+  fN++; if (now - fT >= 1000) { G.fps = Math.round(fN * 1000 / (now - fT)); fN = 0; fT = now; }
+  requestAnimationFrame(loop);
+}
+resize(); cv.focus();
+window.CP = { setFreeze(v) { freeze = v; }, G, I, keys, Snd, step, render, newGame, makeWave, chainStep, killSeg, stepWave, stepPlay, stepBullet, bulletHit, spawnSpider, spawnFlea, spawnScorp, spawnReinforce,
+  addScore, setPaused, onKeyPress, startGame, toTitle, palFor, PAL, mi, rowToY, yToRow, segPos, zoneMushCount, fleaThreshold, chainLen, aliveSegs, playerDies, endTurn, initField, pollPad, blockedAt, moveAxis };
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
