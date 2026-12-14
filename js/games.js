@@ -83,5 +83,8 @@ window.ARCADE_GAMES = [
     touch:[['SLEIGH','ShiftLeft','big'],['BLIZZARD','KeyX'],['WAVE','KeyN']] },
   { id:'ElfStrike',     file:'games/ElfStrike.html',     name:'ELF STRIKE!',     tag:'NORTH POLE LANES', color:'#ff2d55', color2:'#38f0ff', panel:'joy1', art:'elfstrike',
     players:'1-4 PLAYERS / VS AI', how:'← → / A D MOVE SANTA · SPACE / ENTER AIM & BOWL · B / TAB BALL · P PAUSE',
-    touch:[['BOWL','Space','big'],['BALL','KeyB']] }
+    touch:[['BOWL','Space','big'],['BALL','KeyB']] },
+  { id:'Starlance',     file:'games/Starlance.html',     name:'STARLANCE',       tag:'ASSAULT ON THE IRON MOON', color:'#3ff8ff', color2:'#ff3d6a', panel:'joy', art:'starlance',
+    players:'1-2 PLAYERS', how:'ARROWS / WASD / MOUSE STEER · SPACE / CLICK FIRE · 1 OR 2 PLAYERS ALTERNATE',
+    touch:[['FIRE','Space','big']] }
 ];

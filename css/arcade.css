@@ -401,3 +401,16 @@ body.touchaim .abtns { display: none; }
   background-size: 100% 100%, 5.2cqw 6.4cqw, 6cqw 7cqw, 5.5cqw 6cqw, 4.5cqw 5.5cqw;
   background-position: 0 0, 0 0, 1cqw 2cqw, 2cqw 1cqw, 0 0;
 }
+
+.art-starlance::before, .art-starlance::after {
+  background-color: #00040c;
+  background-image:
+    linear-gradient(var(--c) .25cqw, transparent .25cqw),
+    linear-gradient(90deg, var(--c) .25cqw, transparent .25cqw),
+    radial-gradient(circle at 30% 30%, #bfe6ff 0 .3cqw, transparent .5cqw),
+    radial-gradient(circle at 72% 64%, var(--c2) 0 .45cqw, transparent .7cqw),
+    radial-gradient(circle at 60% 22%, #ffe14a 0 .35cqw, transparent .6cqw);
+  background-size: 5cqw 5cqw, 5cqw 5cqw, 6cqw 7cqw, 7cqw 6cqw, 5.5cqw 6.5cqw;
+  background-position: 0 0, 0 0, 0 0, 2cqw 1cqw, 1cqw 3cqw;
+  opacity: 1;
+}

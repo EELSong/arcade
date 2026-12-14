@@ -890,5 +890,46 @@
     label(c, t, 'PUSH START', '#38f0ff');
   };
 
+  /* ---------- STARLANCE ---------- */
+  A.Starlance = (c, t, s) => {
+    c.fillStyle = '#000208'; c.fillRect(0, 0, W, H);
+    if (!s.st) s.st = Array.from({ length: 40 }, () => ({ x: rnd(0, W), y: rnd(0, H), z: rnd(.2, 1) }));
+    for (const q of s.st) {
+      q.x += (q.x - 80) * 0.012 * q.z; q.y += (q.y - 52) * 0.012 * q.z;
+      if (q.x < 0 || q.x > W || q.y < 0 || q.y > H) { q.x = 80 + rnd(-30, 30); q.y = 52 + rnd(-22, 22); }
+      px(c, q.z > .7 ? '#bfe6ff' : '#5f7fa8', q.x, q.y, 1, 1);
+    }
+    // wireframe moon
+    const mx = 122, my = 30, mr = 20;
+    glow(c, '#7fd8ff', 5); c.strokeStyle = '#7fd8ff'; c.lineWidth = 1;
+    c.beginPath(); c.arc(mx, my, mr, 0, TAU); c.stroke();
+    for (const k of [-.6, -.2, .2, .6]) { c.beginPath(); c.ellipse(mx, my + k * mr, mr * Math.sqrt(1 - k * k), mr * .22, 0, 0, TAU); c.stroke(); }
+    for (const k of [-.5, 0, .5]) { c.beginPath(); c.ellipse(mx + k * mr, my, mr * .22, mr * Math.sqrt(1 - k * k), 0, 0, TAU); c.stroke(); }
+    noGlow(c);
+    px(c, '#ffffff', mx - 6, my - 4, 3, 3);
+    // approaching razorwing fighter
+    const u = (t * .45) % 1, sc = .3 + u * 1.6;
+    const fx = 52 + Math.sin(t * .9) * 14 + u * 10, fy = 40 + Math.cos(t * .7) * 8;
+    glow(c, '#59ff8a', 5); c.strokeStyle = '#59ff8a'; c.lineWidth = 1;
+    c.save(); c.translate(fx, fy); c.scale(sc, sc);
+    poly(c, [[0, -8], [4, 4], [14, 9], [8, -1], [3, 1], [0, 5], [-3, 1], [-8, -1], [-14, 9], [-4, 4]]); c.stroke();
+    c.restore(); noGlow(c);
+    // fireball toward viewer
+    const fu = (t * .8) % 1, fbx = fx + (80 - fx) * fu, fby = fy + (100 - fy) * fu;
+    glow(c, '#ff8a2a', 6); c.fillStyle = '#ffd34a'; c.beginPath(); c.arc(fbx, fby, 1 + fu * 3, 0, TAU); c.fill(); noGlow(c);
+    // cockpit frame + crosshair
+    glow(c, '#3ff8ff', 4); c.strokeStyle = '#3ff8ff'; c.lineWidth = 1;
+    c.beginPath(); c.moveTo(0, 92); c.lineTo(22, 80); c.moveTo(W, 92); c.lineTo(W - 22, 80); c.stroke();
+    const cx = 80 + Math.sin(t * 1.3) * 18, cy = 56 + Math.cos(t * 1.1) * 10;
+    c.beginPath(); c.moveTo(cx - 7, cy); c.lineTo(cx - 2, cy); c.moveTo(cx + 2, cy); c.lineTo(cx + 7, cy);
+    c.moveTo(cx, cy - 7); c.lineTo(cx, cy - 2); c.moveTo(cx, cy + 2); c.lineTo(cx, cy + 7); c.stroke();
+    if (Math.floor(t * 5) % 2) { px(c, '#ff4fd8', 30, 112, 2, 2); px(c, '#ff4fd8', W - 32, 112, 2, 2);
+      c.strokeStyle = '#ff4fd8'; c.beginPath(); c.moveTo(31, 112); c.lineTo(cx, cy); c.moveTo(W - 31, 112); c.lineTo(cx, cy); c.stroke(); }
+    // shields
+    for (let i = 0; i < 6; i++) px(c, i < 5 ? '#3ff8ff' : '#1a3a55', 62 + i * 6, 5, 4, 3);
+    noGlow(c);
+    label(c, t, 'PUSH START', '#3ff8ff');
+  };
+
   window.ARCADE_ATTRACT = { W, H, draw: A };
 })();
