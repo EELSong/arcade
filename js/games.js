@@ -86,5 +86,5 @@ window.ARCADE_GAMES = [
     touch:[['BOWL','Space','big'],['BALL','KeyB']] },
   { id:'Starlance',     file:'games/Starlance.html',     name:'STARLANCE',       tag:'ASSAULT ON THE IRON MOON', color:'#3ff8ff', color2:'#ff3d6a', panel:'joy', art:'starlance',
     players:'1-2 PLAYERS', how:'ARROWS / WASD / MOUSE STEER · SPACE / CLICK FIRE · 1 OR 2 PLAYERS ALTERNATE',
-    touch:[['FIRE','Space','big']] }
+    touch:[] }
 ];
