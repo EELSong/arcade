@@ -200,7 +200,7 @@ const Input = {
   keys: Object.create(null), ev: [], mouseFire: false, touchFire: -1, padFire: false, padAxes: { x: 0, y: 0 },
   padPrev: [], padDir: [], lastDev: 'mouse', hasTouch: false, aimTouch: null, padsSeen: 0,
   push(t, x, y) { this.ev.push({ t, x, y }); },
-  clear() { for (const k in this.keys) delete this.keys[k]; this.mouseFire = false; this.touchFire = -1; this.aimTouch = null; this.padFire = false; },
+  clear() { for (const k in this.keys) delete this.keys[k]; this.mouseFire = false; this.touchFire = -1; touchFires.clear(); this.aimTouch = null; this.padFire = false; },
   get fireHeld() { return !!this.keys.Space || this.mouseFire || this.touchFire !== -1 || this.padFire; },
 };
 function toLogical(clientX, clientY) {
@@ -236,43 +236,81 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { Input.clear(); if (G.state === 'play' || G.state === 'turn') G.paused = true; Snd.suspend(); }
   else if (!G.paused) Snd.resume();
 });
-const FIRE_BTN = { x: VW - 104, y: VH - 112, r: 68 }, PAUSE_BTN = { x: VW - 44, y: 104, r: 26 };
+const PAUSE_BTN = { x: VW - 44, y: 104, r: 26 };
 const inBtn = (p, b) => Math.hypot(p.x - b.x, p.y - b.y) < b.r + 18;
+// Inside the arcade hall the game runs in an iframe and the hall draws its own big overlay FIRE button,
+// so the game's own FIRE button is hidden there. Standalone (Desktop, iCloud, a shared copy) it is shown.
+const IN_ARCADE = (() => { try { return window.self !== window.top; } catch (e) { return true; } })();
+// Standalone FIRE button, in CSS pixels: big (about the arcade overlay's 108 px), placed for the right thumb.
+// Landscape: centred in the right letterbox bar when it fits, otherwise tucked into the lower-right corner.
+// Portrait: centred in the bottom letterbox bar, toward the right.
+function fireBtn() {
+  const r = cv.getBoundingClientRect(), W = r.width, H = r.height, R = 54;
+  const s = Math.min(W / VW, H / VH), barX = (W - VW * s) / 2, barY = (H - VH * s) / 2;
+  let x, y;
+  if (W >= H) { x = barX >= 2 * R + 16 ? W - barX / 2 : W - R - 18; y = H - R - 30; }
+  else { x = W - R - 30; y = barY >= 2 * R + 16 ? H - barY / 2 : H - R - 18; }
+  return { x: x + r.left, y: y + r.top, r: R, css: true };
+}
+const inFire = (e, b) => Math.hypot(e.clientX - b.x, e.clientY - b.y) < b.r + 16;   // generous hit area
+const touchFires = new Set();   // touch identifiers currently holding the FIRE button
 cv.addEventListener('contextmenu', e => e.preventDefault());
 document.addEventListener('gesturestart', e => e.preventDefault());
+// Mouse / pen keep using pointer events.
 cv.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'touch') return;
   Snd.init(); e.preventDefault(); try { cv.focus(); } catch (err) { }
   const p = toLogical(e.clientX, e.clientY);
-  if (e.pointerType === 'mouse') {
-    if (e.button !== 0) return;
-    Input.lastDev = 'mouse'; if (!G.paused) setAimFromScreen(p);
-    Input.push('click', p.x, p.y);
-    if (!G.paused) Input.mouseFire = true;
-    return;
-  }
-  Input.hasTouch = true; try { cv.setPointerCapture(e.pointerId); } catch (err) { }
-  const playing = G.state === 'play' && !G.paused;
-  if (playing && inBtn(p, FIRE_BTN)) { Input.touchFire = e.pointerId; Input.push('tfire', p.x, p.y); return; }
-  if ((G.state === 'play' || G.state === 'turn') && inBtn(p, PAUSE_BTN)) { Input.push('pause'); return; }
-  if (!Input.aimTouch) Input.aimTouch = { id: e.pointerId, x: p.x, y: p.y, sx: p.x, sy: p.y, t0: performance.now(), moved: false };
-  else Input.push('tap', p.x, p.y);
+  if (e.button !== 0) return;
+  Input.lastDev = 'mouse'; if (!G.paused) setAimFromScreen(p);
+  Input.push('click', p.x, p.y);
+  if (!G.paused) Input.mouseFire = true;
 });
 cv.addEventListener('pointermove', e => {
+  if (e.pointerType === 'touch') return;
   const p = toLogical(e.clientX, e.clientY);
-  if (e.pointerType === 'mouse') { if (!G.paused) { Input.lastDev = 'mouse'; Input.mouseMoved = true; setAimFromScreen(p); } return; }
-  const a = Input.aimTouch; if (!a || a.id !== e.pointerId) return;
-  e.preventDefault();
-  const dx = p.x - a.x, dy = p.y - a.y; a.x = p.x; a.y = p.y;
-  if (Math.hypot(p.x - a.sx, p.y - a.sy) > 12) a.moved = true;
-  if (!G.paused) { Input.lastDev = 'touch'; G.aim.x = clamp(G.aim.x + dx / 230, -1, 1); G.aim.y = clamp(G.aim.y - dy / 200, -1, 1); }
+  if (!G.paused) { Input.lastDev = 'mouse'; Input.mouseMoved = true; setAimFromScreen(p); }
 });
-function ptrUp(e) {
-  if (e.pointerType === 'mouse') { Input.mouseFire = false; return; }
-  if (Input.touchFire === e.pointerId) Input.touchFire = -1;
-  const a = Input.aimTouch;
-  if (a && a.id === e.pointerId) { if (!a.moved && performance.now() - a.t0 < 320 && e.type === 'pointerup') Input.push('tap', a.sx, a.sy); Input.aimTouch = null; }
+function mouseUp(e) { if (e.pointerType !== 'touch') Input.mouseFire = false; }
+cv.addEventListener('pointerup', mouseUp); cv.addEventListener('pointercancel', mouseUp);
+// Touch uses real touch events: every finger is tracked by its identifier, so one finger can aim
+// while another holds FIRE. FIRE acts on touchstart and keeps autofiring while held.
+function syncTouchFire() { Input.touchFire = touchFires.size ? 1 : -1; }
+cv.addEventListener('touchstart', e => {
+  Snd.init(); if (e.cancelable) e.preventDefault(); try { cv.focus(); } catch (err) { }
+  Input.hasTouch = true;
+  const fb = IN_ARCADE ? null : fireBtn();
+  for (const t of e.changedTouches) {
+    const p = toLogical(t.clientX, t.clientY);
+    const playing = G.state === 'play' && !G.paused;
+    if (fb && playing && inFire(t, fb)) { touchFires.add(t.identifier); syncTouchFire(); Input.push('tfire', p.x, p.y); continue; }
+    if ((G.state === 'play' || G.state === 'turn') && inBtn(p, PAUSE_BTN)) { Input.push('pause'); continue; }
+    if (!Input.aimTouch) Input.aimTouch = { id: t.identifier, x: p.x, y: p.y, sx: p.x, sy: p.y, t0: performance.now(), moved: false };
+    else Input.push('tap', p.x, p.y);
+  }
+}, { passive: false });
+cv.addEventListener('touchmove', e => {
+  if (e.cancelable) e.preventDefault();
+  const a = Input.aimTouch; if (!a) return;
+  for (const t of e.changedTouches) {
+    if (t.identifier !== a.id) continue;
+    const p = toLogical(t.clientX, t.clientY);
+    const dx = p.x - a.x, dy = p.y - a.y; a.x = p.x; a.y = p.y;
+    if (Math.hypot(p.x - a.sx, p.y - a.sy) > 12) a.moved = true;
+    if (!G.paused) { Input.lastDev = 'touch'; G.aim.x = clamp(G.aim.x + dx / 230, -1, 1); G.aim.y = clamp(G.aim.y - dy / 200, -1, 1); }
+  }
+}, { passive: false });
+function touchUp(e) {
+  if (e.cancelable) e.preventDefault();
+  for (const t of e.changedTouches) {
+    touchFires.delete(t.identifier);
+    const a = Input.aimTouch;
+    if (a && a.id === t.identifier) { if (!a.moved && performance.now() - a.t0 < 320 && e.type === 'touchend') Input.push('tap', a.sx, a.sy); Input.aimTouch = null; }
+  }
+  if (e.type === 'touchcancel' && e.touches.length === 0) touchFires.clear();
+  syncTouchFire();
 }
-cv.addEventListener('pointerup', ptrUp); cv.addEventListener('pointercancel', ptrUp);
+cv.addEventListener('touchend', touchUp, { passive: false }); cv.addEventListener('touchcancel', touchUp, { passive: false });
 // Gamepads and arcade sticks. Every pad steers whoever is up; pads never add or switch players.
 function pollPads() {
   let pads = []; try { pads = navigator.getGamepads ? navigator.getGamepads() : []; } catch (e) { pads = []; }
@@ -603,7 +641,7 @@ function toTitle(page) { G.state = 'title'; G.stateT = 0; G.titlePage = page || 
 function togglePause(force) {
   if (!(G.state === 'play' || G.state === 'turn')) return;
   G.paused = force == null ? !G.paused : force;
-  if (G.paused) { Snd.suspend(); } else { Input.mouseFire = false; Input.touchFire = -1; Snd.resume(); }
+  if (G.paused) { Snd.suspend(); } else { Input.mouseFire = false; Input.touchFire = -1; touchFires.clear(); Snd.resume(); }
 }
 function toggleMute() { Snd.setMuted(!Snd.muted); saveOpts(); }
 
@@ -1138,9 +1176,22 @@ function drawMsgsAndPops(dt) {
 }
 function drawTouchControls() {
   if (!Input.hasTouch || G.state !== 'play') return;
-  ctx.save(); ctx.lineWidth = 3; ctx.strokeStyle = COL.laser; ctx.shadowColor = COL.laser; ctx.shadowBlur = 14;
-  ctx.globalAlpha = Input.touchFire !== -1 ? 0.9 : 0.5; ctx.beginPath(); ctx.arc(FIRE_BTN.x, FIRE_BTN.y, FIRE_BTN.r, 0, TAU); ctx.stroke();
-  ctx.restore(); neon('FIRE', FIRE_BTN.x, FIRE_BTN.y, 22, COL.laser, 'center', 10);
+  if (!IN_ARCADE) {
+    // big FIRE button in CSS-pixel space (device pixels = CSS * DPR), drawn over the letterbox bars
+    const b = fireBtn(), r = cv.getBoundingClientRect(), held = Input.touchFire !== -1;
+    const x = (b.x - r.left) * DPR, y = (b.y - r.top) * DPR, R = b.r * DPR;
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const g = ctx.createRadialGradient(x - R * 0.3, y - R * 0.4, R * 0.1, x, y, R);
+    g.addColorStop(0, 'rgba(255,255,255,.55)'); g.addColorStop(0.45, 'rgba(255,63,180,.45)'); g.addColorStop(1, 'rgba(255,63,180,.2)');
+    ctx.globalAlpha = held ? 0.95 : 0.6; ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, R, 0, TAU); ctx.fill();
+    ctx.lineWidth = 2 * DPR; ctx.strokeStyle = 'rgba(255,255,255,.6)'; ctx.stroke();
+    ctx.restore();
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);   // device pixels for the label
+    ctx.font = '800 ' + Math.round(15 * DPR) + 'px ' + FONT; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fff'; ctx.globalAlpha = held ? 1 : 0.85; ctx.fillText('FIRE', x, y);
+    ctx.restore();
+    ctx.setTransform(scale, 0, 0, scale, offX, offY);
+  }
   ctx.save(); ctx.globalAlpha = 0.6; ctx.strokeStyle = COL.hud; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(PAUSE_BTN.x, PAUSE_BTN.y, PAUSE_BTN.r, 0, TAU); ctx.stroke();
   ctx.fillStyle = COL.hud; ctx.fillRect(PAUSE_BTN.x - 8, PAUSE_BTN.y - 10, 5, 20); ctx.fillRect(PAUSE_BTN.x + 3, PAUSE_BTN.y - 10, 5, 20); ctx.restore();
 }
