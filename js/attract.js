@@ -931,5 +931,182 @@
     label(c, t, 'PUSH START', '#3ff8ff');
   };
 
+  /* ---------- pinball helpers ---------- */
+  function pinField(c, top, bot, edge) {          // tapered playfield outline
+    c.beginPath(); c.moveTo(34, 4); c.lineTo(126, 4); c.lineTo(130, 70); c.lineTo(112, 100); c.lineTo(48, 100); c.lineTo(30, 70); c.closePath();
+    c.fillStyle = top; c.fill(); c.strokeStyle = edge; c.lineWidth = 1.5; c.stroke();
+  }
+  function flippers(c, t, col, lOn, rOn) {
+    glow(c, col, 4); c.strokeStyle = col; c.lineWidth = 3; c.lineCap = 'round';
+    const la = lOn ? -0.45 : 0.5, ra = rOn ? Math.PI + 0.45 : Math.PI - 0.5;
+    c.beginPath(); c.moveTo(54, 94); c.lineTo(54 + Math.cos(la) * 16, 94 + Math.sin(la) * 16); c.stroke();
+    c.beginPath(); c.moveTo(106, 94); c.lineTo(106 + Math.cos(ra) * 16, 94 + Math.sin(ra) * 16); c.stroke();
+    noGlow(c);
+  }
+
+  /* ---------- KRAKEN DEEP ---------- */
+  A.KrakenDeep = (c, t, s) => {
+    const bg = c.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#031a2e'); bg.addColorStop(1, '#010610');
+    c.fillStyle = bg; c.fillRect(0, 0, W, H);
+    if (!s.bub) s.bub = Array.from({ length: 16 }, () => ({ x: rnd(0, W), y: rnd(0, H), r: rnd(.6, 1.6), v: rnd(.15, .45) }));
+    for (const b of s.bub) { b.y -= b.v; if (b.y < 0) { b.y = H; b.x = rnd(0, W); } c.strokeStyle = 'rgba(120,255,240,.35)'; c.beginPath(); c.arc(b.x, b.y, b.r, 0, TAU); c.stroke(); }
+    pinField(c, '#05243a', '#0a4a5e', '#2ef2e0');
+    // kraken at the top of the table
+    const kx = 80, ky = 22 + Math.sin(t * 1.5) * 1.5;
+    glow(c, '#d86bff', 6); c.fillStyle = '#a23fd6';
+    c.beginPath(); c.ellipse(kx, ky, 11, 9, 0, 0, TAU); c.fill();
+    c.strokeStyle = '#d86bff'; c.lineWidth = 1.5;
+    for (let i = 0; i < 6; i++) { const x0 = kx - 10 + i * 4; c.beginPath(); c.moveTo(x0, ky + 6); c.quadraticCurveTo(x0 + Math.sin(t * 3 + i) * 4, ky + 12, x0 + Math.cos(t * 2 + i) * 5, ky + 16); c.stroke(); }
+    px(c, '#7fffe8', kx - 5, ky - 2, 3, 3); px(c, '#7fffe8', kx + 2, ky - 2, 3, 3);
+    noGlow(c);
+    // bumpers
+    const bump = [[58, 48], [102, 48], [80, 60]];
+    const cyc = t % 4.8;
+    bump.forEach((b, i) => {
+      const lit = Math.abs(cyc - (1.2 + i * .55)) < .18;
+      glow(c, lit ? '#fff' : '#2ef2e0', lit ? 10 : 4); c.strokeStyle = lit ? '#ffffff' : '#2ef2e0'; c.lineWidth = 2;
+      c.beginPath(); c.arc(b[0], b[1], 5, 0, TAU); c.stroke(); c.fillStyle = lit ? '#bffff6' : '#0b3a4a'; c.fill(); noGlow(c);
+    });
+    // ball path: plunge up the right lane, bounce bumpers, fall to flippers, flip back up
+    let bx, by, lOn = false, rOn = false;
+    if (cyc < 0.9) { const u = cyc / .9; bx = 122; by = 96 - u * 84; }
+    else if (cyc < 1.2) { const u = (cyc - .9) / .3; bx = 122 - u * 20; by = 12 + u * 30; }
+    else if (cyc < 1.75) { const u = (cyc - 1.2) / .55; bx = 102 - u * 44; by = 42 + Math.sin(u * Math.PI) * -6 + u * 6; }
+    else if (cyc < 2.3) { const u = (cyc - 1.75) / .55; bx = 58 + u * 22; by = 48 + u * 12; }
+    else if (cyc < 3.3) { const u = (cyc - 2.3) / 1; bx = 80 - u * 18; by = 60 + u * 32; }
+    else if (cyc < 3.5) { bx = 62; by = 92; lOn = true; }
+    else { const u = Math.min(1, (cyc - 3.5) / 1.1); bx = 62 + u * 30; by = 92 - Math.sin(u * Math.PI) * 50; lOn = u < .15; }
+    flippers(c, t, '#ff7ad9', lOn, rOn);
+    glow(c, '#eaffff', 7); c.fillStyle = '#f4ffff'; c.beginPath(); c.arc(bx, by, 2.6, 0, TAU); c.fill(); noGlow(c);
+    // plunger
+    px(c, '#2ef2e0', 120, 98, 5, 2);
+    label(c, t, 'PUSH START', '#2ef2e0');
+  };
+
+  /* ---------- ERIC LEONARD ORCHESTRA ---------- */
+  A.EricLeonardOrchestra = (c, t, s) => {
+    c.fillStyle = '#0b0726'; c.fillRect(0, 0, W, H);
+    // logo brush stripes
+    c.save(); c.globalAlpha = .55;
+    c.fillStyle = '#1f8fd1'; c.beginPath(); c.moveTo(96, 0); c.lineTo(130, 0); c.lineTo(40, H); c.lineTo(6, H); c.closePath(); c.fill();
+    c.fillStyle = '#f2efe2'; c.beginPath(); c.moveTo(132, 0); c.lineTo(146, 0); c.lineTo(56, H); c.lineTo(42, H); c.closePath(); c.fill();
+    c.fillStyle = '#8e3fc4'; c.beginPath(); c.moveTo(148, 0); c.lineTo(W, 0); c.lineTo(W, 40); c.lineTo(70, H); c.lineTo(58, H); c.closePath(); c.fill();
+    c.restore();
+    if (!s.stars) s.stars = Array.from({ length: 22 }, () => ({ x: rnd(0, W), y: rnd(0, H), p: rnd(0, TAU) }));
+    for (const q of s.stars) { const a = .4 + .6 * Math.abs(Math.sin(t * 2 + q.p)); c.globalAlpha = a; px(c, '#fff', q.x, q.y, 1, 1); } c.globalAlpha = 1;
+    pinField(c, 'rgba(14,10,50,.92)', 'rgba(30,18,70,.92)', '#3aa0ff');
+    // saucer badge
+    const sx = 80, sy = 26;
+    glow(c, '#ffd23f', 5); c.strokeStyle = '#f2efe2'; c.lineWidth = 1.5; c.beginPath(); c.arc(sx, sy, 15, 0, TAU); c.stroke();
+    c.fillStyle = '#ffd23f'; c.beginPath(); c.arc(sx, sy - 1, 8, Math.PI, TAU); c.fill();
+    c.fillStyle = '#c9d6ea'; c.beginPath(); c.ellipse(sx, sy + 1, 14, 3.2, 0, 0, TAU); c.fill();
+    c.fillStyle = '#2b4f8a'; c.beginPath(); c.ellipse(sx, sy + 2.5, 9, 2.2, 0, 0, TAU); c.fill();
+    c.fillStyle = '#1a2f66'; c.beginPath(); c.arc(sx, sy - 3, 4, Math.PI, TAU); c.fill();
+    noGlow(c);
+    // musical notes drifting up
+    for (let i = 0; i < 3; i++) {
+      const u = ((t * .35) + i / 3) % 1, nx = 44 + i * 36 + Math.sin(u * 6 + i) * 4, ny = 92 - u * 50;
+      c.globalAlpha = 1 - u * .6; glow(c, '#ffd23f', 4); c.fillStyle = '#ffd23f';
+      c.beginPath(); c.ellipse(nx, ny, 2, 1.5, -.3, 0, TAU); c.fill(); px(c, '#ffd23f', nx + 1.5, ny - 7, 1, 7); noGlow(c);
+    }
+    c.globalAlpha = 1;
+    // targets
+    for (let i = 0; i < 4; i++) { const lit = Math.floor(t * 3) % 4 === i; px(c, lit ? '#ffd23f' : '#6b5aa8', 56 + i * 13, 50, 8, 3); }
+    const cyc = t % 4.6;
+    let bx, by, lOn = false, rOn = false;
+    if (cyc < 0.9) { const u = cyc / .9; bx = 122; by = 96 - u * 84; }
+    else if (cyc < 1.4) { const u = (cyc - .9) / .5; bx = 122 - u * 36; by = 12 + u * 34; }
+    else if (cyc < 2.2) { const u = (cyc - 1.4) / .8; bx = 86 - u * 24; by = 46 + u * 44; }
+    else if (cyc < 2.45) { bx = 62; by = 90; lOn = true; }
+    else if (cyc < 3.4) { const u = (cyc - 2.45) / .95; bx = 62 + u * 40; by = 90 - Math.sin(u * Math.PI) * 40; lOn = u < .15; }
+    else if (cyc < 3.65) { bx = 102; by = 90; rOn = true; }
+    else { const u = Math.min(1, (cyc - 3.65) / .95); bx = 102 - u * 30; by = 90 - Math.sin(u * Math.PI) * 46; rOn = u < .15; }
+    flippers(c, t, '#ffd23f', lOn, rOn);
+    glow(c, '#fff', 7); c.fillStyle = '#ffffff'; c.beginPath(); c.arc(bx, by, 2.6, 0, TAU); c.fill(); noGlow(c);
+    px(c, '#3aa0ff', 120, 98, 5, 2);
+    label(c, t, 'PUSH START', '#ffd23f');
+  };
+
+  /* ---------- HAUNTED DRIVE-IN ---------- */
+  A.HauntedDriveIn = (c, t, s) => {
+    const sky = c.createLinearGradient(0, 0, 0, H); sky.addColorStop(0, '#120a26'); sky.addColorStop(1, '#05030a');
+    c.fillStyle = sky; c.fillRect(0, 0, W, H);
+    if (!s.st) s.st = Array.from({ length: 18 }, () => ({ x: rnd(0, W), y: rnd(0, 50), p: rnd(0, TAU) }));
+    for (const q of s.st) { c.globalAlpha = .4 + .6 * Math.abs(Math.sin(t * 1.7 + q.p)); px(c, '#fff', q.x, q.y, 1, 1); } c.globalAlpha = 1;
+    pinField(c, '#160f2a', '#22143a', '#ff3b3b');
+    // marquee bulbs around the top of the table
+    for (let i = 0; i < 12; i++) { const on = (Math.floor(t * 6) + i) % 3 === 0; px(c, on ? '#ffe9a8' : '#5a4a30', 38 + i * 7.6, 7, 2, 2); }
+    // drive-in screen with a flying saucer and beam
+    px(c, '#d8d2c0', 50, 14, 60, 26); px(c, '#0d1a2a', 52, 16, 56, 22);
+    const ux = 80 + Math.sin(t * .8) * 12, uy = 24 + Math.sin(t * 2.1) * 1.5;
+    c.fillStyle = 'rgba(125,255,106,.25)'; c.beginPath(); c.moveTo(ux - 3, uy + 2); c.lineTo(ux + 3, uy + 2); c.lineTo(ux + 9, 38); c.lineTo(ux - 9, 38); c.closePath(); c.fill();
+    glow(c, '#7dff6a', 5); c.fillStyle = '#9aa7b8'; c.beginPath(); c.ellipse(ux, uy + 1, 9, 2.6, 0, 0, TAU); c.fill();
+    c.fillStyle = '#7dff6a'; c.beginPath(); c.arc(ux, uy - 1, 3.5, Math.PI, TAU); c.fill(); noGlow(c);
+    // swamp creature on the left, giant robot on the right
+    const bob = Math.sin(t * 2) * 1;
+    px(c, '#3f9a3a', 40, 48 + bob, 9, 12); px(c, '#5fc454', 42, 44 + bob, 6, 5); px(c, '#ff3b3b', 43, 46 + bob, 1, 1); px(c, '#ff3b3b', 46, 46 + bob, 1, 1);
+    px(c, '#8a8f9c', 112, 46 - bob, 10, 14); px(c, '#aab0bd', 114, 41 - bob, 6, 5); px(c, '#ff3b3b', 115, 43 - bob, 1, 1); px(c, '#ff3b3b', 118, 43 - bob, 1, 1);
+    px(c, '#6d7280', 108, 49 - bob, 4, 2); px(c, '#6d7280', 122, 49 - bob, 4, 2);
+    // popcorn bucket
+    px(c, '#ff3b3b', 74, 66, 12, 12); for (let i = 0; i < 3; i++) px(c, '#fff', 77 + i * 3, 66, 1, 12);
+    for (let i = 0; i < 4; i++) { c.fillStyle = '#fff3c4'; c.beginPath(); c.arc(76 + i * 3, 65, 2, 0, TAU); c.fill(); }
+    const cyc = t % 4.8;
+    let bx, by, lOn = false, rOn = false;
+    if (cyc < 0.9) { const u = cyc / .9; bx = 122; by = 96 - u * 84; }
+    else if (cyc < 1.4) { const u = (cyc - .9) / .5; bx = 122 - u * 40; by = 12 + u * 30; }
+    else if (cyc < 2.0) { const u = (cyc - 1.4) / .6; bx = 82 - u * 30; by = 42 + u * 8; }
+    else if (cyc < 3.0) { const u = (cyc - 2.0) / 1; bx = 52 + u * 10; by = 50 + u * 42; }
+    else if (cyc < 3.25) { bx = 62; by = 92; lOn = true; }
+    else if (cyc < 4.1) { const u = (cyc - 3.25) / .85; bx = 62 + u * 40; by = 92 - Math.sin(u * Math.PI) * 34; lOn = u < .15; }
+    else if (cyc < 4.3) { bx = 102; by = 90; rOn = true; }
+    else { const u = Math.min(1, (cyc - 4.3) / .5); bx = 102 - u * 10; by = 90 - Math.sin(u * Math.PI) * 30; rOn = u < .2; }
+    flippers(c, t, '#ffe9a8', lOn, rOn);
+    glow(c, '#fff', 7); c.fillStyle = '#f8f8ff'; c.beginPath(); c.arc(bx, by, 2.6, 0, TAU); c.fill(); noGlow(c);
+    px(c, '#7dff6a', 120, 98, 5, 2);
+    label(c, t, 'PUSH START', '#ff5a5a');
+  };
+
+  /* ---------- PEDALBOARD INFERNO ---------- */
+  A.PedalboardInferno = (c, t, s) => {
+    const bg = c.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#1a0704'); bg.addColorStop(1, '#070202');
+    c.fillStyle = bg; c.fillRect(0, 0, W, H);
+    pinField(c, '#1e0b06', '#2a1008', '#ff6a1a');
+    // flames licking up the sides
+    for (let i = 0; i < 9; i++) {
+      const x = 36 + i * 11, hgt = 8 + Math.abs(Math.sin(t * 5 + i * 1.3)) * 10;
+      c.fillStyle = i % 2 ? 'rgba(255,106,26,.55)' : 'rgba(255,225,74,.5)';
+      c.beginPath(); c.moveTo(x - 4, 99); c.quadraticCurveTo(x - 2, 99 - hgt * .6, x + Math.sin(t * 7 + i) * 2, 99 - hgt); c.quadraticCurveTo(x + 3, 99 - hgt * .5, x + 4, 99); c.closePath(); c.fill();
+    }
+    // EEL amp head at the top
+    px(c, '#1b1b1f', 58, 10, 44, 16); c.strokeStyle = '#c9a24a'; c.lineWidth = 1; c.strokeRect(58.5, 10.5, 43, 15);
+    for (let i = 0; i < 5; i++) { px(c, '#0c0c0e', 62 + i * 8, 20, 4, 4); px(c, '#ffe14a', 63 + i * 8, 21, 2, 1); }
+    glow(c, '#ff6a1a', 5); c.font = 'bold 7px "Courier New", monospace'; c.textAlign = 'center'; c.fillStyle = '#ffb347'; c.fillText('EEL', 80, 18); noGlow(c);
+    // stompbox bumpers
+    const boxes = [[56, 40, '#ff3b3b'], [104, 40, '#3bd1ff'], [80, 56, '#7dff4a']];
+    const cyc = t % 4.8;
+    boxes.forEach((b, i) => {
+      const lit = Math.abs(cyc - (1.3 + i * .5)) < .18;
+      glow(c, b[2], lit ? 10 : 3); c.fillStyle = lit ? '#fff' : b[2]; c.fillRect(b[0] - 5, b[1] - 4, 10, 8);
+      px(c, '#111', b[0] - 1, b[1] - 1, 2, 2); noGlow(c);
+    });
+    // guitar neck down the middle-left
+    c.strokeStyle = '#8a5a2b'; c.lineWidth = 3; c.beginPath(); c.moveTo(44, 30); c.lineTo(50, 84); c.stroke();
+    c.strokeStyle = '#e8dcc0'; c.lineWidth = .5; for (let k = 0; k < 5; k++) { c.beginPath(); c.moveTo(45 + k * 1.2, 32 + k * 10); c.lineTo(46 + k * 1.2, 42 + k * 10); c.stroke(); }
+    // EELPEDALS plate
+    px(c, '#2a2a30', 62, 72, 36, 7); c.font = 'bold 5px "Courier New", monospace'; c.fillStyle = '#ffe14a'; c.textAlign = 'center'; c.fillText('EELPEDALS', 80, 77.5);
+    let bx, by, lOn = false, rOn = false;
+    if (cyc < 0.9) { const u = cyc / .9; bx = 122; by = 96 - u * 84; }
+    else if (cyc < 1.3) { const u = (cyc - .9) / .4; bx = 122 - u * 18; by = 12 + u * 28; }
+    else if (cyc < 1.8) { const u = (cyc - 1.3) / .5; bx = 104 - u * 48; by = 40 + Math.sin(u * Math.PI) * -5; }
+    else if (cyc < 2.3) { const u = (cyc - 1.8) / .5; bx = 56 + u * 24; by = 40 + u * 16; }
+    else if (cyc < 3.3) { const u = (cyc - 2.3) / 1; bx = 80 - u * 18; by = 56 + u * 36; }
+    else if (cyc < 3.5) { bx = 62; by = 92; lOn = true; }
+    else { const u = Math.min(1, (cyc - 3.5) / 1.1); bx = 62 + u * 34; by = 92 - Math.sin(u * Math.PI) * 52; lOn = u < .15; }
+    flippers(c, t, '#ffe14a', lOn, rOn);
+    glow(c, '#fff', 7); c.fillStyle = '#fff6e0'; c.beginPath(); c.arc(bx, by, 2.6, 0, TAU); c.fill(); noGlow(c);
+    px(c, '#ff6a1a', 120, 98, 5, 2);
+    label(c, t, 'PUSH START', '#ff8a3a');
+  };
+
   window.ARCADE_ATTRACT = { W, H, draw: A };
 })();

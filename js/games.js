@@ -86,5 +86,17 @@ window.ARCADE_GAMES = [
     touch:[['BOWL','Space','big'],['BALL','KeyB']] },
   { id:'Starlance',     file:'games/Starlance.html',     name:'STARLANCE',       tag:'ASSAULT ON THE IRON MOON', color:'#3ff8ff', color2:'#ff3d6a', panel:'joy', art:'starlance',
     players:'1-2 PLAYERS', how:'ARROWS / WASD / MOUSE STEER · SPACE / CLICK FIRE · 1 OR 2 PLAYERS ALTERNATE',
-    touch:[['FIRE','Space','big']] }
+    touch:[['FIRE','Space','big']] },
+  { id:'KrakenDeep',    file:'games/KrakenDeep.html',    name:'KRAKEN DEEP',     tag:'A BIOLUMINESCENT PINBALL DIVE', color:'#2ef2e0', color2:'#d86bff', panel:'joy', art:'kraken',
+    players:'1-4 PLAYERS', how:'FLIPPERS: LEFT SHIFT / Z / ←  ·  RIGHT SHIFT / / / → · SPACE / ↓ HOLD & RELEASE PLUNGER · X C ↑ NUDGE · 1-4 PLAYERS ALTERNATE',
+    touch:[], touchPad:false },
+  { id:'EricLeonardOrchestra', file:'games/EricLeonardOrchestra.html', name:'ERIC LEONARD ORCHESTRA', tag:'STARLIGHT SYMPHONY PINBALL', color:'#ffd23f', color2:'#a855f7', panel:'joy', art:'elo',
+    players:'1-4 PLAYERS', how:'FLIPPERS: LEFT SHIFT / Z / ←  ·  RIGHT SHIFT / / / → · SPACE / ↓ HOLD & RELEASE PLUNGER · X C ↑ NUDGE · 1-4 PLAYERS ALTERNATE',
+    touch:[], touchPad:false },
+  { id:'HauntedDriveIn', file:'games/HauntedDriveIn.html', name:'HAUNTED DRIVE-IN', tag:'B-MOVIE PINBALL', color:'#ff3b3b', color2:'#7dff6a', panel:'joy', art:'drivein',
+    players:'1-4 PLAYERS', how:'FLIPPERS: LEFT SHIFT / Z / ←  ·  RIGHT SHIFT / / / → · SPACE / ↓ HOLD & RELEASE PLUNGER · X C ↑ NUDGE · 1-4 PLAYERS ALTERNATE',
+    touch:[], touchPad:false },
+  { id:'PedalboardInferno', file:'games/PedalboardInferno.html', name:'PEDALBOARD INFERNO', tag:'AN EELPEDALS PINBALL TABLE', color:'#ff6a1a', color2:'#ffe14a', panel:'joy', art:'pedal',
+    players:'1-4 PLAYERS', how:'FLIPPERS: LEFT SHIFT / Z / ←  ·  RIGHT SHIFT / / / → · SPACE / ↓ HOLD & RELEASE PLUNGER · X C ↑ NUDGE · 1-4 PLAYERS ALTERNATE',
+    touch:[], touchPad:false }
 ];

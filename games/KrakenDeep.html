@@ -1,0 +1,1793 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#02020c">
+<title>KRAKEN DEEP — A Bioluminescent Pinball Dive</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;overscroll-behavior:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;outline:none;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+"use strict";
+// ============================================================
+//  KRAKEN DEEP: an original neon pinball table for Eric's arcade.
+//  A submarine dive through the Shallows, the Reef, the Twilight
+//  Zone and the Abyss Trench, a kraken that grabs the ball, a
+//  dive-lock multiball and the Leviathan wizard mode.
+//  Rules follow 1990s-2000s Williams/Stern design conventions:
+//  modes started at a scoop, lock-based multiball with jackpots and
+//  a super jackpot, combos, ball save, kickback, extra ball, bonus X
+//  and a wizard mode for playing every mode and beating the boss.
+//  All art, sound and music are generated in code (Web Audio): no
+//  samples, ROMs, fonts or network requests.
+// ============================================================
+const W = 600, H = 1100, BR = 10, PHZ = 600, DT = 1 / PHZ, GRAV = 1350;
+const TAU = Math.PI * 2, D2R = Math.PI / 180;
+const FONT = '"Avenir Next","Futura","Trebuchet MS","Helvetica Neue",Arial,sans-serif';
+const HI_KEY = 'krakendeep-hiscores-v1', MUTE_KEY = 'krakendeep-mute-v1';
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const rnd = (a, b) => a + Math.random() * (b - a);
+const fmt = n => String(Math.floor(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+};
+
+// ---------- sound effects: all synthesized ----------
+const AU = {
+  ctx: null, master: null, sfx: null, mus: null, echo: null, noiseBuf: null,
+  muted: store.get(MUTE_KEY) === '1', last: {},
+  init() {
+    if (this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    try { this.ctx = new AC(); } catch (e) { this.ctx = null; return; }
+    const c = this.ctx;
+    const comp = c.createDynamicsCompressor(); comp.threshold.value = -14; comp.knee.value = 10; comp.ratio.value = 4; comp.connect(c.destination);
+    this.master = c.createGain(); this.master.gain.value = this.muted ? 0 : 0.8; this.master.connect(comp);
+    this.sfx = c.createGain(); this.sfx.gain.value = 0.75; this.sfx.connect(this.master);
+    this.mus = c.createGain(); this.mus.gain.value = 0.32; this.mus.connect(this.master);
+    // sonar echo send
+    const dl = c.createDelay(1.2); dl.delayTime.value = 0.34;
+    const fb = c.createGain(); fb.gain.value = 0.45;
+    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2400;
+    dl.connect(lp); lp.connect(fb); fb.connect(dl); lp.connect(this.master);
+    this.echo = c.createGain(); this.echo.gain.value = 0.55; this.echo.connect(dl);
+    const len = c.sampleRate | 0, nb = c.createBuffer(1, len, c.sampleRate), d = nb.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    this.noiseBuf = nb;
+  },
+  resume() { this.init(); if (this.ctx && this.ctx.state === 'suspended') { try { this.ctx.resume(); } catch (e) { } } },
+  suspend() { if (this.ctx && this.ctx.state === 'running') { try { this.ctx.suspend(); } catch (e) { } } },
+  setMute(m) {
+    this.muted = !!m; store.set(MUTE_KEY, m ? '1' : '0');
+    if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.8, this.ctx.currentTime, 0.02);
+  },
+  ok(key, ms) {
+    if (!this.ctx || this.muted) return false;
+    if (key) { const n = performance.now(); if (this.last[key] && n - this.last[key] < ms) return false; this.last[key] = n; }
+    return true;
+  },
+  env(g, t, a, d, peak) {
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), t + a);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + a + d);
+  },
+  tone(f, d, o) {
+    o = o || {}; const c = this.ctx; if (!c) return;
+    const t = c.currentTime + (o.delay || 0), a = o.a || 0.004;
+    const osc = c.createOscillator(); osc.type = o.type || 'sine';
+    osc.frequency.setValueAtTime(f, t);
+    if (o.slide) osc.frequency.exponentialRampToValueAtTime(Math.max(20, o.slide), t + (o.slideT || d));
+    if (o.det) osc.detune.value = o.det;
+    const g = c.createGain(); this.env(g, t, a, d, o.vol || 0.25);
+    let n = osc;
+    if (o.lp) { const fl = c.createBiquadFilter(); fl.type = 'lowpass'; fl.frequency.value = o.lp; fl.Q.value = o.q || 0.8; osc.connect(fl); n = fl; }
+    n.connect(g); g.connect(o.dest || this.sfx); if (o.echo) g.connect(this.echo);
+    osc.start(t); osc.stop(t + a + d + 0.05);
+  },
+  noise(d, o) {
+    o = o || {}; const c = this.ctx; if (!c || !this.noiseBuf) return;
+    const t = c.currentTime + (o.delay || 0);
+    const src = c.createBufferSource(); src.buffer = this.noiseBuf; src.loop = true;
+    const fl = c.createBiquadFilter(); fl.type = o.ft || 'bandpass'; fl.frequency.setValueAtTime(o.f || 1200, t); fl.Q.value = o.q || 1;
+    if (o.fs) fl.frequency.exponentialRampToValueAtTime(o.fs, t + d);
+    const g = c.createGain(); this.env(g, t, o.a || 0.003, d, o.vol || 0.2);
+    src.connect(fl); fl.connect(g); g.connect(o.dest || this.sfx); if (o.echo) g.connect(this.echo);
+    src.start(t, Math.random() * 0.5); src.stop(t + d + 0.08);
+  },
+  play(name, arg) {
+    if (!this.ok(name, name === 'spin' ? 45 : name === 'bumper' || name === 'sling' ? 25 : 0)) return;
+    const S = SFX[name]; if (S) { try { S(this, arg); } catch (e) { } }
+  }
+};
+const SFX = {
+  flip(A) { A.noise(0.05, { f: 1800, q: 0.7, vol: 0.18 }); A.tone(110, 0.06, { slide: 55, vol: 0.28 }); },
+  flipDown(A) { A.noise(0.03, { f: 900, vol: 0.07 }); },
+  bumper(A, i) { const f = [196, 247, 294][i || 0]; A.tone(f * 2, 0.22, { type: 'triangle', slide: f, vol: 0.28, echo: 1 }); A.noise(0.05, { f: 2500, vol: 0.12 }); A.tone(60, 0.08, { slide: 40, vol: 0.3 }); },
+  sling(A) { A.noise(0.06, { ft: 'highpass', f: 2200, vol: 0.18 }); A.tone(170, 0.08, { type: 'square', slide: 80, vol: 0.12, lp: 900 }); },
+  spin(A) { A.tone(1480, 0.22, { slide: 1440, vol: 0.12, echo: 1 }); },
+  ping(A) { A.tone(1568, 0.6, { vol: 0.16, echo: 1, a: 0.002 }); A.tone(3136, 0.15, { vol: 0.03, echo: 1 }); },
+  drop(A) { A.noise(0.05, { f: 1400, vol: 0.18 }); A.tone(520, 0.05, { type: 'square', vol: 0.08, lp: 1500 }); },
+  standup(A) { A.tone(880, 0.07, { type: 'triangle', vol: 0.16 }); A.tone(1320, 0.1, { type: 'triangle', vol: 0.12, delay: 0.05 }); },
+  lane(A) { A.tone(660, 0.06, { type: 'triangle', vol: 0.12 }); A.tone(990, 0.08, { type: 'triangle', vol: 0.12, delay: 0.06 }); },
+  rubber(A) { A.tone(300, 0.04, { type: 'triangle', vol: 0.05 }); },
+  scoop(A) { A.tone(80, 0.35, { slide: 45, vol: 0.4 }); A.noise(0.25, { ft: 'lowpass', f: 600, vol: 0.2 }); },
+  eject(A) { A.noise(0.25, { f: 400, fs: 3000, vol: 0.2 }); A.tone(70, 0.1, { slide: 40, vol: 0.35 }); },
+  rampEnter(A) { for (let i = 0; i < 8; i++) A.tone(rnd(350, 700) * (1 + i * 0.18), 0.07, { vol: 0.08, delay: i * 0.06, slide: 1600, slideT: 0.07, echo: i % 3 === 0 }); },
+  rampMade(A) { [62, 66, 69, 74, 78].forEach((m, i) => A.tone(mtof(m + 12), 0.18, { type: 'triangle', vol: 0.12, delay: i * 0.06, echo: 1 })); },
+  growl(A) { A.tone(55, 0.9, { type: 'sawtooth', lp: 420, vol: 0.32, slide: 44 }); A.tone(58, 0.9, { type: 'sawtooth', lp: 380, vol: 0.25, slide: 41 }); A.noise(0.8, { ft: 'lowpass', f: 300, vol: 0.25 }); },
+  roar(A) { A.tone(70, 1.5, { type: 'sawtooth', lp: 700, vol: 0.35, slide: 35 }); A.tone(104, 1.5, { type: 'sawtooth', lp: 600, vol: 0.25, slide: 52 }); A.noise(1.4, { ft: 'lowpass', f: 900, fs: 150, vol: 0.35 }); },
+  kraken(A) { A.tone(98, 0.25, { type: 'square', lp: 500, vol: 0.22, slide: 70 }); A.noise(0.12, { ft: 'lowpass', f: 700, vol: 0.2 }); },
+  jackpot(A) { [60, 64, 67, 72, 76, 79, 84].forEach((m, i) => A.tone(mtof(m + 2), 0.3, { type: 'triangle', vol: 0.14, delay: i * 0.055, echo: 1 })); A.tone(mtof(38), 0.8, { type: 'sawtooth', lp: 500, vol: 0.2 }); },
+  superJackpot(A) { for (let k = 0; k < 2; k++)[62, 66, 69, 74, 78, 81, 86, 90].forEach((m, i) => A.tone(mtof(m), 0.35, { type: 'triangle', vol: 0.13, delay: k * 0.5 + i * 0.05, echo: 1 })); A.tone(mtof(26), 1.4, { type: 'sawtooth', lp: 400, vol: 0.28 }); },
+  lock(A) { A.noise(0.08, { f: 3000, vol: 0.2 }); A.tone(140, 0.15, { type: 'square', lp: 800, vol: 0.2 }); [57, 62, 69].forEach((m, i) => A.tone(mtof(m), 0.25, { type: 'triangle', vol: 0.14, delay: 0.15 + i * 0.12, echo: 1 })); },
+  multiball(A) { for (let i = 0; i < 6; i++) A.tone(i % 2 ? 700 : 520, 0.16, { type: 'square', lp: 1800, vol: 0.09, delay: i * 0.16 }); [50, 57, 62, 69, 74].forEach((m, i) => A.tone(mtof(m), 0.4, { type: 'sawtooth', lp: 2000, vol: 0.08, delay: 1 + i * 0.08, echo: 1 })); },
+  save(A) { A.tone(880, 0.12, { type: 'triangle', vol: 0.15 }); A.tone(1175, 0.2, { type: 'triangle', vol: 0.15, delay: 0.12 }); },
+  drain(A) { A.tone(420, 0.9, { type: 'triangle', slide: 70, vol: 0.2 }); A.noise(0.6, { ft: 'lowpass', f: 800, fs: 100, vol: 0.12 }); },
+  tiltWarn(A) { A.tone(110, 0.3, { type: 'square', lp: 700, vol: 0.2 }); },
+  tilt(A) { A.tone(82, 1.2, { type: 'square', lp: 500, vol: 0.25 }); A.tone(87, 1.2, { type: 'square', lp: 500, vol: 0.2 }); },
+  extraBall(A) { A.tone(55, 0.25, { slide: 35, vol: 0.5 }); [64, 67, 72, 76, 79, 84].forEach((m, i) => A.tone(mtof(m), 0.3, { type: 'square', lp: 2500, vol: 0.08, delay: 0.2 + i * 0.09 })); },
+  modeStart(A) { [50, 57, 62, 65].forEach(m => A.tone(mtof(m), 0.6, { type: 'sawtooth', lp: 1600, vol: 0.07 })); A.tone(1568, 0.5, { vol: 0.14, echo: 1, delay: 0.1 }); },
+  modeHit(A) { A.tone(mtof(74), 0.2, { type: 'triangle', vol: 0.15, echo: 1 }); A.tone(mtof(81), 0.25, { type: 'triangle', vol: 0.13, delay: 0.08, echo: 1 }); },
+  modeDone(A) { [62, 66, 69, 74, 69, 74, 78].forEach((m, i) => A.tone(mtof(m), 0.25, { type: 'square', lp: 2400, vol: 0.08, delay: i * 0.1 })); },
+  skill(A) { for (let i = 0; i < 10; i++) A.tone(1200 + i * 180, 0.08, { type: 'triangle', vol: 0.07, delay: i * 0.03, echo: 1 }); },
+  combo(A, n) { A.tone(mtof(69 + Math.min(12, (n || 2) * 2)), 0.18, { type: 'square', lp: 2600, vol: 0.09 }); A.tone(mtof(76 + Math.min(12, (n || 2) * 2)), 0.22, { type: 'square', lp: 2600, vol: 0.09, delay: 0.08 }); },
+  blip(A) { A.tone(880, 0.05, { type: 'square', lp: 2000, vol: 0.07 }); },
+  ok(A) { A.tone(660, 0.06, { type: 'square', lp: 2000, vol: 0.08 }); A.tone(990, 0.1, { type: 'square', lp: 2000, vol: 0.08, delay: 0.07 }); },
+  plunge(A, p) { A.noise(0.18, { f: 500, fs: 2600, vol: 0.12 + 0.15 * (p || 0) }); A.tone(90, 0.08, { slide: 50, vol: 0.3 }); },
+  kick(A) { A.tone(60, 0.15, { slide: 35, vol: 0.45 }); A.noise(0.08, { f: 1000, vol: 0.2 }); },
+  bonus(A) { A.tone(mtof(81), 0.05, { type: 'square', lp: 2400, vol: 0.06 }); },
+  whale(A) { A.tone(220, 1.6, { type: 'sine', slide: 330, vol: 0.18, a: 0.3, echo: 1 }); A.tone(165, 1.6, { type: 'triangle', slide: 120, vol: 0.12, a: 0.4, echo: 1, delay: 0.5 }); },
+  zap(A) { A.tone(1800, 0.15, { type: 'sawtooth', lp: 3000, slide: 300, vol: 0.08 }); }
+};
+
+// ---------- music: original ambient-adventure synth score ----------
+// Chords are [midi root, quality]; every track is generated live from a few layers.
+const MUS = {
+  style: null, nextT: 0, step: 0,
+  T: {
+    title: { bpm: 70, bars: 2, prog: [[50, 'm'], [46, 'M'], [41, 'M'], [45, 'm']], pad: 1, bass: 'drone', arp: 0.5, kick: 0, hat: 0, ping: 2 },
+    main: { bpm: 98, bars: 2, prog: [[50, 'm'], [46, 'M'], [48, 'M'], [45, 'm']], pad: 1, bass: 'pulse', arp: 1, kick: 1, hat: 1, ping: 2 },
+    mode: { bpm: 110, bars: 1, prog: [[48, 'm'], [44, 'M'], [46, 'M'], [43, 'M']], pad: 1, bass: 'pulse', arp: 1, kick: 2, hat: 2, ping: 1 },
+    multi: { bpm: 128, bars: 1, prog: [[50, 'm'], [53, 'M'], [48, 'M'], [55, 'M']], pad: 1, bass: 'drive', arp: 2, kick: 3, hat: 3, ping: 1 },
+    kraken: { bpm: 116, bars: 1, prog: [[40, 'm'], [41, 'M'], [40, 'm'], [43, 'M']], pad: 1, bass: 'drive', arp: 1, kick: 2, hat: 2, ping: 1 },
+    wizard: { bpm: 136, bars: 1, prog: [[45, 'm'], [41, 'M'], [48, 'M'], [43, 'M']], pad: 1, bass: 'drive', arp: 2, kick: 3, hat: 3, ping: 1 },
+    none: null
+  },
+  set(name) {
+    if (this.style === name) return;
+    this.style = name; this.step = 0; this.nextT = AU.ctx ? AU.ctx.currentTime + 0.08 : 0;
+  },
+  tick() {
+    const c = AU.ctx; if (!c || !this.style || AU.muted || c.state !== 'running') return;
+    const tr = this.T[this.style]; if (!tr) return;
+    const st = 60 / tr.bpm / 4;
+    if (this.nextT < c.currentTime - 0.3) this.nextT = c.currentTime + 0.05;
+    let n = 0;
+    while (this.nextT < c.currentTime + 0.22 && n++ < 16) { this.playStep(tr, this.step, this.nextT, st); this.nextT += st; this.step++; }
+  },
+  note(m, t, d, o) {
+    const c = AU.ctx, osc = c.createOscillator(), g = c.createGain();
+    osc.type = o.type || 'sine'; osc.frequency.value = mtof(m); if (o.det) osc.detune.value = o.det;
+    const a = o.a || 0.01;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(o.vol, t + a);
+    if (o.sus) { g.gain.setValueAtTime(o.vol, t + Math.max(a, d - (o.rel || 0.2))); }
+    g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+    let n = osc;
+    if (o.lp) { const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = o.lp; f.Q.value = o.q || 0.7; osc.connect(f); n = f; }
+    n.connect(g); g.connect(AU.mus); if (o.echo) g.connect(AU.echo);
+    osc.start(t); osc.stop(t + d + 0.05);
+  },
+  playStep(tr, s, t, st) {
+    const c = AU.ctx;
+    const barLen = 16, chordLen = barLen * tr.bars;
+    const ci = Math.floor(s / chordLen) % tr.prog.length;
+    const [root, q] = tr.prog[ci];
+    const iv = q === 'm' ? [0, 3, 7, 10, 14] : [0, 4, 7, 11, 14];
+    const inBar = s % barLen, inChord = s % chordLen;
+    // pad
+    if (tr.pad && inChord === 0) {
+      const d = chordLen * st + 0.4;
+      for (let k = 0; k < 3; k++) {
+        const m = root + 12 + [iv[0], iv[1], iv[2]][k] + (k === 0 ? 12 : 0);
+        this.note(m, t, d, { type: 'sawtooth', vol: 0.022, a: 0.6, sus: 1, rel: 0.5, lp: 900, det: -7 });
+        this.note(m, t, d, { type: 'sawtooth', vol: 0.022, a: 0.6, sus: 1, rel: 0.5, lp: 900, det: 7 });
+      }
+    }
+    // bass
+    if (tr.bass === 'drone' && inChord === 0) this.note(root - 12, t, chordLen * st + 0.3, { type: 'sine', vol: 0.2, a: 0.3, sus: 1, rel: 0.4 });
+    if (tr.bass === 'pulse' && inBar % 2 === 0) {
+      const pat = [0, 0, 12, 0, 7, 0, 12, 10];
+      this.note(root - 12 + pat[(inBar / 2) | 0], t, st * 1.7, { type: 'triangle', vol: 0.2, a: 0.005 });
+      this.note(root - 24, t, st * 1.7, { type: 'sine', vol: 0.12, a: 0.005 });
+    }
+    if (tr.bass === 'drive') {
+      const pat = [0, 0, 12, 0, 0, 12, 0, 7, 0, 0, 12, 0, 10, 0, 12, 7];
+      this.note(root - 12 + pat[inBar], t, st * 0.9, { type: 'sawtooth', vol: 0.09, a: 0.004, lp: 600, q: 4 });
+      if (inBar % 4 === 0) this.note(root - 24, t, st * 3, { type: 'sine', vol: 0.12 });
+    }
+    // arpeggio (with sonar echo)
+    if (tr.arp) {
+      const every = tr.arp >= 2 ? 1 : tr.arp >= 1 ? 2 : 4;
+      if (inBar % every === 0) {
+        const seq = [0, 1, 2, 3, 4, 3, 2, 1];
+        const k = seq[(s / every | 0) % seq.length];
+        const m = root + 24 + iv[k];
+        this.note(m, t, st * 1.6, { type: 'triangle', vol: tr.arp >= 1 ? 0.045 : 0.035, a: 0.004, echo: 1 });
+      }
+    }
+    // percussion
+    const kickPat = tr.kick === 1 ? [0, 8] : tr.kick === 2 ? [0, 6, 8, 14] : tr.kick === 3 ? [0, 4, 8, 12] : [];
+    if (kickPat.indexOf(inBar) >= 0) {
+      const o = c.createOscillator(), g = c.createGain();
+      o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.12);
+      g.gain.setValueAtTime(0.32, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+      o.connect(g); g.connect(AU.mus); o.start(t); o.stop(t + 0.25);
+    }
+    const hatOn = tr.hat === 1 ? inBar % 4 === 2 : tr.hat === 2 ? inBar % 2 === 1 : tr.hat === 3 ? true : false;
+    if (hatOn && AU.noiseBuf) {
+      const src = c.createBufferSource(); src.buffer = AU.noiseBuf;
+      const f = c.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 7000;
+      const g = c.createGain(); const v = tr.hat === 3 && inBar % 2 === 0 ? 0.03 : 0.045;
+      g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+      src.connect(f); f.connect(g); g.connect(AU.mus); src.start(t, Math.random() * 0.5); src.stop(t + 0.07);
+    }
+    // sonar ping every N bars
+    if (tr.ping && s % (barLen * tr.ping) === 0) this.note(91, t + st * 2, 0.7, { type: 'sine', vol: 0.05, a: 0.002, echo: 1 });
+  }
+};
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+
+// ============================================================
+//  Table geometry (table units: 600 x 1100, y grows toward the player)
+// ============================================================
+const COLS = [], SENS = [];
+function addCol(c) {
+  if (c.e === undefined) c.e = 0.42; c.r = c.r || 0; c.kind = c.kind || 'wall';
+  const m = BR + c.r + 3;
+  if (c.t === 0) { c.bx0 = Math.min(c.x1, c.x2) - m; c.bx1 = Math.max(c.x1, c.x2) + m; c.by0 = Math.min(c.y1, c.y2) - m; c.by1 = Math.max(c.y1, c.y2) + m; }
+  else if (c.t === 1) { c.bx0 = c.cx - c.R - m; c.bx1 = c.cx + c.R + m; c.by0 = c.cy - c.R - m; c.by1 = c.cy + c.R + m; }
+  else { c.bx0 = c.x - m; c.bx1 = c.x + m; c.by0 = c.y - m; c.by1 = c.y + m; }
+  COLS.push(c); return c;
+}
+function seg(x1, y1, x2, y2, o) { const c = Object.assign({ t: 0, x1, y1, x2, y2 }, o || {}); c.dx = x2 - x1; c.dy = y2 - y1; c.l2 = c.dx * c.dx + c.dy * c.dy || 1; return addCol(c); }
+function pathCol(p, o) { const out = []; for (let i = 0; i + 3 < p.length; i += 2) out.push(seg(p[i], p[i + 1], p[i + 2], p[i + 3], o)); return out; }
+function arcCol(cx, cy, R, a0, a1, o) { return addCol(Object.assign({ t: 1, cx, cy, R, a0, a1 }, o || {})); }
+function circ(x, y, r, o) { return addCol(Object.assign({ t: 2, x, y }, o || {}, { r })); }
+function lineSensor(id, x1, y1, x2, y2, o) { const s = Object.assign({ t: 'line', id, x1, y1, x2, y2 }, o || {}); SENS.push(s); return s; }
+function rollSensor(id, x, y, r, o) { const s = Object.assign({ t: 'roll', id, x, y, r }, o || {}); SENS.push(s); return s; }
+
+const TB = {};
+(function buildTable() {
+  // cabinet walls
+  seg(20, 300, 20, 1140);
+  arcCol(299, 300, 279, Math.PI, TAU);
+  seg(578, 300, 578, 1140);
+  seg(548, 352, 548, 1140); circ(548, 352, 3);
+  TB.stop = seg(548, 1053, 578, 1053, { e: 0.05 });
+  TB.gate = seg(548, 352, 578, 305, { oneway: true, onx: -0.84, ony: -0.54, kind: 'gate', e: 0.3 });
+  // orbit guides
+  seg(64, 470, 64, 359); arcCol(284, 300, 228, 165 * D2R, 235 * D2R); circ(64, 470, 4); circ(153, 113, 4);
+  seg(504, 470, 504, 359); arcCol(284, 300, 228, 305 * D2R, 375 * D2R); circ(504, 470, 4); circ(415, 113, 4);
+  // top lanes
+  for (const x of [218, 262, 306, 350]) { seg(x, 92, x, 136, { r: 2 }); circ(x, 92, 4, { kind: 'rubber', e: 0.5 }); }
+  // orbit-return deflectors feed the inlanes
+  seg(20, 650, 62, 765, { e: 0.1 }); circ(62, 765, 4);
+  seg(548, 650, 506, 765, { e: 0.1 }); circ(506, 765, 4);
+  // inlane guides
+  pathCol([64, 795, 64, 920, 197, 975], { e: 0.3 }); circ(64, 795, 4, { kind: 'rubber', e: 0.5 });
+  pathCol([504, 795, 504, 920, 371, 975], { e: 0.3 }); circ(504, 795, 4, { kind: 'rubber', e: 0.5 });
+  // slingshots
+  const sling = (ax, ay, bx, by, cx, cy, side) => {
+    seg(ax, ay, bx, by, { e: 0.5 }); seg(bx, by, cx, cy, { e: 0.5 });
+    TB['sling' + side] = seg(ax, ay, cx, cy, { kind: 'sling', side, e: 0.55 });
+    circ(ax, ay, 6, { kind: 'rubber', e: 0.55 }); circ(bx, by, 5, { kind: 'rubber', e: 0.5 }); circ(cx, cy, 6, { kind: 'rubber', e: 0.55 });
+  };
+  sling(100, 815, 100, 895, 162, 928, 0);
+  sling(468, 815, 468, 895, 406, 928, 1);
+  // jellyfish pop bumpers
+  TB.bumpers = [[225, 195], [335, 190], [280, 250]].map((p, i) => circ(p[0], p[1], 22, { kind: 'bumper', i, e: 0.4 }));
+  // bubble ramp lane and the kraken lair
+  seg(150, 440, 160, 330, { e: 0.35 }); circ(150, 440, 4); circ(160, 330, 3);
+  pathCol([210, 330, 240, 345, 240, 412, 214, 428, 210, 330], { e: 0.35 });
+  seg(330, 345, 330, 412, { r: 4, e: 0.35 });
+  seg(240, 345, 259, 318, { e: 0.3 }); seg(330, 345, 309, 318, { e: 0.3 });
+  TB.kraken = circ(284, 330, 28, { kind: 'kraken', e: 0.55 });
+  TB.drops = [258, 284, 310].map((x, i) => seg(x - 13, 414, x + 13, 414, { r: 3, kind: 'drop', i, e: 0.3, up: true }));
+  // pearl standups on the right wall
+  TB.pearls = [560, 600, 640].map((y, i) => seg(545, y - 13, 545, y + 13, { r: 2, kind: 'standup', i, e: 0.35 }));
+  // sensors
+  lineSensor('spinner', 20, 430, 64, 430);
+  lineSensor('lorb', 20, 400, 64, 400);
+  lineSensor('rorb', 504, 420, 548, 420);
+  lineSensor('rampEnt', 160, 330, 210, 330);
+  lineSensor('shooter', 548, 600, 578, 600);
+  [[240, 118], [284, 118], [328, 118]].forEach((p, i) => rollSensor('top', p[0], p[1], 9, { i }));
+  [[42, 860, 0], [82, 860, 1], [486, 860, 2], [526, 860, 3]].forEach(p => rollSensor('lane', p[0], p[1], 9, { i: p[2] }));
+  TB.scoop = { x: 105, y: 420, r: 13 };
+  TB.dock = { x: 420, y: 350, r: 13 };
+  TB.plungeRest = { x: 563, y: 1042 };
+  // the bubble ramp path (2.5D layer above the playfield)
+  TB.ramp = [185, 322, 182, 240, 178, 160, 200, 90, 260, 58, 330, 62, 400, 100, 452, 170, 478, 260, 486, 380, 488, 520, 488, 660, 486, 782];
+  const rp = TB.ramp; TB.rampLen = []; let L = 0;
+  for (let i = 0; i + 3 < rp.length; i += 2) { L += Math.hypot(rp[i + 2] - rp[i], rp[i + 3] - rp[i + 1]); TB.rampLen.push(L); }
+  TB.rampTotal = L;
+})();
+function rampPoint(d) {
+  const rp = TB.ramp, Ls = TB.rampLen; let prev = 0;
+  for (let k = 0; k < Ls.length; k++) {
+    if (d <= Ls[k] || k === Ls.length - 1) {
+      const t = clamp((d - prev) / (Ls[k] - prev), 0, 1);
+      return [lerp(rp[k * 2], rp[k * 2 + 2], t), lerp(rp[k * 2 + 1], rp[k * 2 + 3], t)];
+    }
+    prev = Ls[k];
+  }
+  return [rp[rp.length - 2], rp[rp.length - 1]];
+}
+
+// ---------- flippers ----------
+class Flipper {
+  constructor(side) {
+    this.side = side; this.px = side ? 368 : 200; this.py = 990; this.len = 76; this.r0 = 13; this.r1 = 7;
+    this.rest = side ? Math.PI - 0.52 : 0.52; this.up = side ? Math.PI + 0.47 : -0.47;
+    this.ang = this.rest; this.w = 0; this.on = false;
+  }
+  update(dt) {
+    const tgt = this.on ? this.up : this.rest, sp = this.on ? 36 : 22;
+    const prev = this.ang, d = tgt - this.ang, m = sp * dt;
+    this.ang += Math.abs(d) <= m ? d : Math.sign(d) * m;
+    this.w = (this.ang - prev) / dt;
+  }
+  tip() { return [this.px + this.len * Math.cos(this.ang), this.py + this.len * Math.sin(this.ang)]; }
+  collide(b) {
+    const ca = Math.cos(this.ang), sa = Math.sin(this.ang), dx = this.len * ca, dy = this.len * sa;
+    let t = ((b.x - this.px) * dx + (b.y - this.py) * dy) / (this.len * this.len); t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const cx = this.px + t * dx, cy = this.py + t * dy, r = this.r0 + (this.r1 - this.r0) * t;
+    let nx = b.x - cx, ny = b.y - cy; const d2 = nx * nx + ny * ny, rr = BR + r;
+    if (d2 >= rr * rr) return false;
+    const d = Math.sqrt(d2) || 1e-6; nx /= d; ny /= d;
+    b.x = cx + nx * rr; b.y = cy + ny * rr;
+    const rx = cx - this.px, ry = cy - this.py, svx = -this.w * ry, svy = this.w * rx;
+    const rvx = b.vx - svx, rvy = b.vy - svy, vn = rvx * nx + rvy * ny;
+    if (vn < 0) {
+      const e = Math.abs(this.w) > 1 ? 0.35 : 0.22;
+      b.vx = svx + rvx - (1 + e) * vn * nx; b.vy = svy + rvy - (1 + e) * vn * ny;
+      if (-vn > 250) Phys.onHit({ kind: 'flipper' }, b, -vn);
+    }
+    return true;
+  }
+}
+
+// ---------- physics ----------
+const Phys = {
+  flippers: [new Flipper(0), new Flipper(1)],
+  onHit: () => { }, onSensor: () => { }, onHole: () => { },
+  closest(c, x, y, out) {
+    if (c.t === 0) {
+      let t = ((x - c.x1) * c.dx + (y - c.y1) * c.dy) / c.l2; t = t < 0 ? 0 : t > 1 ? 1 : t;
+      out[0] = c.x1 + t * c.dx; out[1] = c.y1 + t * c.dy;
+    } else if (c.t === 1) {
+      const a = Math.atan2(y - c.cy, x - c.cx);
+      let rel = (a - c.a0) % TAU; if (rel < 0) rel += TAU;
+      if (rel <= c.a1 - c.a0) { out[0] = c.cx + c.R * Math.cos(a); out[1] = c.cy + c.R * Math.sin(a); }
+      else {
+        const e0x = c.cx + c.R * Math.cos(c.a0), e0y = c.cy + c.R * Math.sin(c.a0), e1x = c.cx + c.R * Math.cos(c.a1), e1y = c.cy + c.R * Math.sin(c.a1);
+        if ((x - e0x) ** 2 + (y - e0y) ** 2 < (x - e1x) ** 2 + (y - e1y) ** 2) { out[0] = e0x; out[1] = e0y; } else { out[0] = e1x; out[1] = e1y; }
+      }
+    } else { out[0] = c.x; out[1] = c.y; }
+  },
+  _cp: [0, 0],
+  collide(b, c) {
+    if (b.x < c.bx0 || b.x > c.bx1 || b.y < c.by0 || b.y > c.by1) return;
+    if (c.kind === 'drop' && !c.up) return;
+    const cp = this._cp; this.closest(c, b.x, b.y, cp);
+    let nx = b.x - cp[0], ny = b.y - cp[1]; const d2 = nx * nx + ny * ny, rr = BR + c.r;
+    if (d2 >= rr * rr) return;
+    const d = Math.sqrt(d2) || 1e-6; nx /= d; ny /= d;
+    if (c.oneway && nx * c.onx + ny * c.ony < 0) return;
+    b.x = cp[0] + nx * rr; b.y = cp[1] + ny * rr;
+    const vn = b.vx * nx + b.vy * ny;
+    if (vn < 0) {
+      b.vx -= (1 + c.e) * vn * nx; b.vy -= (1 + c.e) * vn * ny;
+      const tx = -ny, ty = nx, vt = b.vx * tx + b.vy * ty; b.vx -= vt * 0.015 * tx; b.vy -= vt * 0.015 * ty;
+      const imp = -vn;
+      if (c.kind === 'bumper') { b.vx += nx * 850; b.vy += ny * 850; }
+      else if (c.kind === 'sling' && imp > 110) { b.vx += nx * 780; b.vy += ny * 780; }
+      if (c.kind !== 'wall' || imp > 380) this.onHit(c, b, imp);
+    }
+  },
+  sensors(b) {
+    for (const s of SENS) {
+      if (s.t === 'line') {
+        // did the ball centre cross the line this substep?
+        const ax = s.x1, ay = s.y1, bx = s.x2, by = s.y2;
+        const c1 = (bx - ax) * (b.py - ay) - (by - ay) * (b.px - ax), c2 = (bx - ax) * (b.y - ay) - (by - ay) * (b.x - ax);
+        if ((c1 < 0) === (c2 < 0) || c1 === 0 && c2 === 0) continue;
+        const d1 = (b.x - b.px) * (ay - b.py) - (b.y - b.py) * (ax - b.px), d2 = (b.x - b.px) * (by - b.py) - (b.y - b.py) * (bx - b.px);
+        if ((d1 < 0) === (d2 < 0) && Math.abs(d1) > 1e-9 && Math.abs(d2) > 1e-9) continue;
+        this.onSensor(s, b, b.y < b.py ? -1 : 1);
+      } else {
+        const inside = (b.x - s.x) ** 2 + (b.y - s.y) ** 2 < s.r * s.r;
+        const key = s.id + s.i;
+        if (inside && !b.inRoll[key]) { b.inRoll[key] = 1; this.onSensor(s, b, 0); }
+        else if (!inside && b.inRoll[key]) b.inRoll[key] = 0;
+      }
+    }
+    for (const h of [TB.scoop, TB.dock]) {
+      if (b.holeCd > 0) break;
+      const dx = b.x - h.x, dy = b.y - h.y;
+      if (dx * dx + dy * dy < h.r * h.r) { this.onHole(h, b); return; }
+    }
+  },
+  stepBall(b, dt, nudge) {
+    b.vy += GRAV * dt;
+    if (nudge) { b.vx += nudge[0]; b.vy += nudge[1]; }
+    const sp2 = b.vx * b.vx + b.vy * b.vy;
+    if (sp2 > 3000 * 3000) { const k = 3000 / Math.sqrt(sp2); b.vx *= k; b.vy *= k; }
+    b.vx *= 1 - 0.12 * dt; b.vy *= 1 - 0.12 * dt;
+    b.px = b.x; b.py = b.y;
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    for (let it = 0; it < 2; it++) {
+      for (let i = 0; i < COLS.length; i++) this.collide(b, COLS[i]);
+      this.flippers[0].collide(b); this.flippers[1].collide(b);
+    }
+    if (b.holeCd > 0) b.holeCd -= dt;
+    this.sensors(b);
+  },
+  ballBall(balls) {
+    for (let i = 0; i < balls.length; i++) for (let j = i + 1; j < balls.length; j++) {
+      const a = balls[i], c = balls[j];
+      if (a.mode !== 'play' || c.mode !== 'play') continue;
+      let nx = c.x - a.x, ny = c.y - a.y; const d2 = nx * nx + ny * ny;
+      if (d2 >= 4 * BR * BR || d2 < 1e-9) continue;
+      const d = Math.sqrt(d2); nx /= d; ny /= d; const ov = (2 * BR - d) / 2;
+      a.x -= nx * ov; a.y -= ny * ov; c.x += nx * ov; c.y += ny * ov;
+      const rv = (c.vx - a.vx) * nx + (c.vy - a.vy) * ny;
+      if (rv < 0) { const j2 = -(1 + 0.9) * rv / 2; a.vx -= j2 * nx; a.vy -= j2 * ny; c.vx += j2 * nx; c.vy += j2 * ny; if (-rv > 200) AU.play('rubber'); }
+    }
+  }
+};
+
+// ============================================================
+//  Game state and rules
+// ============================================================
+const ZONES = [
+  { name: 'THE SHALLOWS', short: 'SHALLOWS', m: 40, col: '#5ff3ff' },
+  { name: 'THE REEF', short: 'REEF', m: 200, col: '#4dffa8' },
+  { name: 'TWILIGHT ZONE', short: 'TWILIGHT', m: 1000, col: '#b388ff' },
+  { name: 'ABYSS TRENCH', short: 'ABYSS', m: 6000, col: '#ff4fd8' }
+];
+const MODES = [
+  { id: 'treasure', name: 'SHIPWRECK TREASURE', short: 'TREASURE', zone: 0, time: 40, col: '#ffd34a' },
+  { id: 'jelly', name: 'JELLYFISH SWARM', short: 'JELLY SWARM', zone: 1, time: 40, col: '#ff6bd5' },
+  { id: 'angler', name: 'ANGLERFISH HUNT', short: 'ANGLER HUNT', zone: 2, time: 45, col: '#7dff5a' },
+  { id: 'whale', name: 'WHALE SONG', short: 'WHALE SONG', zone: 3, time: 45, col: '#6cb8ff' }
+];
+const SHOTS = ['lorbit', 'ramp', 'scoop', 'kraken', 'dock', 'rorbit'];
+const SHOTNAME = { lorbit: 'LEFT ORBIT', rorbit: 'RIGHT ORBIT', ramp: 'BUBBLE RAMP', scoop: 'TORPEDO TUBE', dock: 'SUB DOCK', kraken: 'KRAKEN' };
+// where each shot's lamp (arrow insert) sits and which way it points
+const SHOTLAMP = { lorbit: [80, 540, -0.35], ramp: [182, 470, -0.05], scoop: [118, 500, -0.25], kraken: [284, 470, 0], dock: [396, 470, 0.35], rorbit: [488, 540, 0.35] };
+
+const G = {
+  state: 'title', paused: false, t: 0, np: 1, selNp: 1, players: [], cur: 0, balls: [], nextId: 1,
+  ballSave: 0, ballSaveArm: false, launchQ: 0, launchT: 0, plunger: { power: 0, held: false, auto: 0 },
+  tilted: false, tiltWarn: 0, tiltMeter: 0, mode: null, mb: null, battle: null, jp: null, lev: null,
+  skill: 1, skillOn: false, skillT: 0, combo: { t: -9, n: 0 }, msgs: [], msgT: 0, flash: 0, flashCol: '#fff',
+  shake: 0, nudgeV: [0, 0], parts: [], ai: false, aiT: [0, 0], oob: 0, searches: 0,
+  spinQ: 0, spinAng: 0, spinVel: 0, spinT: 0, bonus: null, initials: null, iniQ: [], titleT: 0,
+  grabAnim: null, lampT: 0, saveGrace: 0, eventsLog: [], lastDrain: 0, endBallT: 0, gameOverT: 0
+};
+function P() { return G.players[G.cur]; }
+function newPlayer(i) {
+  return {
+    i, score: 0, ball: 1, xb: 0, xbLit: false, xbAwards: 0,
+    modeNext: 0, modeLit: true, shotsSinceMode: 0, pearls: [0, 0, 0],
+    grabs: 0, grabsNeeded: 3, battleLit: false, krakenHP: 5, krakenWins: 0, winsAtLev: 0,
+    locks: 0, lockLit: false, rampsToLock: 2, rampsSince: 0, mbCount: 0,
+    levLit: false, levPlayed: 0, kickback: true, topLanes: [0, 0, 0], diveLanes: [0, 0, 0, 0], bonusX: 1,
+    depth: 0, b: { ramps: 0, orbits: 0, spins: 0, grabs: 0, modes: 0 }
+  };
+}
+function log(e) { G.eventsLog.push(e); if (G.eventsLog.length > 400) G.eventsLog.shift(); }
+function score(v) { if (G.tilted || G.state !== 'play') return; const p = P(); p.score += Math.round(v / 10) * 10; }
+function msg(big, small, dur, col, pri) {
+  const m = { big: big || '', small: small || '', dur: dur || 1.8, col: col || null, t: 0 };
+  if (pri) { G.msgs = [m]; G.msgT = 0; } else { if (G.msgs.length > 3) G.msgs.splice(1, 1); G.msgs.push(m); }
+}
+function flash(col, k) { G.flash = Math.max(G.flash, k || 0.6); G.flashCol = col || '#fff'; }
+function burst(x, y, col, n, sp) {
+  for (let i = 0; i < (n || 12); i++) {
+    const a = Math.random() * TAU, v = rnd(60, sp || 260);
+    G.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: rnd(0.4, 0.9), t: 0, col, r: rnd(1.5, 3.5) });
+  }
+  if (G.parts.length > 400) G.parts.splice(0, G.parts.length - 400);
+}
+function liveBalls() { let n = 0; for (const b of G.balls) if (b.mode !== 'gone') n++; return n + G.launchQ; }
+function laneBall() { for (const b of G.balls) if (b.mode === 'play' && b.x > 548 && b.y > 985) return b; return null; }
+
+// ---------- game flow ----------
+function newGame(np) {
+  G.np = clamp(np | 0 || 1, 1, 4); G.players = []; for (let i = 0; i < G.np; i++) G.players.push(newPlayer(i));
+  G.cur = 0; G.state = 'play'; G.paused = false; G.oob = 0; G.searches = 0; G.eventsLog = [];
+  for (const d of TB.drops) d.up = true;
+  log('newgame' + G.np);
+  startBall();
+}
+function startBall() {
+  const p = P();
+  G.balls = []; G.launchQ = 0; G.tilted = false; G.tiltWarn = 0; G.tiltMeter = 0;
+  G.mode = null; G.mb = null; G.battle = null; G.jp = null; G.lev = null; G.grabAnim = null; G.bonus = null;
+  G.ballSave = 0; G.ballSaveArm = true; G.saveGrace = 0; G.spinQ = 0;
+  p.bonusX = 1; p.b = { ramps: 0, orbits: 0, spins: 0, grabs: 0, modes: 0 }; p.topLanes = [0, 0, 0];
+  for (const d of TB.drops) d.up = !G.battle;
+  G.skill = (Math.random() * 3) | 0; G.skillOn = true; G.skillT = 0; G.combo = { t: -9, n: 0 };
+  G.state = 'play';
+  serveBall(false);
+  msg(G.np > 1 ? 'PLAYER ' + (G.cur + 1) : 'DIVE!', 'BALL ' + p.ball + '  ' + ZONES[p.depth].name, 2.2, ZONES[p.depth].col, true);
+  log('ball' + (G.cur + 1) + '.' + p.ball);
+}
+function serveBall(auto) {
+  const b = { id: G.nextId++, x: TB.plungeRest.x, y: TB.plungeRest.y, vx: 0, vy: 0, px: TB.plungeRest.x, py: TB.plungeRest.y, mode: 'play', inRoll: {}, holeCd: 0, still: 0, orb: null, rampD: 0, rampV: 0, held: null, heldT: 0, lit: 0 };
+  G.balls.push(b);
+  if (auto) G.plunger.auto = 0.45;
+  return b;
+}
+function launch(power) {
+  const b = laneBall(); if (!b) return false;
+  power = clamp(power, 0, 1);
+  b.vy = -(1250 + 1100 * power); b.vx = 0;
+  AU.play('plunge', power); log('launch' + power.toFixed(2));
+  return true;
+}
+function addBalls(n) { const room = 4 - liveBalls(); n = Math.min(n, Math.max(0, room)); G.launchQ += n; G.launchT = Math.min(G.launchT, 0.3); }
+
+function drainBall(b) {
+  b.mode = 'gone';
+  if (G.tilted) { log('tiltdrain'); afterDrain(); return; }
+  if (G.ballSave > 0 || G.saveGrace > 0) {
+    G.launchQ++; G.launchT = 0.6; msg('BALL SAVED', 'THE SUB CREW FISHED IT OUT', 1.6, '#5ff3ff', !G.mb); AU.play('save'); log('saved'); return;
+  }
+  log('drain'); afterDrain();
+}
+function afterDrain() {
+  G.balls = G.balls.filter(b => b.mode !== 'gone');
+  const n = liveBalls();
+  if (G.mb && n <= 1) endMultiball();
+  if (n === 0) endBall();
+}
+function endMultiball() {
+  const p = P();
+  if (G.mb === 'lev') {
+    msg('LEVIATHAN TOTAL', fmt(G.lev.total), 3, '#ff4fd8', true);
+    p.levPlayed++; p.modeNext = 0; p.depth = 0; p.modeLit = true; p.levLit = false; p.winsAtLev = p.krakenWins;
+    log('levend');
+  } else if (G.mb === 'dive') { msg('DIVE MULTIBALL', 'TOTAL ' + fmt(G.jp ? G.jp.total : 0), 2.2, '#ffd34a'); log('diveend'); }
+  if (G.battle) { p.krakenHP = G.battle.hp; p.battleLit = true; G.battle = null; msg('THE KRAKEN RETREATS', 'GRAB IT AGAIN TO RESUME', 2.2, '#ff4fd8'); for (const d of TB.drops) d.up = true; log('battleend'); }
+  G.mb = null; G.jp = null; G.lev = null;
+}
+function endBall() {
+  const p = P();
+  if (G.mode) endMode(false, true);
+  if (G.battle) { p.krakenHP = G.battle.hp; p.battleLit = true; G.battle = null; }
+  G.mb = null; G.jp = null; G.lev = null; G.ballSave = 0;
+  AU.play('drain');
+  if (G.tilted) { G.bonus = { lines: [], i: 0, t: 0, total: 0, done: true, tilt: true }; G.state = 'bonus'; G.endBallT = 1.6; return; }
+  const z = p.depth, lines = [
+    ['BUBBLE RAMPS', p.b.ramps, 25000], ['ORBITS', p.b.orbits, 20000], ['SONAR PINGS', p.b.spins, 1000],
+    ['KRAKEN GRABS', p.b.grabs, 50000], ['MODES PLAYED', p.b.modes, 250000], [ZONES[z].short + ' DEPTH', z + 1, 100000]
+  ];
+  let sum = 0; for (const l of lines) sum += l[1] * l[2];
+  G.bonus = { lines, i: 0, t: 0, sum, x: p.bonusX, total: sum * p.bonusX, done: false };
+  G.state = 'bonus'; log('bonus' + G.bonus.total);
+}
+function finishBonus() {
+  const p = P();
+  if (!G.bonus.tilt) p.score += G.bonus.total;
+  G.bonus = null; G.tilted = false;
+  if (p.xb > 0) { p.xb--; msg('SHOOT AGAIN', 'SAME PLAYER', 2, '#ffd34a', true); startBall(); return; }
+  p.ball++;
+  const nx = (G.cur + 1) % G.np;
+  if (G.players[nx].ball > 3) { gameOver(); return; }
+  G.cur = nx; startBall();
+}
+function gameOver() {
+  G.state = 'gameover'; G.gameOverT = 2.5; G.balls = []; log('gameover');
+  msg('GAME OVER', G.np > 1 ? 'THANKS FOR DIVING' : fmt(G.players[0].score), 2.5, '#ff4fd8', true);
+  G.iniQ = G.players.filter(p => HS.qualifies(p.score)).sort((a, b) => b.score - a.score).map(p => p.i);
+}
+
+// ---------- tilt ----------
+function nudge(dx, dy) {
+  if (G.state !== 'play' || G.paused) return;
+  G.nudgeV = [dx * 130, dy * 140]; G.shake = 0.18; log('nudge');
+  if (G.tilted) return;
+  G.tiltMeter += 1;
+  if (G.tiltMeter >= 2.2) {
+    G.tiltWarn++; G.tiltMeter = 0.9;
+    if (G.tiltWarn >= 3) {
+      G.tilted = true; G.ballSave = 0; G.saveGrace = 0; G.launchQ = 0;
+      if (G.mode) endMode(false, true);
+      Phys.flippers[0].on = Phys.flippers[1].on = false;
+      msg('TILT', 'BALL LOST', 3, '#ff3d3d', true); AU.play('tilt'); log('tilt');
+    } else { msg('DANGER', 'WARNING ' + G.tiltWarn + ' OF 2', 1.4, '#ff3d3d', true); AU.play('tiltWarn'); log('warn'); }
+  }
+}
+
+// ---------- modes ----------
+function startMode() {
+  const p = P(), def = MODES[p.modeNext];
+  p.modeLit = false; p.shotsSinceMode = 0;
+  const k = 1 + p.levPlayed;
+  const m = { def, t: def.time, hits: 0, goal: 3, k, total: 0, lit: [], v: 0 };
+  if (def.id === 'treasure') { const pool = ['lorbit', 'rorbit', 'ramp', 'dock', 'kraken']; while (m.lit.length < 3) { const s = pool[(Math.random() * pool.length) | 0]; if (m.lit.indexOf(s) < 0) m.lit.push(s); } m.goal = 3; m.v = 300000; }
+  if (def.id === 'jelly') { m.goal = 25; m.v = 40000; }
+  if (def.id === 'angler') { m.goal = 3; m.v = 500000; m.lit = ['ramp']; m.moveT = 3.5; }
+  if (def.id === 'whale') { m.goal = 6; m.v = 400000; m.lit = ['lorbit']; }
+  G.mode = m; p.depth = def.zone;
+  msg(def.name, ZONES[def.zone].name, 2.4, def.col, true); AU.play('modeStart'); flash(def.col, 0.8);
+  if (def.id === 'whale') AU.play('whale');
+  log('mode:' + def.id);
+}
+function modeProgress(shotOrSw) {
+  const m = G.mode; if (!m) return;
+  const id = m.def.id, k = m.k;
+  if (id === 'jelly') {
+    if (shotOrSw !== 'bumper' && shotOrSw !== 'sling') return;
+    m.hits++; score(m.v * k); m.total += m.v * k;
+    if (m.hits % 5 === 0) msg('JELLYFISH ' + m.hits + '/' + m.goal, fmt(m.total), 1, m.def.col);
+  } else if (id === 'whale' && shotOrSw === 'spinner') { score(5000 * k); m.total += 5000 * k; return; }
+  else {
+    if (m.lit.indexOf(shotOrSw) < 0) return;
+    m.hits++;
+    let v = m.v * k;
+    if (id === 'treasure') { m.lit.splice(m.lit.indexOf(shotOrSw), 1); v += (m.hits - 1) * 100000 * k; msg('TREASURE CHEST!', fmt(v), 1.5, m.def.col, true); }
+    if (id === 'angler') { v = [500000, 750000, 1000000][m.hits - 1] * k; msg('ANGLERFISH HOOKED', fmt(v), 1.5, m.def.col, true); m.moveT = 3.5; m.lit = [pickOther(m.lit[0])]; }
+    if (id === 'whale') { m.lit = [shotOrSw === 'lorbit' ? 'rorbit' : 'lorbit']; msg('WHALE CALL ' + m.hits + '/' + m.goal, fmt(v), 1.3, m.def.col, true); AU.play('whale'); }
+    score(v); m.total += v; AU.play('modeHit');
+  }
+  if (m.hits >= m.goal) endMode(true);
+}
+function pickOther(cur) { const pool = ['lorbit', 'rorbit', 'ramp', 'scoop', 'dock', 'kraken'].filter(s => s !== cur); return pool[(Math.random() * pool.length) | 0]; }
+function endMode(done, silent) {
+  const p = P(), m = G.mode; if (!m) return;
+  G.mode = null; p.modeNext = Math.min(4, p.modeNext + 1); p.b.modes++;
+  p.depth = Math.min(3, p.modeNext);
+  if (done) {
+    const bonus = [1000000, 1500000, 2000000, 2500000][m.def.zone] * m.k; score(bonus);
+    msg(m.def.short + ' COMPLETE', fmt(bonus + m.total), 2.6, m.def.col, true); AU.play('modeDone'); flash(m.def.col, 1);
+  } else if (!silent) msg(m.def.short + ' OVER', 'TOTAL ' + fmt(m.total), 2, m.def.col, true);
+  if (p.modeNext < 4 && !silent) msg('DIVING DEEPER', ZONES[p.depth].name, 2, ZONES[p.depth].col);
+  if (p.modeNext === 2 && !p.xbAwards) { p.xbLit = true; p.xbAwards = 1; msg('EXTRA BALL', 'IS LIT AT THE TORPEDO TUBE', 2, '#ffd34a'); }
+  checkLev();
+  log('modeend:' + m.def.id + (done ? ':done' : ':over'));
+}
+function checkLev() {
+  const p = P();
+  if (p.modeNext >= 4 && p.krakenWins > p.winsAtLev && !p.levLit && G.mb !== 'lev') { p.levLit = true; msg('LEVIATHAN', 'IS LIT AT THE TORPEDO TUBE', 3, '#ff4fd8', true); AU.play('roar'); log('levlit'); }
+}
+function startLev() {
+  const p = P(); p.levLit = false;
+  G.mb = 'lev'; G.lev = { jp: 2000000 * (1 + p.levPlayed), total: 0 };
+  G.ballSave = 20; addBalls(3);
+  msg('LEVIATHAN RISES', 'EVERY SHOT IS A JACKPOT', 3, '#ff4fd8', true); AU.play('roar'); AU.play('multiball'); flash('#ff4fd8', 1.2);
+  log('lev');
+}
+
+// ---------- the kraken ----------
+function krakenGrab(b) {
+  const p = P();
+  b.mode = 'held'; b.held = 'kraken'; b.heldT = G.battle || G.mb === 'lev' ? 1.0 : 1.7; b.vx = b.vy = 0;
+  G.grabAnim = { b, t: 0, dur: b.heldT, sx: b.x, sy: b.y };
+  AU.play('growl'); G.shake = 0.3;
+  if (G.mb === 'lev') { const v = G.lev.jp * 5; score(v); G.lev.total += v; msg('LEVIATHAN SUPER', fmt(v), 2, '#ff4fd8', true); AU.play('superJackpot'); log('levsuper'); return; }
+  if (G.battle) {
+    G.battle.hp--; const v = 500000 * (1 + p.krakenWins); score(v);
+    burst(284, 330, '#ff4fd8', 30, 400); log('krakenhit' + G.battle.hp);
+    if (G.battle.hp <= 0) {
+      const big = 5000000 * (1 + p.krakenWins); score(big);
+      p.krakenWins++; p.krakenHP = 5 + 2 * p.krakenWins; p.grabs = 0; p.grabsNeeded += 2; G.battle = null;
+      msg('KRAKEN DEFEATED!', fmt(big), 3.5, '#ffd34a', true); AU.play('superJackpot'); AU.play('roar'); flash('#ffd34a', 1.4);
+      if (!p.xbLit && p.xbAwards < 2) { p.xbLit = true; p.xbAwards = 2; msg('EXTRA BALL', 'IS LIT AT THE TORPEDO TUBE', 2, '#ffd34a'); }
+      log('krakendefeated'); checkLev();
+    } else msg('KRAKEN HIT', G.battle.hp + ' MORE TO DEFEAT IT', 1.6, '#ff4fd8', true);
+    return;
+  }
+  p.grabs++; p.b.grabs++; score(100000);
+  log('grab' + p.grabs);
+  if (p.battleLit || p.grabs >= p.grabsNeeded) {
+    p.battleLit = false; G.battle = { hp: p.krakenHP };
+    for (const d of TB.drops) d.up = false;
+    msg('KRAKEN BATTLE', 'HIT THE KRAKEN ' + G.battle.hp + ' TIMES', 3, '#ff4fd8', true); AU.play('roar'); flash('#ff4fd8', 1);
+    if (G.mb !== 'lev') { addBalls(1); G.ballSave = Math.max(G.ballSave, 10); }
+    log('battle');
+  } else msg('KRAKEN GRAB!', (p.grabsNeeded - p.grabs) + ' MORE FOR KRAKEN BATTLE', 1.8, '#ff4fd8', true);
+}
+function krakenRelease(b) {
+  b.mode = 'play'; b.held = null; b.x = 284 + rnd(-8, 8); b.y = 442; b.vx = (Math.random() < 0.5 ? -1 : 1) * rnd(260, 330); b.vy = 250; b.holeCd = 0.3;
+  G.grabAnim = null; AU.play('kick');
+  if (!G.battle && G.mb !== 'lev') for (const d of TB.drops) d.up = true;
+}
+
+// ---------- shots ----------
+function majorCombo(name) {
+  if (G.t - G.combo.t < 3) { G.combo.n++; const v = 100000 * G.combo.n; score(v); msg(G.combo.n + '-WAY COMBO', fmt(v), 1.3, '#5ff3ff'); AU.play('combo', G.combo.n); log('combo' + G.combo.n); }
+  else G.combo.n = 1;
+  G.combo.t = G.t;
+}
+function shot(name, b) {
+  const p = P(); if (G.tilted) return;
+  log('shot:' + name);
+  G.skillOn = false;
+  if (name === 'lorbit' || name === 'rorbit' || name === 'ramp') { majorCombo(name); p.shotsSinceMode++; if (!p.modeLit && !G.mode && p.modeNext < 4 && p.shotsSinceMode >= 4) { p.modeLit = true; msg(MODES[p.modeNext].short, 'IS LIT AT THE TORPEDO TUBE', 1.8, MODES[p.modeNext].col); } }
+  if (name === 'lorbit' || name === 'rorbit') { p.b.orbits++; score(35000); }
+  if (name === 'ramp') {
+    p.b.ramps++; score(50000); AU.play('rampMade');
+    if (!G.mb && !p.lockLit) { p.rampsSince++; if (p.rampsSince >= p.rampsToLock) { p.lockLit = true; msg('LOCK IS LIT', 'SHOOT THE SUB DOCK', 1.8, '#ffd34a'); AU.play('lock'); log('locklit'); } }
+  }
+  // jackpots
+  if (G.mb === 'lev' && name !== 'kraken') {
+    const v = G.lev.jp; score(v); G.lev.total += v; G.lev.jp += 500000 * (1 + p.levPlayed);
+    msg('LEVIATHAN JACKPOT', fmt(v), 1.6, '#ff4fd8', true); AU.play('jackpot'); flash('#ff4fd8', 0.7); burst(b ? b.x : 300, b ? b.y : 500, '#ff4fd8', 24, 380);
+  } else if (G.mb === 'dive' && G.jp) {
+    const J = G.jp;
+    if (name === 'dock' && J.superLit) {
+      const v = J.value * 4; score(v); J.total += v; J.superLit = false; J.value += 500000; J.lit = ['lorbit', 'rorbit', 'ramp', 'scoop'];
+      msg('SUPER JACKPOT', fmt(v), 2.6, '#ffd34a', true); AU.play('superJackpot'); flash('#ffd34a', 1.3); log('superjackpot');
+    } else if (J.lit.indexOf(name) >= 0) {
+      J.lit.splice(J.lit.indexOf(name), 1); score(J.value); J.total += J.value;
+      msg('JACKPOT', fmt(J.value), 1.8, '#ffd34a', true); AU.play('jackpot'); flash('#ffd34a', 0.8); log('jackpot');
+      if (!J.lit.length) { J.superLit = true; msg('SUPER JACKPOT', 'IS LIT AT THE SUB DOCK', 2, '#ffd34a'); }
+    }
+  }
+  if (G.mode) modeProgress(name);
+}
+function holeShot(h, b) {
+  const p = P();
+  if (h === TB.dock) {
+    shot('dock', b); b.heldT = 1.0;
+    if (G.tilted) return;
+    if (p.lockLit && !G.mb) {
+      p.lockLit = false; p.rampsSince = 0;
+      if (p.locks >= 2) {
+        p.locks = 0; p.mbCount++; p.rampsToLock = 2 + p.mbCount;
+        G.mb = 'dive'; G.jp = { value: 1000000 + 250000 * (p.mbCount - 1), lit: ['lorbit', 'rorbit', 'ramp', 'scoop'], superLit: false, total: 0 };
+        G.ballSave = 15; addBalls(2); b.heldT = 2.2;
+        msg('DIVE MULTIBALL', 'JACKPOTS ARE LIT', 3, '#ffd34a', true); AU.play('multiball'); flash('#ffd34a', 1.2); log('divemb');
+      } else {
+        p.locks++; score(150000); b.heldT = 1.8;
+        msg('BALL ' + p.locks + ' LOCKED', 'IN THE SUBMARINE', 2, '#ffd34a', true); AU.play('lock'); log('lock' + p.locks);
+      }
+    } else if (!G.mb) score(25000);
+  } else {
+    shot('scoop', b); b.heldT = 1.1;
+    if (G.tilted) return;
+    score(25000);
+    let did = false;
+    if (p.xbLit) { p.xbLit = false; p.xb++; msg('EXTRA BALL', 'SHOOT AGAIN', 2.4, '#ffd34a', true); AU.play('extraBall'); b.heldT = 2; did = true; log('xb'); }
+    if (p.levLit && !G.mb && !G.mode) { startLev(); b.heldT = 2.6; did = true; }
+    else if (p.modeLit && !G.mode && p.modeNext < 4 && G.mb !== 'lev') { startMode(); b.heldT = 2.2; did = true; }
+    if (!did) { if (!G.mb) msg('TORPEDO TUBE', p.modeNext >= 4 && !p.levLit ? 'DEFEAT THE KRAKEN' : 'HIT 3 PEARLS TO LIGHT A MODE', 1.4, '#5ff3ff'); }
+  }
+}
+
+// ---------- physics event hooks ----------
+Phys.onHit = function (c, b, imp) {
+  if (G.state !== 'play') return;
+  const p = P();
+  switch (c.kind) {
+    case 'flipper': break;
+    case 'bumper':
+      score(5000); AU.play('bumper', c.i); c.flash = 0.25; burst(c.x, c.y, '#ff6bd5', 8, 200); G.skillOn = false; modeProgress('bumper'); log('bumper'); break;
+    case 'sling':
+      score(1010); AU.play('sling'); c.flash = 0.2; G.skillOn = false; modeProgress('sling'); log('sling'); break;
+    case 'rubber': AU.play('rubber'); break;
+    case 'drop':
+      if (!c.up || imp < 40) break;
+      c.up = false; G.skillOn = false; AU.play('drop'); burst((c.x1 + c.x2) / 2, c.y1, '#7dff5a', 8, 160); log('drop' + c.i);
+      if (G.battle) { score(100000); msg('TENTACLE SLASH', '100,000', 1, '#7dff5a'); }
+      else {
+        score(7500);
+        if (TB.drops.every(d => !d.up)) { msg('KRAKEN GRAB IS LIT', 'SHOOT THE KRAKEN', 1.8, '#ff4fd8'); AU.play('kraken'); }
+      }
+      break;
+    case 'standup':
+      if (imp < 60) break;
+      score(15000); AU.play('standup'); c.flash = 0.3; p.pearls[c.i] = 1; G.skillOn = false; log('pearl' + c.i);
+      if (p.pearls.every(v => v)) {
+        p.pearls = [0, 0, 0];
+        if (!p.modeLit && !G.mode && p.modeNext < 4) { p.modeLit = true; msg(MODES[p.modeNext].short, 'IS LIT AT THE TORPEDO TUBE', 2, MODES[p.modeNext].col); }
+        else { score(150000); msg('PEARL BONUS', '150,000', 1.4, '#ffffff'); }
+      }
+      break;
+    case 'kraken':
+      if (imp < 90 && !(b.mode === 'play' && b.y > 330 && (G.battle || G.mb === 'lev' || TB.drops.every(d => !d.up)))) break;
+      G.skillOn = false; c.flash = 0.3;
+      if (b.mode === 'play' && (G.battle || G.mb === 'lev' || TB.drops.every(d => !d.up)) && b.y > 330) { shot('kraken', b); krakenGrab(b); }
+      else { score(25000); AU.play('kraken'); log('krakenbump'); if (G.mode) modeProgress('kraken'); }
+      break;
+    case 'gate': break;
+    default: if (imp > 600) AU.play('rubber');
+  }
+};
+Phys.onSensor = function (s, b, dir) {
+  if (G.state !== 'play') return;
+  const p = P();
+  if (s.id === 'shooter') {
+    if (dir < 0 && G.ballSaveArm) { G.ballSaveArm = false; G.ballSave = 8; }
+    return;
+  }
+  if (s.id === 'spinner') {
+    const spins = Math.min(28, Math.floor(Math.abs(b.vy) / 85));
+    G.spinQ += spins; G.spinVel = Math.max(G.spinVel, Math.abs(b.vy) / 25);
+    return;
+  }
+  if (s.id === 'lorb') {
+    if (dir < 0) b.orb = { s: 'l', t: G.t };
+    else { if (b.orb && b.orb.s === 'r' && G.t - b.orb.t < 3) shot('rorbit', b); b.orb = null; }
+    return;
+  }
+  if (s.id === 'rorb') {
+    if (dir < 0) b.orb = { s: 'r', t: G.t };
+    else { if (b.orb && b.orb.s === 'l' && G.t - b.orb.t < 3) shot('lorbit', b); b.orb = null; }
+    return;
+  }
+  if (s.id === 'rampEnt') {
+    if (dir >= 0 || b.mode !== 'play') return;
+    const sp = Math.hypot(b.vx, b.vy);
+    if (sp >= 520) { b.mode = 'ramp'; b.rampD = 0; b.rampV = clamp(sp * 0.75, 560, 1100); AU.play('rampEnter'); G.skillOn = false; log('rampin'); }
+    else { b.y = 330 + BR + 1.5; b.vy = Math.abs(b.vy) * 0.35; log('rampfail'); }
+    return;
+  }
+  if (s.id === 'top') {
+    G.lampHit = 0.3;
+    if (G.skillOn && s.i === G.skill) {
+      const v = 500000 * (1 + p.levPlayed); score(v); msg('SKILL SHOT', fmt(v), 2, '#5ff3ff', true); AU.play('skill'); flash('#5ff3ff', 0.8); log('skill');
+    }
+    G.skillOn = false;
+    score(10000); AU.play('lane');
+    if (!p.topLanes[s.i]) { p.topLanes[s.i] = 1; log('top' + s.i); }
+    if (p.topLanes.every(v => v)) {
+      p.topLanes = [0, 0, 0];
+      if (p.bonusX < 6) { p.bonusX++; msg('BONUS ' + p.bonusX + 'X', 'S.E.A. LANES COMPLETE', 1.6, '#5ff3ff'); } else { score(100000); msg('S.E.A. LANES', '100,000', 1.4, '#5ff3ff'); }
+      log('bonusx' + p.bonusX);
+    }
+    return;
+  }
+  if (s.id === 'lane') {
+    score(s.i === 0 || s.i === 3 ? 25000 : 5000); AU.play('lane'); G.skillOn = false;
+    p.diveLanes[s.i] = 1; log('lane' + s.i);
+    if (p.diveLanes.every(v => v)) {
+      p.diveLanes = [0, 0, 0, 0]; score(100000);
+      if (!p.kickback) { p.kickback = true; msg('KICKBACK LIT', 'D.I.V.E. COMPLETE', 1.6, '#7dff5a'); } else msg('D.I.V.E. COMPLETE', '100,000', 1.4, '#7dff5a');
+    }
+  }
+};
+Phys.onHole = function (h, b) {
+  if (G.state !== 'play' || b.mode !== 'play') return;
+  b.mode = 'held'; b.held = h; b.heldT = 1.0; b.x = h.x; b.y = h.y; b.vx = b.vy = 0;
+  G.skillOn = false; AU.play('scoop'); log(h === TB.dock ? 'dockin' : 'scoopin');
+  holeShot(h, b);
+};
+function ejectHole(b) {
+  const h = b.held; b.mode = 'play'; b.held = null; b.holeCd = 0.8; AU.play('eject');
+  if (h === TB.dock) { b.x = h.x - 6; b.y = h.y + 14; b.vx = -150 + rnd(-25, 25); b.vy = 350; }
+  else { b.x = h.x + 6; b.y = h.y + 14; b.vx = 150 + rnd(-25, 25); b.vy = 400; }
+  burst(b.x, b.y, '#9feaff', 10, 160);
+}
+
+// ============================================================
+//  Hi scores (top 10 with initials)
+// ============================================================
+const HS = {
+  list: [],
+  defaults() { return [['KRK', 8000000], ['NEM', 6500000], ['SUB', 5000000], ['ABY', 4000000], ['ANG', 3000000], ['JLY', 2500000], ['WHL', 2000000], ['REF', 1500000], ['SHL', 1000000], ['EEL', 500000]].map(a => ({ n: a[0], s: a[1] })); },
+  load() {
+    let l = null; try { l = JSON.parse(store.get(HI_KEY) || 'null'); } catch (e) { l = null; }
+    this.list = Array.isArray(l) && l.length ? l.filter(e => e && typeof e.s === 'number').slice(0, 10) : this.defaults();
+    while (this.list.length < 10) this.list.push({ n: '---', s: 0 });
+    this.list.sort((a, b) => b.s - a.s);
+  },
+  save() { store.set(HI_KEY, JSON.stringify(this.list)); },
+  qualifies(s) { return s > 0 && s > this.list[9].s; },
+  insert(n, s) { this.list.push({ n, s }); this.list.sort((a, b) => b.s - a.s); this.list.length = 10; this.save(); }
+};
+HS.load();
+const CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ';
+function nextInitials() {
+  if (!G.iniQ.length) { toTitle(); return; }
+  const pi = G.iniQ.shift();
+  G.state = 'initials'; G.initials = { pi, L: [0, 0, 0], pos: 0, score: G.players[pi].score };
+}
+function iniMove(d) { const I = G.initials; if (!I) return; I.L[I.pos] = (I.L[I.pos] + d + CHARS.length) % CHARS.length; AU.play('blip'); }
+function iniSelect() {
+  const I = G.initials; if (!I) return; AU.play('ok'); I.pos++;
+  if (I.pos >= 3) { const n = I.L.map(i => CHARS[i]).join(''); HS.insert(n, I.score); log('hiscore:' + n + ':' + I.score); G.initials = null; nextInitials(); }
+}
+function toTitle() { G.state = 'title'; G.titleT = 0; G.balls = []; G.mode = null; G.mb = null; G.battle = null; G.bonus = null; G.initials = null; }
+
+// ============================================================
+//  Input: keyboard, touch / mouse (pointer events), gamepads
+// ============================================================
+const Input = {
+  kL: false, kR: false, kP: false, tL: 0, tR: 0, tP: 0, pL: false, pR: false, pP: false, ptrs: {},
+  get left() { return this.kL || this.tL > 0 || this.pL; },
+  get right() { return this.kR || this.tR > 0 || this.pR; },
+  get plunge() { return this.kP || this.tP > 0 || this.pP; },
+  clear() {
+    this.kL = this.kR = this.kP = this.pL = this.pR = this.pP = false; this.tL = this.tR = this.tP = 0; this.ptrs = {};
+    G.plunger.held = false; G.plunger.power = 0;
+  }
+};
+const KEYL = ['ShiftLeft', 'KeyZ', 'ArrowLeft'], KEYR = ['ShiftRight', 'Slash', 'ArrowRight'], KEYP = ['Space', 'ArrowDown'];
+let prevL = false, prevR = false, prevP = false;
+function setPause(on) {
+  if (on === G.paused) return;
+  if (on && G.state === 'title') return;
+  G.paused = on;
+  if (on) { Input.clear(); AU.suspend(); log('pause'); } else { AU.resume(); log('resume'); }
+}
+function toggleMute() { AU.setMute(!AU.muted); log(AU.muted ? 'mute' : 'unmute'); }
+function startFromTitle(np) { AU.resume(); newGame(np || G.selNp); AU.play('ok'); }
+function selPlayers(n) { G.selNp = clamp(n, 1, 4); AU.play('blip'); }
+addEventListener('keydown', e => {
+  const c = e.code;
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Slash', 'Tab'].indexOf(c) >= 0) e.preventDefault();
+  AU.resume();
+  if (c === 'KeyM') { if (!e.repeat) toggleMute(); return; }
+  if (G.paused) { if (c === 'KeyP' || c === 'Escape' || c === 'Enter' || c === 'NumpadEnter') setPause(false); return; }
+  if (c === 'KeyP' || c === 'Escape') { if (!e.repeat) setPause(true); return; }
+  if (e.repeat) return;
+  if (G.state === 'title') {
+    if (c === 'Enter' || c === 'NumpadEnter' || c === 'Space') startFromTitle();
+    else if (KEYL.indexOf(c) >= 0) selPlayers(G.selNp - 1);
+    else if (KEYR.indexOf(c) >= 0) selPlayers(G.selNp + 1);
+    else if (/^Digit[1-4]$/.test(c)) selPlayers(+c.slice(5));
+    return;
+  }
+  if (G.state === 'initials') {
+    if (KEYL.indexOf(c) >= 0) iniMove(-1);
+    else if (KEYR.indexOf(c) >= 0) iniMove(1);
+    else if (c === 'Enter' || c === 'Space' || c === 'ArrowDown') iniSelect();
+    else if (/^Key[A-Z]$/.test(c)) { G.initials.L[G.initials.pos] = CHARS.indexOf(c.slice(3)); iniSelect(); }
+    return;
+  }
+  if (G.state === 'gameover') { if (c === 'Enter' || c === 'Space') G.gameOverT = Math.min(G.gameOverT, 0.2); }
+  if (KEYL.indexOf(c) >= 0) Input.kL = true;
+  if (KEYR.indexOf(c) >= 0) Input.kR = true;
+  if (KEYP.indexOf(c) >= 0) Input.kP = true;
+  if (c === 'KeyX') nudge(1, 0);
+  if (c === 'KeyC') nudge(-1, 0);
+  if (c === 'ArrowUp') nudge(0, -1);
+});
+addEventListener('keyup', e => {
+  const c = e.code;
+  if (KEYL.indexOf(c) >= 0) Input.kL = false;
+  if (KEYR.indexOf(c) >= 0) Input.kR = false;
+  if (KEYP.indexOf(c) >= 0) Input.kP = false;
+});
+addEventListener('blur', () => Input.clear());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { Input.clear(); if (G.state !== 'title') setPause(true); else AU.suspend(); }
+  else if (G.state === 'title') AU.resume();
+});
+
+// touch / mouse: big zones. Left half = left flipper, right half = right flipper,
+// lower area = plunger while a ball waits in the shooter lane.
+function inRect(x, y, r) { return r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+const UI = { pause: null, mute: null, np: [], start: null };
+function ptrDown(e) {
+  e.preventDefault(); AU.resume();
+  const x = e.clientX, y = e.clientY;
+  try { cv.setPointerCapture && cv.setPointerCapture(e.pointerId); } catch (er) { }
+  if (G.paused) { setPause(false); return; }
+  if (inRect(x, y, UI.mute)) { toggleMute(); return; }
+  if (inRect(x, y, UI.pause) && G.state !== 'title') { setPause(true); return; }
+  if (G.state === 'title') {
+    for (let i = 0; i < UI.np.length; i++) if (inRect(x, y, UI.np[i])) { selPlayers(i + 1); return; }
+    if (inRect(x, y, UI.start)) { startFromTitle(); return; }
+    return;
+  }
+  if (G.state === 'initials') {
+    if (y > innerHeight * 0.72) iniSelect(); else if (x < innerWidth / 2) iniMove(-1); else iniMove(1);
+    return;
+  }
+  if (G.state === 'gameover') { G.gameOverT = Math.min(G.gameOverT, 0.2); return; }
+  let role;
+  if (G.state === 'play' && laneBall() && y > innerHeight * 0.62 && !G.plunger.auto) role = 'P';
+  else role = x < innerWidth / 2 ? 'L' : 'R';
+  Input.ptrs[e.pointerId] = role;
+  if (role === 'L') Input.tL++; else if (role === 'R') Input.tR++; else Input.tP++;
+}
+function ptrUp(e) {
+  const role = Input.ptrs[e.pointerId]; if (!role) return;
+  delete Input.ptrs[e.pointerId];
+  if (role === 'L') Input.tL = Math.max(0, Input.tL - 1); else if (role === 'R') Input.tR = Math.max(0, Input.tR - 1); else Input.tP = Math.max(0, Input.tP - 1);
+}
+cv.addEventListener('pointerdown', ptrDown, { passive: false });
+cv.addEventListener('pointerup', ptrUp); cv.addEventListener('pointercancel', ptrUp); cv.addEventListener('lostpointercapture', ptrUp);
+cv.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
+cv.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+cv.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+// gamepads / arcade sticks (standard mapping). Every pad drives the player who is up;
+// pads never add players: the count is chosen on the start screen (D-pad or keys).
+const padPrev = {};
+function pollPads() {
+  let pads = [];
+  try { pads = navigator.getGamepads ? navigator.getGamepads() : []; } catch (e) { pads = []; }
+  let L = false, R = false, Pl = false;
+  for (const gp of pads || []) {
+    if (!gp || !gp.connected) continue;
+    const bt = i => !!(gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.5));
+    const prev = padPrev[gp.index] || (padPrev[gp.index] = { b: [], ax: [0, 0, 0, 0] });
+    const edge = i => bt(i) && !prev.b[i];
+    const l = bt(4) || bt(6), r = bt(5) || bt(7), a = bt(0);
+    if (edge(9)) { if (G.paused) setPause(false); else if (G.state === 'title') startFromTitle(); else if (G.state === 'play' || G.state === 'bonus') setPause(true); }
+    else if (G.paused) { if (edge(0)) setPause(false); }
+    else if (G.state === 'title') {
+      if (edge(14)) selPlayers(G.selNp - 1);
+      if (edge(15)) selPlayers(G.selNp + 1);
+      if (edge(0)) startFromTitle();
+    } else if (G.state === 'initials') {
+      if (edge(4) || edge(6) || edge(14)) iniMove(-1);
+      if (edge(5) || edge(7) || edge(15)) iniMove(1);
+      if (edge(0)) iniSelect();
+    } else if (G.state === 'gameover') { if (edge(0)) G.gameOverT = Math.min(G.gameOverT, 0.2); }
+    else {
+      L = L || l; R = R || r; Pl = Pl || a;
+      const ax = gp.axes || [];
+      for (let k = 0; k < 4; k += 2) {
+        const x = ax[k] || 0, y = ax[k + 1] || 0;
+        if (Math.abs(x) > 0.75 && Math.abs(prev.ax[k]) <= 0.75) nudge(x < 0 ? 1 : -1, 0);
+        if (y < -0.75 && (prev.ax[k + 1] || 0) >= -0.75) nudge(0, -1);
+      }
+    }
+    for (let i = 0; i < gp.buttons.length; i++) prev.b[i] = bt(i);
+    prev.ax = (gp.axes || []).slice(0, 4);
+  }
+  Input.pL = L; Input.pR = R; Input.pP = Pl;
+}
+
+// ============================================================
+//  Update
+// ============================================================
+let physAcc = 0;
+function musicFor() {
+  if (G.state === 'title' || G.state === 'initials') return 'title';
+  if (G.state !== 'play') return G.state === 'gameover' ? 'none' : 'main';
+  if (G.tilted) return 'none';
+  if (G.mb === 'lev') return 'wizard';
+  if (G.battle) return 'kraken';
+  if (G.mb) return 'multi';
+  if (G.mode) return 'mode';
+  return 'main';
+}
+function update(dt) {
+  G.t += dt; G.titleT += dt; G.lampT += dt;
+  pollPads();
+  if (G.paused) return;
+  for (let i = G.msgs.length - 1; i >= 0 && i >= 0; i--) { }
+  if (G.msgs.length) { const m = G.msgs[0]; m.t += dt; if (m.t >= m.dur) G.msgs.shift(); }
+  for (const q of G.parts) { q.t += dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vy += 120 * dt; q.vx *= 0.97; }
+  G.parts = G.parts.filter(q => q.t < q.life);
+  G.flash = Math.max(0, G.flash - dt * 1.6); G.shake = Math.max(0, G.shake - dt);
+  for (const c of COLS) if (c.flash) c.flash = Math.max(0, c.flash - dt);
+  MUS.set(musicFor());
+  const lOn = Input.left, rOn = Input.right;
+  if (G.state === 'play') updatePlay(dt, lOn, rOn);
+  else {
+    Phys.flippers[0].on = G.state === 'title' ? false : lOn; Phys.flippers[1].on = G.state === 'title' ? false : rOn;
+    Phys.flippers[0].update(dt); Phys.flippers[1].update(dt);
+    if (G.state === 'bonus') updateBonus(dt, lOn && rOn);
+    if (G.state === 'gameover') { G.gameOverT -= dt; if (G.gameOverT <= 0) nextInitials(); }
+  }
+  prevL = lOn; prevR = rOn;
+}
+function updateBonus(dt, fast) {
+  const B = G.bonus; if (!B) return;
+  if (B.tilt) { G.endBallT -= dt; if (G.endBallT <= 0) finishBonus(); return; }
+  B.t += dt;
+  const step = fast ? 0.1 : 0.62;
+  if (!B.done && B.t >= step) { B.t = 0; B.i++; AU.play('bonus'); if (B.i > B.lines.length + 1) { B.done = true; B.hold = 1.2; } }
+  if (B.done) { B.hold -= dt; if (B.hold <= 0 || fast && B.hold < 0.8) finishBonus(); }
+}
+function aiFlip(f) {
+  for (const b of G.balls) {
+    if (b.mode !== 'play') continue;
+    const mx = f.side ? 330 : 238;
+    if (Math.abs(b.x - mx) < 62 && b.y > 925 && b.y < 1015 && (b.vy > 40 || b.vx * b.vx + b.vy * b.vy < 900)) return true;
+  }
+  return false;
+}
+function updatePlay(dt, lOn, rOn) {
+  const p = P();
+  if (G.ai) {
+    G.aiCd = G.aiCd || [0, 0];
+    for (let i = 0; i < 2; i++) {
+      if (G.aiT[i] > 0) G.aiT[i] -= dt; else if (G.aiCd[i] > 0) G.aiCd[i] -= dt;
+      else if (aiFlip(Phys.flippers[i])) { G.aiT[i] = 0.14 + Math.random() * 0.06; G.aiCd[i] = 0.3; }
+    }
+    lOn = lOn || G.aiT[0] > 0; rOn = rOn || G.aiT[1] > 0;
+    if (laneBall() && !G.plunger.held && !G.plunger.auto) { G.plunger.held = true; G.plunger.aiHold = rnd(0.2, 1.1); G.plunger.power = 0; }
+  }
+  // lane change on flipper press (rotates the lit top and D.I.V.E. lanes, and the skill-shot lane)
+  if (!G.tilted) {
+    if (lOn && !prevL) { AU.play('flip'); p.topLanes.push(p.topLanes.shift()); p.diveLanes.push(p.diveLanes.shift()); if (G.skillOn && laneBall()) G.skill = (G.skill + 2) % 3; }
+    if (rOn && !prevR) { AU.play('flip'); p.topLanes.unshift(p.topLanes.pop()); p.diveLanes.unshift(p.diveLanes.pop()); if (G.skillOn && laneBall()) G.skill = (G.skill + 1) % 3; }
+    if (!lOn && prevL) AU.play('flipDown'); if (!rOn && prevR) AU.play('flipDown');
+  }
+  Phys.flippers[0].on = !G.tilted && lOn; Phys.flippers[1].on = !G.tilted && rOn;
+  // plunger
+  const pl = G.plunger, pressing = Input.plunge && !G.ai;
+  if (G.ai && pl.held) { pl.aiHold -= dt; if (pl.aiHold <= 0) { launch(pl.power); pl.held = false; pl.power = 0; } else pl.power = Math.min(1, pl.power + dt / 0.9); }
+  else if (pressing) { if (!pl.held) { pl.held = true; pl.power = 0; } pl.power = Math.min(1, pl.power + dt / 0.9); }
+  else if (pl.held) { launch(pl.power); pl.held = false; pl.power = 0; }
+  if (pl.auto > 0) { pl.auto -= dt; if (pl.auto <= 0) { pl.auto = 0; launch(0.92); } }
+  if (G.launchQ > 0) { G.launchT -= dt; if (G.launchT <= 0 && !laneBall()) { G.launchQ--; serveBall(true); G.launchT = 1.0; } }
+  // physics substeps
+  physAcc += dt; let n = 0;
+  while (physAcc >= DT && n < 80) {
+    physAcc -= DT; n++;
+    substep(DT, n === 1 ? G.nudgeV : null);
+    if (G.state !== 'play') { physAcc = 0; break; }
+  }
+  G.nudgeV = null;
+  if (G.state !== 'play') return;
+  // timers
+  if (G.ballSave > 0) { G.ballSave -= dt; if (G.ballSave <= 0) { G.ballSave = 0; G.saveGrace = 1.2; } }
+  else if (G.saveGrace > 0) G.saveGrace -= dt;
+  G.tiltMeter = Math.max(0, G.tiltMeter - 0.7 * dt);
+  if (G.skillOn && !laneBall()) { G.skillT += dt; if (G.skillT > 6) G.skillOn = false; }
+  // sonar spinner
+  G.spinAng += G.spinVel * dt; G.spinVel *= Math.pow(0.25, dt);
+  if (G.spinQ > 0) {
+    G.spinT -= dt;
+    while (G.spinT <= 0 && G.spinQ > 0) {
+      G.spinQ--; G.spinT += 0.045; p.b.spins++; score(2500);
+      AU.play('spin'); if (G.mode) modeProgress('spinner');
+      if (p.b.spins % 25 === 0 && !p.kickback) { p.kickback = true; msg('KICKBACK LIT', 'SONAR LOCK', 1.4, '#7dff5a'); }
+    }
+  } else G.spinT = 0;
+  // held balls (scoop, sub dock, kraken)
+  for (const b of G.balls) {
+    if (b.mode !== 'held') continue;
+    b.heldT -= dt;
+    if (b.held === 'kraken' && G.grabAnim) G.grabAnim.t += dt;
+    if (b.heldT <= 0) { if (b.held === 'kraken') krakenRelease(b); else ejectHole(b); }
+  }
+  // mode timer
+  if (G.mode) {
+    const active = G.balls.some(b => (b.mode === 'play' && !(b.x > 548 && b.y > 985)) || b.mode === 'ramp');
+    if (active) {
+      const before = Math.ceil(G.mode.t); G.mode.t -= dt; const after = Math.ceil(G.mode.t);
+      if (after !== before && after <= 5 && after > 0) AU.play('blip');
+      if (G.mode.def.id === 'angler') { G.mode.moveT -= dt; if (G.mode.moveT <= 0) { G.mode.moveT = 3.5; G.mode.lit = [pickOther(G.mode.lit[0])]; } }
+      if (G.mode.t <= 0) endMode(false);
+    }
+  }
+  // ball search: a ball that sits still on the playfield gets a gentle kick
+  for (const b of G.balls) {
+    if (b.mode !== 'play' || (b.x > 548 && b.y > 985)) { b.still = 0; continue; }
+    if (b.vx * b.vx + b.vy * b.vy < 36) { b.still += dt; if (b.still > 3) { b.still = 0; b.vy = -650; b.vx = rnd(-220, 220); G.searches++; log('search@' + (b.x | 0) + ',' + (b.y | 0)); } }
+    else b.still = 0;
+  }
+}
+function substep(dt, nudgeV) {
+  const p = P();
+  Phys.flippers[0].update(dt); Phys.flippers[1].update(dt);
+  for (const b of G.balls) {
+    if (b.mode === 'play') {
+      Phys.stepBall(b, dt, nudgeV);
+      if (b.mode !== 'play') continue;
+      if (!G.tilted && p.kickback && b.x < 64 && b.y > 960 && b.vy > 0) {
+        b.vy = -1750; b.vx = 25; p.kickback = false; AU.play('kick'); msg('KICKBACK', '', 1, '#7dff5a'); burst(42, 990, '#7dff5a', 16, 300); log('kickback');
+      }
+      if (b.x < 4 || b.x > 596 || b.y < 4) { G.oob++; log('oob'); b.x = TB.plungeRest.x; b.y = TB.plungeRest.y; b.vx = b.vy = 0; }
+      if (b.y > 1125) { drainBall(b); if (G.state !== 'play') return; }
+    } else if (b.mode === 'ramp') {
+      const f = b.rampD / TB.rampTotal;
+      b.rampV += (f < 0.35 ? -380 : 520) * dt; b.rampV = clamp(b.rampV, 360, 1300);
+      b.rampD += b.rampV * dt;
+      const q = rampPoint(b.rampD); b.px = b.x; b.py = b.y; b.x = q[0]; b.y = q[1];
+      if (b.rampD >= TB.rampTotal) {
+        b.mode = 'play'; b.vx = 0; b.vy = 380; b.inRoll = {}; b.orb = null;
+        shot('ramp', b);
+      }
+    }
+  }
+  Phys.ballBall(G.balls);
+  if (G.balls.some(b => b.mode === 'gone')) G.balls = G.balls.filter(b => b.mode !== 'gone');
+}
+
+// ============================================================
+//  Rendering: neon playfield, DMD, backglass, overlays
+// ============================================================
+let DPR = 1, VW = 800, VH = 600;
+const LY = { s: 1, ox: 0, oy: 0, land: false, dmd: { x: 0, y: 0, w: 512, h: 128 }, bg: null, info: null };
+let stat = null, dmdMask = null, bgArt = null;
+const dmdC = document.createElement('canvas'); dmdC.width = 128; dmdC.height = 32; const dctx = dmdC.getContext('2d');
+const DMDCOL = '#38f2ff', DMDOFF = '#06181d';
+function hexA(h, a) { const n = parseInt(h.slice(1), 16); return 'rgba(' + (n >> 16 & 255) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')'; }
+const glowCache = {};
+function glowSprite(col) {
+  if (glowCache[col]) return glowCache[col];
+  const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, hexA(col, 0.9)); gr.addColorStop(0.25, hexA(col, 0.45)); gr.addColorStop(0.6, hexA(col, 0.12)); gr.addColorStop(1, hexA(col, 0));
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64); glowCache[col] = c; return c;
+}
+function glow(c, x, y, r, col, a) { c.globalAlpha = a === undefined ? 1 : a; c.drawImage(glowSprite(col), x - r, y - r, r * 2, r * 2); c.globalAlpha = 1; }
+const ballSpr = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(24, 22, 2, 32, 32, 31);
+  gr.addColorStop(0, '#ffffff'); gr.addColorStop(0.25, '#e6f6ff'); gr.addColorStop(0.6, '#7d95a8'); gr.addColorStop(0.85, '#2a3a48'); gr.addColorStop(1, '#0c141c');
+  g.fillStyle = gr; g.beginPath(); g.arc(32, 32, 31, 0, TAU); g.fill();
+  g.strokeStyle = 'rgba(95,243,255,0.55)'; g.lineWidth = 2; g.beginPath(); g.arc(32, 32, 30, 0.3, 2.2); g.stroke();
+  return c;
+})();
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2); VW = Math.max(200, innerWidth); VH = Math.max(200, innerHeight);
+  cv.width = Math.round(VW * DPR); cv.height = Math.round(VH * DPR); cv.style.width = VW + 'px'; cv.style.height = VH + 'px';
+  const land = VW > VH * 0.95; LY.land = land;
+  if (!land) {
+    const dh = Math.round(clamp(VW * 0.2, 56, VH * 0.14));
+    const s = Math.min(VW / W, (VH - dh - 4) / H);
+    LY.s = s; LY.ox = (VW - W * s) / 2; LY.oy = dh + 2 + Math.max(0, (VH - dh - 4 - H * s) / 2);
+    const bw = Math.round(clamp(dh * 0.62, 40, 56));
+    const dw = Math.min(VW - 2 * (bw + 14), (dh - 8) * 4), dhh = dw / 4;
+    LY.dmd = { x: (VW - dw) / 2, y: (dh - dhh) / 2 + 1, w: dw, h: dhh };
+    UI.pause = { x: 6, y: (dh - bw) / 2, w: bw, h: bw }; UI.mute = { x: VW - bw - 6, y: (dh - bw) / 2, w: bw, h: bw };
+    LY.bg = null; LY.info = null;
+  } else {
+    const s = (VH - 4) / H; LY.s = s; LY.ox = (VW - W * s) / 2; LY.oy = 2;
+    const side = LY.ox;
+    if (side >= 120) {
+      LY.bg = { x: 0, y: 0, w: side, h: VH }; LY.info = { x: LY.ox + W * s, y: 0, w: side, h: VH };
+      const dw = Math.min(side - 24, 560); LY.dmd = { x: LY.info.x + (side - dw) / 2, y: Math.max(10, VH * 0.04), w: dw, h: dw / 4 };
+      const bw = 54; UI.pause = { x: LY.info.x + side / 2 - bw - 10, y: LY.dmd.y + LY.dmd.h + 14, w: bw, h: bw }; UI.mute = { x: LY.info.x + side / 2 + 10, y: LY.dmd.y + LY.dmd.h + 14, w: bw, h: bw };
+    } else {
+      LY.bg = null; LY.info = null; const dw = Math.min(W * s * 0.8, 360); LY.dmd = { x: (VW - dw) / 2, y: 4, w: dw, h: dw / 4 };
+      UI.pause = { x: 4, y: 4, w: 46, h: 46 }; UI.mute = { x: VW - 50, y: 4, w: 46, h: 46 };
+    }
+  }
+  buildStatic(); buildMask(); buildBgArt();
+}
+function buildMask() {
+  const d = LY.dmd, w = Math.max(1, Math.round(d.w * DPR)), h = Math.max(1, Math.round(d.h * DPR));
+  dmdMask = document.createElement('canvas'); dmdMask.width = w; dmdMask.height = h;
+  const m = dmdMask.getContext('2d'); m.fillStyle = '#020607'; m.fillRect(0, 0, w, h);
+  m.globalCompositeOperation = 'destination-out';
+  const cw = w / 128, ch = h / 32, r = Math.min(cw, ch) * 0.42;
+  m.beginPath();
+  for (let y = 0; y < 32; y++) for (let x = 0; x < 128; x++) { m.moveTo((x + 0.5) * cw + r, (y + 0.5) * ch); m.arc((x + 0.5) * cw, (y + 0.5) * ch, r, 0, TAU); }
+  m.fill();
+}
+
+// ---------- static playfield art (rebuilt on resize) ----------
+function wallPath(c, col) {
+  c.beginPath();
+  if (col.t === 0) { c.moveTo(col.x1, col.y1); c.lineTo(col.x2, col.y2); }
+  else if (col.t === 1) c.arc(col.cx, col.cy, col.R, col.a0, col.a1);
+  else c.arc(col.x, col.y, col.r, 0, TAU);
+}
+function buildStatic() {
+  const s = LY.s * DPR; stat = document.createElement('canvas');
+  stat.width = Math.max(1, Math.round(W * s)); stat.height = Math.max(1, Math.round(H * s));
+  const c = stat.getContext('2d'); c.setTransform(s, 0, 0, s, 0, 0);
+  // water column: abyss at the top, shallows near the flippers
+  const bg = c.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#02020c'); bg.addColorStop(0.3, '#070a2a'); bg.addColorStop(0.62, '#06244a'); bg.addColorStop(1, '#0a4a6e');
+  c.fillStyle = bg; c.beginPath(); c.moveTo(20, 1100); c.lineTo(20, 300); c.arc(299, 300, 279, Math.PI, TAU); c.lineTo(578, 1100); c.closePath(); c.fill();
+  // light shafts from the surface
+  c.save(); c.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 6; i++) {
+    const x = 60 + i * 95, g = c.createLinearGradient(0, 1100, 0, 420);
+    g.addColorStop(0, 'rgba(120,220,255,0.10)'); g.addColorStop(1, 'rgba(120,220,255,0)');
+    c.fillStyle = g; c.beginPath(); c.moveTo(x - 30, 1100); c.lineTo(x + 30, 1100); c.lineTo(x + 70 + i * 6, 420); c.lineTo(x + 40 + i * 6, 420); c.fill();
+  }
+  c.restore();
+  // depth bands
+  c.font = 'bold 11px ' + FONT; c.textAlign = 'center';
+  const bands = [[980, 0], [800, 1], [560, 2], [250, 3]];
+  for (const [y, z] of bands) { c.fillStyle = hexA(ZONES[z].col, 0.10); c.fillRect(22, y - 1, 26, 2); }
+  // bioluminescent specks (deterministic)
+  let seed = 7; const rr = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 160; i++) {
+    const x = 25 + rr() * 550, y = 30 + rr() * 1060, r = 0.6 + rr() * 1.6;
+    const col = ['#5ff3ff', '#4dffa8', '#b388ff', '#ff6bd5'][(rr() * 4) | 0];
+    c.fillStyle = hexA(col, 0.18 + rr() * 0.3); c.beginPath(); c.arc(x, y, r, 0, TAU); c.fill();
+  }
+  // seabed: rocks and kelp near the flippers
+  c.fillStyle = '#052233';
+  c.beginPath(); c.moveTo(20, 1100); for (let x = 20; x <= 578; x += 20) c.lineTo(x, 1072 + Math.sin(x * 0.05) * 8 + Math.sin(x * 0.13) * 5); c.lineTo(578, 1100); c.fill();
+  c.lineCap = 'round';
+  for (const [x, h] of [[120, 120], [138, 90], [440, 110], [458, 80], [300, 60]]) {
+    c.strokeStyle = 'rgba(77,255,168,0.16)'; c.lineWidth = 4; c.beginPath(); c.moveTo(x, 1080);
+    for (let k = 1; k <= 8; k++) c.lineTo(x + Math.sin(k * 0.9) * 8, 1080 - h * k / 8); c.stroke();
+  }
+  // a sunken wreck silhouette in the mid-field
+  c.fillStyle = 'rgba(40,60,90,0.35)'; c.beginPath(); c.moveTo(380, 560); c.lineTo(470, 545); c.lineTo(460, 575); c.lineTo(392, 585); c.closePath(); c.fill();
+  c.fillRect(415, 520, 4, 28); c.fillRect(440, 512, 3, 34);
+  // apron
+  c.fillStyle = '#041018'; c.beginPath(); c.moveTo(20, 1100); c.lineTo(20, 1060); c.lineTo(200, 1100); c.fill();
+  c.beginPath(); c.moveTo(548, 1100); c.lineTo(548, 1060); c.lineTo(368, 1100); c.fill();
+  // walls with glow
+  c.lineCap = 'round'; c.lineJoin = 'round';
+  const neon = (col, w, blur) => { c.strokeStyle = col; c.lineWidth = w; c.shadowColor = col; c.shadowBlur = blur; };
+  // island fill
+  c.fillStyle = 'rgba(10,30,60,0.9)'; c.beginPath(); c.moveTo(210, 330); c.lineTo(240, 345); c.lineTo(240, 412); c.lineTo(214, 428); c.closePath(); c.fill();
+  c.beginPath(); c.moveTo(100, 815); c.lineTo(100, 895); c.lineTo(162, 928); c.closePath(); c.fill();
+  c.beginPath(); c.moveTo(468, 815); c.lineTo(468, 895); c.lineTo(406, 928); c.closePath(); c.fill();
+  for (const col of COLS) {
+    if (col.kind === 'bumper' || col.kind === 'kraken' || col.kind === 'drop' || col.kind === 'standup' || col.kind === 'sling' || col.kind === 'gate') continue;
+    if (col.kind === 'rubber') { neon('#ff6bd5', 2.5, 8); wallPath(c, col); c.stroke(); continue; }
+    if (col.t === 2) { c.fillStyle = '#9feaff'; c.shadowColor = '#5ff3ff'; c.shadowBlur = 8; wallPath(c, col); c.fill(); continue; }
+    neon('#3fd8ff', 3.2, 12); wallPath(c, col); c.stroke();
+    c.shadowBlur = 0; c.strokeStyle = 'rgba(220,250,255,0.8)'; c.lineWidth = 1; wallPath(c, col); c.stroke();
+  }
+  c.shadowBlur = 0;
+  // shooter lane gate
+  c.strokeStyle = 'rgba(255,211,74,0.7)'; c.lineWidth = 2; c.beginPath(); c.moveTo(548, 352); c.lineTo(578, 305); c.stroke();
+  // labels
+  c.fillStyle = 'rgba(159,234,255,0.55)'; c.font = 'bold 9px ' + FONT; c.textAlign = 'center';
+  c.save(); c.translate(42, 600); c.rotate(-Math.PI / 2); c.fillText('SONAR ORBIT', 0, 0); c.restore();
+  c.save(); c.translate(526, 600); c.rotate(Math.PI / 2); c.fillText('WHALE ORBIT', 0, 0); c.restore();
+  c.save(); c.translate(563, 820); c.rotate(-Math.PI / 2); c.fillText('LAUNCH  ▲', 0, 0); c.restore();
+  c.fillStyle = 'rgba(159,234,255,0.4)'; c.font = 'bold 8px ' + FONT;
+  c.fillText('OUT', 42, 885); c.fillText('IN', 82, 885); c.fillText('IN', 486, 885); c.fillText('OUT', 526, 885);
+  // apron title
+  c.font = '900 22px ' + FONT; c.fillStyle = '#5ff3ff'; c.shadowColor = '#5ff3ff'; c.shadowBlur = 12;
+  c.fillText('KRAKEN DEEP', 284, 1092); c.shadowBlur = 0;
+}
+function buildBgArt() {
+  bgArt = null; if (!LY.bg) return;
+  const b = LY.bg; bgArt = document.createElement('canvas'); bgArt.width = Math.round(b.w * DPR); bgArt.height = Math.round(b.h * DPR);
+  const c = bgArt.getContext('2d'); c.scale(DPR, DPR);
+  const g = c.createLinearGradient(0, 0, 0, b.h); g.addColorStop(0, '#04031a'); g.addColorStop(0.6, '#071a3a'); g.addColorStop(1, '#03253f');
+  c.fillStyle = g; c.fillRect(0, 0, b.w, b.h);
+  let seed = 3; const rr = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 90; i++) { c.fillStyle = hexA(['#5ff3ff', '#b388ff', '#ff6bd5'][i % 3], 0.2 + rr() * 0.4); c.beginPath(); c.arc(rr() * b.w, rr() * b.h, 0.6 + rr() * 1.8, 0, TAU); c.fill(); }
+  const fs = Math.min(b.w * 0.17, 54, b.h * 0.09);
+  c.textAlign = 'center'; c.font = '900 ' + fs + 'px ' + FONT;
+  c.shadowColor = '#ff4fd8'; c.shadowBlur = 22; c.fillStyle = '#ffd6f6'; c.fillText('KRAKEN', b.w / 2, b.h * 0.1 + fs * 0.8);
+  c.shadowColor = '#38f2ff'; c.fillStyle = '#d8fbff'; c.fillText('DEEP', b.w / 2, b.h * 0.1 + fs * 1.75);
+  c.shadowBlur = 0;
+  const top = b.h * 0.1 + fs * 2 + 10, k = Math.max(0.3, Math.min(b.w / 150, 1.9, (b.h * 0.62 - 24 - top) / 125));
+  drawKraken(c, b.w / 2, top + 52 * k, k, 0.6, 1);
+}
+
+// ---------- shared drawings ----------
+function drawKraken(c, x, y, k, t, mood) {
+  c.save(); c.translate(x, y); c.scale(k, k);
+  const eye = mood >= 2 ? '#ff2a2a' : mood >= 1 ? '#ff4fd8' : '#ffd34a';
+  c.lineCap = 'round';
+  const tent = [[100, 52], [140, 60], [172, 54], [80, 52], [40, 60], [8, 54]];
+  for (let i = 0; i < 6; i++) {
+    const [deg, L] = tent[i], a = deg * D2R, bx = (i < 3 ? -12 : 12) + (i % 3) * (i < 3 ? -3 : 3), by = 14;
+    let px = bx, py = by;
+    for (let s = 1; s <= 12; s++) {
+      const u = s / 12, wv = Math.sin(t * 2.2 + u * 6 + i * 1.3) * 9 * u;
+      const nx = bx + Math.cos(a) * L * u - Math.sin(a) * wv, ny = by + Math.sin(a) * L * u + Math.cos(a) * wv;
+      c.strokeStyle = s % 3 === 0 ? '#ff8ce6' : '#b03cc8'; c.lineWidth = 9 * (1 - u) + 2;
+      c.beginPath(); c.moveTo(px, py); c.lineTo(nx, ny); c.stroke(); px = nx; py = ny;
+    }
+  }
+  const g = c.createRadialGradient(-8, -22, 4, 0, -8, 46);
+  g.addColorStop(0, '#ff9cf0'); g.addColorStop(0.45, '#a12bc4'); g.addColorStop(1, '#3a0a5c');
+  c.fillStyle = g; c.beginPath(); c.ellipse(0, -16, 27, 36, 0, 0, TAU); c.fill();
+  c.beginPath(); c.arc(0, 2, 27, 0, TAU); c.fill();
+  c.fillStyle = 'rgba(95,243,255,0.75)'; for (const [sx, sy] of [[-10, -34], [8, -40], [14, -22], [-16, -16], [2, -26]]) { c.beginPath(); c.arc(sx, sy, 2.4, 0, TAU); c.fill(); }
+  for (const ex of [-11, 11]) {
+    c.fillStyle = eye; c.shadowColor = eye; c.shadowBlur = 10; c.beginPath(); c.ellipse(ex, 2, 7, 6, 0, 0, TAU); c.fill(); c.shadowBlur = 0;
+    c.fillStyle = '#12001a'; c.beginPath(); c.ellipse(ex, 2, 1.8, 5, 0, 0, TAU); c.fill();
+  }
+  c.restore();
+}
+function drawJelly(c, x, y, r, t, f, i) {
+  const col = ['#ff6bd5', '#b388ff', '#5ff3ff'][i % 3];
+  glow(c, x, y, r * 2.2, col, 0.45 + f * 2);
+  c.strokeStyle = hexA(col, 0.7); c.lineWidth = 1.6;
+  for (let k = 0; k < 5; k++) {
+    const sx = x - r * 0.6 + k * r * 0.3; c.beginPath(); c.moveTo(sx, y + 2);
+    for (let s = 1; s <= 4; s++) c.lineTo(sx + Math.sin(t * 3 + k + s) * 3, y + 2 + s * 5);
+    c.stroke();
+  }
+  const g = c.createRadialGradient(x - r * 0.3, y - r * 0.4, 2, x, y, r);
+  g.addColorStop(0, '#ffffff'); g.addColorStop(0.35, hexA(col, 0.9)); g.addColorStop(1, hexA(col, 0.25));
+  c.fillStyle = g; c.beginPath(); c.arc(x, y, r * (1 + f * 0.6), Math.PI, TAU); c.quadraticCurveTo(x + r * 0.5, y + r * 0.35, x, y + r * 0.2); c.quadraticCurveTo(x - r * 0.5, y + r * 0.35, x - r, y); c.fill();
+  c.strokeStyle = f > 0 ? '#ffffff' : col; c.lineWidth = 2; c.beginPath(); c.arc(x, y, r, 0, TAU); c.stroke();
+}
+function lampOn(blink) { return !blink || ((G.lampT * 5) | 0) % 2 === 0; }
+function lamp(c, x, y, r, col, on, label, lc) {
+  if (on) { glow(c, x, y, r * 3, col, 0.8); c.fillStyle = col; } else c.fillStyle = hexA(col, 0.16);
+  c.beginPath(); c.arc(x, y, r, 0, TAU); c.fill();
+  c.strokeStyle = hexA(col, on ? 1 : 0.45); c.lineWidth = 1.2; c.stroke();
+  if (label) { c.fillStyle = on ? (lc || '#001018') : hexA(col, 0.6); c.font = 'bold ' + Math.round(r * 1.1) + 'px ' + FONT; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(label, x, y + 0.5); c.textBaseline = 'alphabetic'; }
+}
+function arrowLamp(c, x, y, ang, col, on) {
+  c.save(); c.translate(x, y); c.rotate(ang);
+  if (on) glow(c, 0, 0, 36, col, 0.9);
+  c.fillStyle = on ? col : hexA(col || '#5ff3ff', 0.13); c.strokeStyle = hexA(col || '#5ff3ff', on ? 1 : 0.35); c.lineWidth = 1.2;
+  c.beginPath(); c.moveTo(0, -18); c.lineTo(13, 6); c.lineTo(5, 3); c.lineTo(5, 14); c.lineTo(-5, 14); c.lineTo(-5, 3); c.lineTo(-13, 6); c.closePath(); c.fill(); c.stroke();
+  c.restore();
+}
+function shotLampState(name) {
+  const p = G.players[G.cur]; if (!p || G.state !== 'play') return null;
+  if (G.mb === 'lev' && name !== 'kraken') return ['#ff4fd8', true];
+  if (G.mb === 'lev' && name === 'kraken') return ['#ffd34a', true];
+  if (G.battle && name === 'kraken') return ['#ff2a2a', true];
+  if (G.jp) { if (name === 'dock' && G.jp.superLit) return ['#ffd34a', true]; if (G.jp.lit.indexOf(name) >= 0) return ['#ffd34a', false]; }
+  if (G.mode && G.mode.lit.indexOf(name) >= 0) return [G.mode.def.col, true];
+  if (name === 'scoop') { if (p.levLit) return ['#ff4fd8', true]; if (p.xbLit) return ['#ffd34a', true]; if (p.modeLit && p.modeNext < 4 && !G.mode) return [MODES[p.modeNext].col, true]; }
+  if (name === 'dock' && p.lockLit) return ['#ffd34a', true];
+  if (name === 'kraken' && TB.drops.every(d => !d.up)) return ['#ff4fd8', true];
+  if (G.t - G.combo.t < 3 && G.combo.n >= 1 && (name === 'lorbit' || name === 'rorbit' || name === 'ramp')) return ['#5ff3ff', true];
+  return null;
+}
+
+// ---------- the table, each frame ----------
+const amb = []; for (let i = 0; i < 36; i++) amb.push({ x: 30 + Math.random() * 520, y: Math.random() * 1100, r: 1 + Math.random() * 2.5, v: 15 + Math.random() * 30, ph: Math.random() * 6 });
+function drawTable(c) {
+  const t = G.t, p = G.players[G.cur];
+  c.drawImage(stat, 0, 0, W, H);
+  // ambient bubbles
+  c.strokeStyle = 'rgba(159,234,255,0.35)'; c.lineWidth = 0.8;
+  for (const a of amb) { a.y -= a.v * (1 / 60); if (a.y < 20) { a.y = 1090; a.x = 30 + Math.random() * 520; } c.beginPath(); c.arc(a.x + Math.sin(t + a.ph) * 4, a.y, a.r, 0, TAU); c.stroke(); }
+  c.globalCompositeOperation = 'lighter';
+  // shot arrows
+  for (const s of SHOTS) { const L = SHOTLAMP[s], st = shotLampState(s); arrowLamp(c, L[0], L[1], L[2], st ? st[0] : '#5ff3ff', st ? lampOn(st[1]) : false); }
+  // center inserts: bonus X, modes, depth gauge, leviathan
+  const att = G.state !== 'play';
+  const ph = (G.lampT * 3) | 0;
+  for (let i = 0; i < 5; i++) lamp(c, 224 + i * 30, 610, 10, '#5ff3ff', att ? (ph + i) % 5 === 0 : p && p.bonusX >= i + 2, (i + 2) + 'X');
+  for (let i = 0; i < 4; i++) {
+    const m = MODES[i], x = 216 + i * 45.3, y = 672;
+    let on = false, bl = false;
+    if (att) on = (ph + i) % 4 === 0;
+    else if (p) { if (G.mode && G.mode.def === m) { on = true; bl = true; } else if (p.modeNext > i) on = true; else if (p.modeNext === i && p.modeLit) { on = true; bl = true; } }
+    lamp(c, x, y, 15, m.col, on && lampOn(bl), ['TR', 'JS', 'AH', 'WS'][i]);
+  }
+  c.font = 'bold 7px ' + FONT; c.textAlign = 'center';
+  for (let i = 0; i < 4; i++) { c.fillStyle = hexA(MODES[i].col, 0.75); c.fillText(MODES[i].short.split(' ')[0], 216 + i * 45.3, 698); }
+  for (let i = 0; i < 4; i++) {
+    const z = ZONES[i], x = 216 + i * 45.3, y = 735, on = att ? (ph + 3 - i) % 4 === 0 : p && p.depth >= i;
+    if (on) glow(c, x, y, 34, z.col, p && p.depth === i ? 0.9 : 0.4);
+    c.fillStyle = on ? z.col : hexA(z.col, 0.15); c.beginPath(); c.rect(x - 20, y - 7, 40, 14); c.fill();
+    c.fillStyle = on ? '#00121a' : hexA(z.col, 0.6); c.font = 'bold 7px ' + FONT; c.fillText(z.short, x, y + 3);
+  }
+  c.fillStyle = 'rgba(159,234,255,0.5)'; c.font = 'bold 7px ' + FONT; c.fillText('DEPTH GAUGE', 284, 755);
+  // Leviathan diamond
+  {
+    const on = att ? ph % 2 === 0 : p && (p.levLit || G.mb === 'lev'); const col = '#ff4fd8';
+    if (on && lampOn(true)) glow(c, 284, 800, 60, col, 0.9);
+    c.fillStyle = on && lampOn(true) ? col : hexA(col, 0.14); c.beginPath(); c.moveTo(284, 778); c.lineTo(312, 800); c.lineTo(284, 822); c.lineTo(256, 800); c.closePath(); c.fill();
+    c.fillStyle = on && lampOn(true) ? '#1a0018' : hexA(col, 0.7); c.font = 'bold 7px ' + FONT; c.fillText('LEVIATHAN', 284, 803);
+  }
+  // kraken battle / grab progress lamps
+  if (p) { const n = Math.min(p.grabsNeeded, 7); for (let i = 0; i < n; i++) lamp(c, 284 + (i - (n - 1) / 2) * 13, 500, 4.5, '#ff4fd8', G.battle ? lampOn(true) : i < p.grabs || (p.battleLit && lampOn(true))); }
+  // lock lamps on the dock approach
+  for (let i = 0; i < 2; i++) lamp(c, 380 + i * 30, 505, 6, '#ffd34a', p && (p.locks > i || G.mb === 'dive'), '');
+  lamp(c, 118, 535, 7, '#ffd34a', p && p.xbLit && lampOn(true), 'X');
+  // top lanes S E A + D I V E lanes
+  const lt = ['S', 'E', 'A'];
+  for (let i = 0; i < 3; i++) {
+    const x = [240, 284, 328][i], skill = G.state === 'play' && G.skillOn && G.skill === i;
+    lamp(c, x, 150, 8, skill ? '#ffd34a' : '#5ff3ff', skill ? lampOn(true) : att ? (ph + i) % 3 === 0 : p && p.topLanes[i], lt[i]);
+  }
+  const dl = ['D', 'I', 'V', 'E'], dx = [42, 82, 486, 526];
+  for (let i = 0; i < 4; i++) lamp(c, dx[i], 832, 8, '#7dff5a', att ? (ph + i) % 4 === 0 : p && p.diveLanes[i], dl[i]);
+  lamp(c, 42, 945, 8, '#7dff5a', p && p.kickback && !att, 'K');
+  const saveOn = G.state === 'play' && G.ballSave > 0 && (G.ballSave > 2 || lampOn(true));
+  lamp(c, 284, 1050, 9, '#5ff3ff', saveOn || (p && p.xb > 0 && lampOn(false)), '');
+  c.fillStyle = 'rgba(159,234,255,0.6)'; c.font = 'bold 7px ' + FONT; c.fillText('SHOOT AGAIN', 284, 1068);
+  // pearls
+  for (let i = 0; i < 3; i++) { const pt = TB.pearls[i], y = (pt.y1 + pt.y2) / 2, on = p && p.pearls[i]; lamp(c, 528, y, 6, '#ffffff', on || pt.flash > 0, ''); }
+  c.globalCompositeOperation = 'source-over';
+  for (const pt of TB.pearls) { c.fillStyle = pt.flash > 0 ? '#ffffff' : '#c9f6ff'; c.beginPath(); c.rect(541, pt.y1, 6, pt.y2 - pt.y1); c.fill(); }
+  // spinner (sonar dish)
+  { const cy = 430, w = Math.abs(Math.cos(G.spinAng)) * 7 + 1; c.strokeStyle = '#9feaff'; c.lineWidth = 2; c.beginPath(); c.moveTo(22, cy); c.lineTo(62, cy); c.stroke();
+    c.fillStyle = G.spinVel > 3 ? '#5ff3ff' : '#2a7f99'; c.fillRect(24, cy - w / 2, 38, w);
+    if (G.spinVel > 3) { c.globalCompositeOperation = 'lighter'; c.strokeStyle = hexA('#5ff3ff', 0.4); for (let k = 0; k < 3; k++) { const rr = ((t * 60 + k * 20) % 60); c.beginPath(); c.arc(42, cy, rr, 0, TAU); c.stroke(); } c.globalCompositeOperation = 'source-over'; } }
+  // torpedo tube scoop
+  { const h = TB.scoop; c.fillStyle = '#000'; c.beginPath(); c.arc(h.x, h.y, 15, 0, TAU); c.fill(); c.strokeStyle = '#8fb8c8'; c.lineWidth = 3; c.stroke(); c.strokeStyle = '#ff9f2e'; c.lineWidth = 1; c.beginPath(); c.arc(h.x, h.y, 11, 0, TAU); c.stroke();
+    c.fillStyle = 'rgba(159,234,255,0.6)'; c.font = 'bold 7px ' + FONT; c.fillText('TORPEDO', h.x, h.y - 20); }
+  // submarine dock
+  { const h = TB.dock, sx = h.x + 18, sy = h.y - 28;
+    c.fillStyle = '#c99a1c'; c.beginPath(); c.ellipse(sx, sy, 40, 14, 0, 0, TAU); c.fill(); c.fillRect(sx - 8, sy - 24, 18, 14);
+    c.fillStyle = '#ffd34a'; c.beginPath(); c.ellipse(sx, sy - 3, 38, 9, 0, Math.PI, TAU); c.fill();
+    c.strokeStyle = '#ffe9a8'; c.lineWidth = 2; c.beginPath(); c.moveTo(sx + 2, sy - 24); c.lineTo(sx + 2, sy - 32); c.lineTo(sx + 10, sy - 32); c.stroke();
+    for (let i = 0; i < 3; i++) { const on = p && (i < p.locks || (G.mb === 'dive' && lampOn(true))); c.fillStyle = on ? '#5ff3ff' : '#2b3c4a'; c.beginPath(); c.arc(sx - 20 + i * 16, sy + 1, 4, 0, TAU); c.fill(); }
+    c.fillStyle = '#7a5c10'; c.save(); c.translate(sx + 42, sy); c.rotate(t * (G.mb === 'dive' ? 12 : 3)); c.fillRect(-1.5, -9, 3, 18); c.restore();
+    c.fillStyle = '#000'; c.beginPath(); c.arc(h.x, h.y, 14, 0, TAU); c.fill(); c.strokeStyle = '#ffd34a'; c.lineWidth = 2.5; c.stroke(); }
+  // drop targets
+  for (const d of TB.drops) {
+    const x = (d.x1 + d.x2) / 2;
+    if (d.up) { c.fillStyle = '#7dff5a'; glow(c, x, 414, 18, '#7dff5a', 0.35); c.fillRect(d.x1 + 1, 409, 24, 10); c.fillStyle = '#0a2a10'; c.font = 'bold 7px ' + FONT; c.fillText(['I', 'N', 'K'][d.i], x, 417); }
+    else { c.fillStyle = 'rgba(125,255,90,0.15)'; c.fillRect(d.x1 + 1, 412, 24, 4); }
+  }
+  // kraken
+  const mood = G.battle || G.mb === 'lev' ? 2 : TB.drops.every(d => !d.up) ? 1 : 0;
+  glow(c, 284, 320, 80, mood === 2 ? '#ff2a2a' : '#b03cc8', 0.35 + (TB.kraken.flash || 0) * 2);
+  drawKraken(c, 284, 330, 0.95, t, mood);
+  if (G.grabAnim) {
+    const A = G.grabAnim, u = clamp(A.t / 0.25, 0, 1), tx = 284 + Math.sin(t * 9) * 10, ty = 375 + Math.cos(t * 7) * 4;
+    const bx = lerp(A.sx, tx, u), by = lerp(A.sy, ty, u); A.b.x = bx; A.b.y = by;
+    c.strokeStyle = '#d64fe8'; c.lineWidth = 7; c.lineCap = 'round'; c.beginPath(); c.moveTo(270, 345); c.quadraticCurveTo(bx - 30, by + 20, bx + 6, by + 8); c.stroke();
+    c.lineWidth = 4; c.strokeStyle = '#ff9cf0'; c.beginPath(); c.arc(bx, by, 12, 0.2, 4.6); c.stroke();
+  }
+  // jellyfish bumpers
+  for (const b of TB.bumpers) drawJelly(c, b.x, b.y, 22, t, b.flash || 0, b.i);
+  // slings (kelp)
+  for (const sl of [TB.sling0, TB.sling1]) {
+    const f = sl.flash || 0, col = '#4dffa8'; glow(c, (sl.x1 + sl.x2) / 2, (sl.y1 + sl.y2) / 2, 50, col, 0.25 + f * 3);
+    c.strokeStyle = f > 0 ? '#ffffff' : col; c.lineWidth = 4; c.beginPath(); c.moveTo(sl.x1, sl.y1); c.lineTo(sl.x2 + (f ? (sl.side ? -3 : 3) : 0), sl.y2); c.stroke();
+  }
+  // flippers
+  for (const f of Phys.flippers) {
+    const [tx, ty] = f.tip(), a = f.ang, nx = -Math.sin(a), ny = Math.cos(a);
+    c.fillStyle = '#e8fbff'; c.strokeStyle = '#ff4fd8'; c.lineWidth = 2.5;
+    c.beginPath(); c.moveTo(f.px + nx * f.r0, f.py + ny * f.r0); c.lineTo(tx + nx * f.r1, ty + ny * f.r1);
+    c.arc(tx, ty, f.r1, a + Math.PI / 2, a - Math.PI / 2, true); c.lineTo(f.px - nx * f.r0, f.py - ny * f.r0);
+    c.arc(f.px, f.py, f.r0, a - Math.PI / 2, a + Math.PI / 2, true); c.closePath();
+    c.shadowColor = '#ff4fd8'; c.shadowBlur = 10; c.fill(); c.shadowBlur = 0; c.stroke();
+    c.fillStyle = '#ff4fd8'; c.beginPath(); c.arc(f.px, f.py, 4, 0, TAU); c.fill();
+  }
+  // plunger
+  { const pw = G.plunger.held ? G.plunger.power : 0, y = 1056 + pw * 30; c.fillStyle = '#9feaff'; c.fillRect(556, y, 14, 6); c.fillStyle = '#4b6b7a'; c.fillRect(561, y + 6, 4, 34);
+    if (pw > 0) { c.fillStyle = hexA('#ffd34a', 0.9); c.fillRect(551, 1095 - pw * 90, 3, pw * 90); } }
+  // balls on the playfield
+  for (const b of G.balls) {
+    if (b.mode === 'ramp' || b.mode === 'gone') continue;
+    c.fillStyle = 'rgba(0,0,0,0.35)'; c.beginPath(); c.arc(b.x + 3, b.y + 4, BR, 0, TAU); c.fill();
+    c.globalCompositeOperation = 'lighter'; glow(c, b.x, b.y, BR * 2.4, '#5ff3ff', 0.35); c.globalCompositeOperation = 'source-over';
+    c.drawImage(ballSpr, b.x - BR, b.y - BR, BR * 2, BR * 2);
+  }
+  // the bubble ramp (raised layer) and any ball riding it
+  {
+    const rp = TB.ramp; c.lineCap = 'round'; c.lineJoin = 'round';
+    c.beginPath(); c.moveTo(rp[0], rp[1]); for (let i = 2; i < rp.length; i += 2) c.lineTo(rp[i], rp[i + 1]);
+    c.strokeStyle = 'rgba(95,243,255,0.30)'; c.lineWidth = 32; c.stroke();
+    c.strokeStyle = 'rgba(3,18,38,0.55)'; c.lineWidth = 25; c.stroke();
+    c.strokeStyle = 'rgba(159,234,255,0.25)'; c.lineWidth = 2; c.stroke();
+    c.fillStyle = 'rgba(200,245,255,0.55)';
+    for (let k = 0; k < 26; k++) { const d = (t * 140 + k * 45) % TB.rampTotal, q = rampPoint(d); c.beginPath(); c.arc(q[0] + Math.sin(k + t * 3) * 6, q[1], 1.5 + (k % 3), 0, TAU); c.fill(); }
+    for (const b of G.balls) if (b.mode === 'ramp') { glow(c, b.x, b.y, 28, '#5ff3ff', 0.6); c.drawImage(ballSpr, b.x - BR * 1.15, b.y - BR * 1.15, BR * 2.3, BR * 2.3); }
+  }
+  // particles
+  c.globalCompositeOperation = 'lighter';
+  for (const q of G.parts) { c.globalAlpha = clamp(1 - q.t / q.life, 0, 1); c.fillStyle = q.col; c.beginPath(); c.arc(q.x, q.y, q.r, 0, TAU); c.fill(); }
+  c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+  // anglerfish hunt: the deep goes dark except the lure
+  if (G.mode && G.mode.def.id === 'angler' && G.state === 'play') {
+    const L = SHOTLAMP[G.mode.lit[0]];
+    const g = c.createRadialGradient(L[0], L[1], 20, L[0], L[1], 190);
+    g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,8,0.5)'); c.fillStyle = g; c.fillRect(0, 0, W, H);
+    glow(c, L[0], L[1] - 30, 30, '#7dff5a', 0.9 + Math.sin(t * 8) * 0.1);
+  }
+  if (G.tilted) { c.fillStyle = 'rgba(40,0,0,0.35)'; c.fillRect(0, 0, W, H); c.font = '900 70px ' + FONT; c.fillStyle = '#ff3d3d'; c.textAlign = 'center'; c.fillText('TILT', 284, 560); }
+  if (G.flash > 0) { c.globalCompositeOperation = 'lighter'; c.fillStyle = hexA(G.flashCol, G.flash * 0.18); c.fillRect(0, 0, W, H); c.globalCompositeOperation = 'source-over'; }
+}
+
+// ---------- dot-matrix display ----------
+function dText(s, y, px, x, align) {
+  dctx.font = 'bold ' + px + 'px ' + FONT; dctx.textAlign = align || 'center';
+  const w = dctx.measureText(s).width, max = 124;
+  if (w > max) { dctx.save(); const k = max / w; dctx.translate(x === undefined ? 64 : x, y); dctx.scale(k, 1); dctx.fillText(s, 0, 0); dctx.restore(); }
+  else dctx.fillText(s, x === undefined ? 64 : x, y);
+}
+function dmdRender() {
+  const d = dctx; d.clearRect(0, 0, 128, 32); d.fillStyle = DMDCOL; d.textBaseline = 'alphabetic';
+  const p = G.players[G.cur];
+  if (G.paused) { dText('PAUSED', 20, 16); d.globalAlpha = 0.7; dText('P / ESC / TAP TO RESUME', 30, 7); d.globalAlpha = 1; return; }
+  if (G.state === 'title') {
+    const pg = ((G.titleT / 3.5) | 0) % 4;
+    if (pg === 0) { dText('KRAKEN DEEP', 19, 17); d.globalAlpha = 0.7; dText('PRESS START TO DIVE', 30, 7); d.globalAlpha = 1; }
+    else if (pg === 1) { dText(G.selNp + ' PLAYER' + (G.selNp > 1 ? 'S' : ''), 18, 15); d.globalAlpha = 0.7; dText('LEFT / RIGHT TO CHANGE', 30, 7); d.globalAlpha = 1; }
+    else { const off = pg === 2 ? 0 : 5; dText(pg === 2 ? 'DEEPEST DIVERS' : 'MORE DIVERS', 7, 7); for (let i = 0; i < 5; i++) { const e = HS.list[i + off]; d.textAlign = 'left'; dText((i + off + 1) + '. ' + e.n, 13 + i * 4.6, 5, 8, 'left'); dText(fmt(e.s), 13 + i * 4.6, 5, 120, 'right'); } }
+    return;
+  }
+  if (G.state === 'initials' && G.initials) {
+    const I = G.initials; dText('PLAYER ' + (I.pi + 1) + ' ENTER INITIALS', 8, 7);
+    for (let i = 0; i < 3; i++) { if (i === I.pos && ((G.t * 4) | 0) % 2) continue; dText(CHARS[I.L[i]] === ' ' ? '_' : CHARS[I.L[i]], 26, 16, 46 + i * 18); }
+    return;
+  }
+  if (G.state === 'bonus' && G.bonus) {
+    const B = G.bonus;
+    if (B.tilt) { dText('TILT', 20, 16); return; }
+    if (B.i < B.lines.length) { const l = B.lines[B.i]; dText('BONUS', 8, 7); dText(l[0], 19, 10); dText(l[1] + ' x ' + fmt(l[2]), 30, 8); }
+    else if (B.i === B.lines.length) { dText('BONUS X ' + B.x, 20, 14); }
+    else { dText('TOTAL BONUS', 8, 7); dText(fmt(B.total), 26, 16); }
+    return;
+  }
+  if (G.msgs.length) {
+    const m = G.msgs[0]; if (m.t < 0.35 && ((m.t * 12) | 0) % 2) return;
+    dText(m.big, m.small ? 18 : 22, m.big.length > 14 ? 12 : 15); if (m.small) { d.globalAlpha = 0.8; dText(m.small, 29, 7); d.globalAlpha = 1; }
+    return;
+  }
+  if (G.state === 'gameover') { dText('GAME OVER', 20, 16); return; }
+  if (!p) return;
+  if (G.mode) {
+    const m = G.mode; d.globalAlpha = 0.8; dText(m.def.name, 7, 7, 4, 'left'); dText(Math.max(0, Math.ceil(m.t)) + 's', 7, 7, 124, 'right'); d.globalAlpha = 1;
+  } else { d.globalAlpha = 0.7; dText((G.np > 1 ? 'P' + (G.cur + 1) + '  ' : '') + 'BALL ' + p.ball, 7, 7, 4, 'left'); dText(ZONES[p.depth].short, 7, 7, 124, 'right'); d.globalAlpha = 1; }
+  dText(fmt(p.score), 22, p.score >= 1e9 ? 13 : 15);
+  d.globalAlpha = 0.65;
+  if (G.np > 1) { let s = ''; G.players.forEach((q, i) => { if (i !== G.cur) s += 'P' + (i + 1) + ' ' + fmt(q.score) + '  '; }); dText(s.trim(), 30, 6); }
+  else if (G.mb === 'dive') dText('DIVE MULTIBALL', 30, 6);
+  else if (G.battle) dText('KRAKEN HP ' + G.battle.hp, 30, 6);
+  else if (G.mb === 'lev') dText('LEVIATHAN  JP ' + fmt(G.lev.jp), 30, 6);
+  else if (G.mode) { const m = G.mode; dText(m.def.id === 'jelly' ? m.hits + ' / ' + m.goal + ' STINGS' : m.hits + ' / ' + m.goal, 30, 6); }
+  else if (G.ballSave > 0) dText('BALL SAVE ON', 30, 6);
+  d.globalAlpha = 1;
+}
+function drawDMD() {
+  const D = LY.dmd; dmdRender();
+  ctx.save(); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = '#000'; ctx.fillRect(D.x - 4, D.y - 4, D.w + 8, D.h + 8);
+  ctx.strokeStyle = 'rgba(95,243,255,0.35)'; ctx.lineWidth = 1; ctx.strokeRect(D.x - 3.5, D.y - 3.5, D.w + 7, D.h + 7);
+  ctx.fillStyle = DMDOFF; ctx.fillRect(D.x, D.y, D.w, D.h);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(dmdC, D.x, D.y, D.w, D.h); ctx.imageSmoothingEnabled = true;
+  ctx.restore();
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(dmdMask, Math.round(D.x * DPR), Math.round(D.y * DPR)); ctx.restore();
+}
+function drawButton(r, label, on, col) {
+  if (!r) return; col = col || '#5ff3ff';
+  ctx.fillStyle = on ? hexA(col, 0.35) : 'rgba(4,16,30,0.75)'; ctx.strokeStyle = hexA(col, on ? 1 : 0.6); ctx.lineWidth = on ? 3 : 1.5;
+  const rad = Math.min(12, r.h / 3); ctx.beginPath();
+  ctx.moveTo(r.x + rad, r.y); ctx.arcTo(r.x + r.w, r.y, r.x + r.w, r.y + r.h, rad); ctx.arcTo(r.x + r.w, r.y + r.h, r.x, r.y + r.h, rad); ctx.arcTo(r.x, r.y + r.h, r.x, r.y, rad); ctx.arcTo(r.x, r.y, r.x + r.w, r.y, rad); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = on ? '#ffffff' : hexA(col, 0.95); ctx.font = '800 ' + Math.round(Math.min(r.h * 0.42, r.w * 0.3)) + 'px ' + FONT; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, r.x + r.w / 2, r.y + r.h / 2 + 1); ctx.textBaseline = 'alphabetic';
+}
+function drawPanels() {
+  ctx.save(); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (LY.bg && bgArt) {
+    const b = LY.bg; ctx.drawImage(bgArt, b.x, b.y, b.w, b.h);
+    // depth gauge with the sub
+    const p = G.players[G.cur], gx = b.w * 0.5, gy0 = b.h * 0.62, gy1 = b.h * 0.95, gw = Math.min(b.w * 0.5, 160);
+    ctx.fillStyle = 'rgba(0,10,20,0.6)'; ctx.fillRect(gx - gw / 2, gy0, gw, gy1 - gy0);
+    for (let i = 0; i < 4; i++) {
+      const y = gy0 + (gy1 - gy0) * (i + 0.5) / 4, on = p && G.state === 'play' && p.depth >= i;
+      ctx.fillStyle = on ? hexA(ZONES[i].col, 0.3) : 'rgba(255,255,255,0.03)'; ctx.fillRect(gx - gw / 2, gy0 + (gy1 - gy0) * i / 4 + 1, gw, (gy1 - gy0) / 4 - 2);
+      ctx.fillStyle = hexA(ZONES[i].col, on ? 1 : 0.5); ctx.font = 'bold ' + Math.round(Math.min(14, gw / 10)) + 'px ' + FONT; ctx.textAlign = 'center'; ctx.fillText(ZONES[i].name, gx, y + 4);
+      ctx.font = Math.round(Math.min(11, gw / 13)) + 'px ' + FONT; ctx.fillStyle = 'rgba(200,240,255,0.55)'; ctx.fillText(ZONES[i].m + ' m', gx, y + 18);
+    }
+    if (p && G.state === 'play') { const y = gy0 + (gy1 - gy0) * (p.depth + 0.5) / 4 + Math.sin(G.t * 2) * 3; ctx.fillStyle = '#ffd34a'; ctx.beginPath(); ctx.ellipse(gx - gw / 2 - 14, y, 12, 5, 0, 0, TAU); ctx.fill(); }
+    ctx.fillStyle = 'rgba(159,234,255,0.6)'; ctx.font = 'bold 12px ' + FONT; ctx.textAlign = 'center'; ctx.fillText('DEPTH GAUGE', gx, gy0 - 8);
+  }
+  if (LY.info) {
+    const I = LY.info; ctx.fillStyle = '#030a16'; ctx.fillRect(I.x, I.y, I.w, I.h);
+    const p = G.players[G.cur]; let y = UI.pause.y + UI.pause.h + 34; const x = I.x + I.w / 2, fs = Math.round(clamp(I.w / 22, 10, 16));
+    ctx.textAlign = 'center';
+    if (G.state !== 'title' && G.players.length) {
+      G.players.forEach((q, i) => { ctx.font = (i === G.cur ? '800 ' : '600 ') + (fs + 2) + 'px ' + FONT; ctx.fillStyle = i === G.cur ? '#5ff3ff' : 'rgba(159,234,255,0.5)'; ctx.fillText('P' + (i + 1) + '  ' + fmt(q.score) + (i === G.cur && G.state === 'play' ? '   BALL ' + Math.min(3, q.ball) : ''), x, y); y += fs + 10; });
+      if (p) {
+        y += 6; ctx.font = '600 ' + fs + 'px ' + FONT; ctx.fillStyle = 'rgba(220,245,255,0.75)';
+        const lines = ['Modes played: ' + p.modeNext + ' / 4', 'Kraken grabs: ' + p.grabs + ' / ' + p.grabsNeeded + (p.krakenWins ? '   defeated x' + p.krakenWins : ''), 'Locks: ' + p.locks + ' / 2' + (p.lockLit ? '  (LOCK LIT)' : ''), 'Bonus ' + p.bonusX + 'X' + (p.kickback ? '   Kickback lit' : '') + (p.xb ? '   Extra ball' : '')];
+        for (const l of lines) { ctx.fillText(l, x, y); y += fs + 7; }
+      }
+    } else {
+      ctx.font = '800 ' + (fs + 2) + 'px ' + FONT; ctx.fillStyle = '#5ff3ff'; ctx.fillText('DEEPEST DIVERS', x, y); y += fs + 12;
+      ctx.font = '600 ' + fs + 'px ' + FONT;
+      HS.list.forEach((e, i) => { ctx.fillStyle = i === 0 ? '#ffd34a' : 'rgba(220,245,255,0.8)'; ctx.fillText((i + 1) + '.  ' + e.n + '   ' + fmt(e.s), x, y); y += fs + 6; });
+    }
+    ctx.font = '500 ' + Math.max(10, fs - 3) + 'px ' + FONT; ctx.fillStyle = 'rgba(159,234,255,0.5)';
+    const help = ['Flippers: Shift, Z / slash, arrows', 'Plunger: hold Space or Down', 'Nudge: X, C, Up   Pause: P/Esc   Sound: M', 'Touch: left/right half flips, hold low to launch'];
+    let hy = I.h - help.length * (fs + 2) - 10; for (const h of help) { ctx.fillText(h, x, hy); hy += fs + 2; }
+  }
+  drawButton(UI.pause, G.paused ? '▶' : 'II', false);
+  drawButton(UI.mute, AU.muted ? '♪̸' : '♪', AU.muted, AU.muted ? '#ff6b6b' : '#5ff3ff');
+  ctx.restore();
+}
+function drawOverlay() {
+  ctx.save(); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const tw = W * LY.s, th = H * LY.s, tx = LY.ox, ty = LY.oy;
+  const ow = clamp(tw, 280, Math.min(VW - 16, 560)), ox = VW / 2 - ow / 2;
+  ctx.textAlign = 'center';
+  if (G.state === 'title') {
+    ctx.fillStyle = 'rgba(0,4,14,0.55)'; ctx.fillRect(tx, ty, tw, th);
+    const fs = Math.min(ow * 0.16, 70), cx = VW / 2;
+    ctx.font = '900 ' + fs + 'px ' + FONT; ctx.shadowBlur = 24;
+    ctx.shadowColor = '#ff4fd8'; ctx.fillStyle = '#ffd6f6'; ctx.fillText('KRAKEN', cx, ty + th * 0.13 + fs * 0.5);
+    ctx.shadowColor = '#38f2ff'; ctx.fillStyle = '#d8fbff'; ctx.fillText('DEEP', cx, ty + th * 0.13 + fs * 1.45);
+    ctx.shadowBlur = 0; ctx.font = '600 ' + Math.round(fs * 0.24) + 'px ' + FONT; ctx.fillStyle = 'rgba(159,234,255,0.85)';
+    ctx.fillText('A BIOLUMINESCENT PINBALL DIVE', cx, ty + th * 0.13 + fs * 1.95);
+    const bh = clamp(th * 0.07, 48, 76), bw = (ow - 30) / 4, by = ty + th * 0.47;
+    ctx.font = '700 ' + Math.round(bh * 0.28) + 'px ' + FONT; ctx.fillStyle = 'rgba(220,245,255,0.8)'; ctx.fillText('PLAYERS', cx, by - 10);
+    UI.np = []; for (let i = 0; i < 4; i++) { const r = { x: ox + i * (bw + 10), y: by, w: bw, h: bh }; UI.np.push(r); drawButton(r, String(i + 1), G.selNp === i + 1); }
+    UI.start = { x: ox + ow * 0.1, y: by + bh + 22, w: ow * 0.8, h: bh * 1.15 }; drawButton(UI.start, 'DIVE!', ((G.titleT * 2) | 0) % 2 === 0, '#ff4fd8');
+    let y = UI.start.y + UI.start.h + 30; const hs = Math.round(clamp(th * 0.022, 11, 17));
+    if (!LY.info) {
+      ctx.font = '800 ' + hs + 'px ' + FONT; ctx.fillStyle = '#5ff3ff'; ctx.fillText('DEEPEST DIVERS', cx, y); y += hs + 8;
+      ctx.font = '600 ' + (hs - 1) + 'px ' + FONT;
+      for (let i = 0; i < 10; i++) { const e = HS.list[i], col = i < 5 ? 0 : 1, row = i % 5; ctx.fillStyle = i === 0 ? '#ffd34a' : 'rgba(220,245,255,0.85)'; ctx.fillText((i + 1) + '. ' + e.n + '  ' + fmt(e.s), cx + (col ? ow / 4 : -ow / 4), y + row * (hs + 5)); }
+      y += 5 * (hs + 5) + 8;
+    }
+    ctx.font = '500 ' + Math.max(10, hs - 3) + 'px ' + FONT; ctx.fillStyle = 'rgba(159,234,255,0.6)';
+    ctx.fillText('Enter / Space / A / tap DIVE! to start', cx, Math.min(y + 4, ty + th - 12));
+  }
+  if (G.state === 'initials' && G.initials) {
+    const I = G.initials; ctx.fillStyle = 'rgba(0,4,14,0.7)'; ctx.fillRect(0, 0, VW, VH);
+    const fs = Math.min(ow * 0.08, 34), cx = VW / 2; let y = VH * 0.25;
+    ctx.font = '900 ' + fs + 'px ' + FONT; ctx.fillStyle = '#ffd34a'; ctx.shadowColor = '#ffd34a'; ctx.shadowBlur = 14; ctx.fillText('NEW DEEP-DIVE RECORD!', cx, y); ctx.shadowBlur = 0;
+    y += fs * 1.3; ctx.font = '700 ' + fs * 0.6 + 'px ' + FONT; ctx.fillStyle = '#d8fbff'; ctx.fillText('PLAYER ' + (I.pi + 1) + '   ' + fmt(I.score), cx, y);
+    y += fs * 2.6; ctx.font = '900 ' + fs * 2.2 + 'px ' + FONT;
+    for (let i = 0; i < 3; i++) { const x = cx + (i - 1) * fs * 2.2; ctx.fillStyle = i === I.pos ? '#5ff3ff' : i < I.pos ? '#ffffff' : 'rgba(159,234,255,0.35)'; ctx.fillText(CHARS[I.L[i]] === ' ' ? '_' : CHARS[I.L[i]], x, y); if (i === I.pos) ctx.fillRect(x - fs * 0.8, y + 10, fs * 1.6, 4); }
+    y += fs * 1.6; ctx.font = '600 ' + Math.max(12, fs * 0.45) + 'px ' + FONT; ctx.fillStyle = 'rgba(159,234,255,0.8)';
+    ctx.fillText('Flippers / arrows change the letter, Space / Enter / A picks it', cx, y);
+    ctx.fillText('Touch: tap left or right half to change, tap the bottom bar to pick', cx, y + fs * 0.7);
+    ctx.fillStyle = 'rgba(95,243,255,0.15)'; ctx.fillRect(0, VH * 0.72, VW, VH * 0.28);
+    ctx.font = '800 ' + fs * 0.8 + 'px ' + FONT; ctx.fillStyle = '#5ff3ff'; ctx.fillText('◀            PICK LETTER            ▶', cx, VH * 0.86);
+  }
+  if (G.state === 'bonus' && G.bonus && !G.bonus.tilt) {
+    const B = G.bonus, bw2 = Math.min(tw * 0.86, 420), bx = VW / 2 - bw2 / 2, rowH = clamp(th * 0.034, 16, 30), bh = rowH * (B.lines.length + 3.5), by = ty + th * 0.3;
+    ctx.fillStyle = 'rgba(0,6,18,0.82)'; ctx.fillRect(bx, by, bw2, bh); ctx.strokeStyle = 'rgba(95,243,255,0.6)'; ctx.strokeRect(bx, by, bw2, bh);
+    ctx.font = '800 ' + Math.round(rowH * 0.7) + 'px ' + FONT; ctx.fillStyle = '#5ff3ff'; ctx.fillText('END OF BALL BONUS', VW / 2, by + rowH);
+    ctx.font = '600 ' + Math.round(rowH * 0.55) + 'px ' + FONT;
+    B.lines.forEach((l, i) => { if (i > B.i) return; ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(220,245,255,0.85)'; ctx.fillText(l[0] + '  x' + l[1], bx + 14, by + rowH * (i + 2)); ctx.textAlign = 'right'; ctx.fillText(fmt(l[1] * l[2]), bx + bw2 - 14, by + rowH * (i + 2)); });
+    ctx.textAlign = 'center';
+    if (B.i >= B.lines.length) { ctx.fillStyle = '#ffd34a'; ctx.font = '800 ' + Math.round(rowH * 0.62) + 'px ' + FONT; ctx.fillText('x' + B.x + '  =  ' + fmt(B.total), VW / 2, by + rowH * (B.lines.length + 2.6)); }
+  }
+  if (G.state === 'play' && P() && laneBall() && !G.plunger.auto && G.balls.length === 1 && (LY.land === false || 'ontouchstart' in window)) {
+    // big hint for the touch plunger zone
+    const zy = VH * 0.62, hx = LY.land ? tx : 0, hw = LY.land ? tw : VW; ctx.fillStyle = 'rgba(255,211,74,0.06)'; ctx.fillRect(hx, zy, hw, VH - zy);
+    ctx.font = '800 ' + Math.round(clamp(hw * 0.042, 9, 20)) + 'px ' + FONT; ctx.fillStyle = 'rgba(255,211,74,' + (0.5 + 0.3 * Math.sin(G.t * 5)) + ')';
+    ctx.fillText('HOLD HERE (OR SPACE) TO LAUNCH', hx + hw / 2, VH - 40);
+  }
+  if (G.paused) {
+    ctx.fillStyle = 'rgba(0,4,14,0.7)'; ctx.fillRect(0, 0, VW, VH);
+    const fs = Math.min(VW * 0.12, 72); ctx.font = '900 ' + fs + 'px ' + FONT; ctx.fillStyle = '#5ff3ff'; ctx.shadowColor = '#5ff3ff'; ctx.shadowBlur = 18; ctx.fillText('PAUSED', VW / 2, VH * 0.45); ctx.shadowBlur = 0;
+    ctx.font = '600 ' + Math.max(13, fs * 0.25) + 'px ' + FONT; ctx.fillStyle = 'rgba(220,245,255,0.85)';
+    ctx.fillText('P, Esc, Enter, click or tap to resume', VW / 2, VH * 0.45 + fs * 0.7);
+    ctx.fillText('M turns sound ' + (AU.muted ? 'on' : 'off'), VW / 2, VH * 0.45 + fs * 1.1);
+  }
+  ctx.restore();
+}
+function render() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  const s = LY.s * DPR; let sx = 0, sy = 0;
+  if (G.shake > 0) { sx = rnd(-3, 3) * G.shake * 5; sy = rnd(-3, 3) * G.shake * 5; }
+  ctx.setTransform(s, 0, 0, s, (LY.ox + sx) * DPR, (LY.oy + sy) * DPR);
+  drawTable(ctx);
+  drawPanels();
+  drawDMD();
+  drawOverlay();
+}
+
+// ============================================================
+//  Main loop and start-up
+// ============================================================
+let lastT = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = (now - lastT) / 1000; lastT = now;
+  if (!(dt > 0)) dt = 0; if (dt > 0.05) dt = 0.05;
+  update(dt);
+  render();
+  MUS.tick();
+}
+addEventListener('resize', resize);
+addEventListener('orientationchange', () => setTimeout(resize, 120));
+resize();
+requestAnimationFrame(frame);
+// test / debug hooks (no effect on play)
+window.__KD = {
+  G, TB, Phys, HS, Input, AU, MUS, COLS, SENS, newGame, startBall, serveBall, launch, update, render, nudge, setPause, toggleMute,
+  shot, startMode, endMode, krakenGrab, addBalls, liveBalls, laneBall, drainBall, pollPads, resize, MODES, ZONES,
+  step(n, dt) { for (let i = 0; i < (n || 1); i++) update(dt || 1 / 60); },
+  P
+};
+</script>
+</body>
+</html>

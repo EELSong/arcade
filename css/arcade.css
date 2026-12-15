@@ -414,3 +414,55 @@ body.touchaim .abtns { display: none; }
   background-position: 0 0, 0 0, 0 0, 2cqw 1cqw, 1cqw 3cqw;
   opacity: 1;
 }
+
+/* pinball tables use their own full-screen touch zones: overlay START/PAUSE pass touches through */
+body.owntouch .sbtns .sbtn { pointer-events: none; }
+body.owntouch #dpad[hidden] { display: none; }
+
+.art-kraken::before, .art-kraken::after {
+  background-color: #010a14;
+  background-image:
+    radial-gradient(circle at 30% 30%, var(--c) 0 .5cqw, transparent .8cqw),
+    radial-gradient(circle at 70% 60%, var(--c2) 0 .45cqw, transparent .75cqw),
+    radial-gradient(circle at 55% 80%, #7fffe8 0 .3cqw, transparent .55cqw),
+    linear-gradient(180deg, rgba(46,242,224,.10), rgba(216,107,255,.06));
+  background-size: 6cqw 7cqw, 7cqw 6cqw, 5cqw 6cqw, 100% 100%;
+  background-position: 0 0, 2cqw 1cqw, 1cqw 3cqw, 0 0;
+  background-repeat: repeat, repeat, repeat, no-repeat;
+}
+
+.art-elo::before, .art-elo::after {
+  background-color: #0b0726;
+  background-image:
+    radial-gradient(circle at 25% 25%, #fff 0 .3cqw, transparent .5cqw),
+    radial-gradient(circle at 70% 40%, var(--c) 0 .4cqw, transparent .65cqw),
+    radial-gradient(circle at 45% 75%, #3aa0ff 0 .35cqw, transparent .6cqw),
+    linear-gradient(135deg, transparent 40%, rgba(58,160,255,.35) 46% 52%, rgba(255,255,255,.25) 52% 56%, rgba(168,85,247,.35) 56% 62%, transparent 68%);
+  background-size: 5cqw 6cqw, 7cqw 6cqw, 6cqw 7cqw, 100% 100%;
+  background-position: 0 0, 2cqw 1cqw, 1cqw 3cqw, 0 0;
+  background-repeat: repeat, repeat, repeat, no-repeat;
+}
+
+.art-drivein::before, .art-drivein::after {
+  background-color: #0a0612;
+  background-image:
+    radial-gradient(circle at 20% 20%, #ffe9a8 0 .35cqw, transparent .6cqw),
+    radial-gradient(circle at 75% 55%, var(--c2) 0 .5cqw, transparent .8cqw),
+    radial-gradient(circle at 40% 80%, var(--c) 0 .45cqw, transparent .7cqw),
+    linear-gradient(180deg, #1a0f2e 0 55%, #0a0612 55% 100%);
+  background-size: 4.5cqw 5cqw, 7cqw 6.5cqw, 6cqw 7cqw, 100% 100%;
+  background-position: 0 0, 2cqw 1cqw, 1cqw 3cqw, 0 0;
+  background-repeat: repeat, repeat, repeat, no-repeat;
+}
+
+.art-pedal::before, .art-pedal::after {
+  background-color: #120604;
+  background-image:
+    radial-gradient(circle at 30% 70%, var(--c) 0 .6cqw, transparent .95cqw),
+    radial-gradient(circle at 70% 35%, var(--c2) 0 .45cqw, transparent .7cqw),
+    radial-gradient(circle at 50% 15%, #ff2d2d 0 .35cqw, transparent .6cqw),
+    linear-gradient(0deg, rgba(255,80,20,.28) 0, rgba(255,160,30,.10) 35%, transparent 70%);
+  background-size: 6cqw 7cqw, 7cqw 6cqw, 5cqw 6cqw, 100% 100%;
+  background-position: 0 0, 2cqw 1cqw, 1cqw 2cqw, 0 0;
+  background-repeat: repeat, repeat, repeat, no-repeat;
+}
