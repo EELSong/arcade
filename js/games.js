@@ -98,5 +98,8 @@ window.ARCADE_GAMES = [
     touch:[], touchPad:false },
   { id:'PedalboardInferno', file:'games/PedalboardInferno.html', name:'PEDALBOARD INFERNO', tag:'AN EELPEDALS PINBALL TABLE', color:'#ff6a1a', color2:'#ffe14a', panel:'joy', art:'pedal',
     players:'1-4 PLAYERS', how:'FLIPPERS: LEFT SHIFT / Z / ←  ·  RIGHT SHIFT / / / → · SPACE / ↓ HOLD & RELEASE PLUNGER · X C ↑ NUDGE · 1-4 PLAYERS ALTERNATE',
-    touch:[], touchPad:false }
+    touch:[], touchPad:false },
+  { id:'LanternLoot',   file:'games/LanternLoot.html',   name:'LANTERN LOOT',    tag:'NEON MINE HEIST', color:'#ffcf4a', color2:'#ff4fd8', panel:'twin', art:'lantern',
+    players:'1-2 PLAYERS', how:'ARROWS / WASD MOVE & CLIMB · SPACE / Z / CTRL ACTION · P PAUSE · 1-2 PLAYERS (UPGRADED: CO-OP P2 WASD + F)',
+    touch:[], touchPad:false, hideSystemControls:true }
 ];

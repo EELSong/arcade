@@ -1108,5 +1108,70 @@
     label(c, t, 'PUSH START', '#ff8a3a');
   };
 
+  /* ---------- LANTERN LOOT ---------- */
+  function lanternBag(c, x, y) {
+    x = Math.round(x); y = Math.round(y);
+    glow(c, '#ffcf4a', 4);
+    px(c, '#ffcf4a', x - 2, y - 8, 5, 2);
+    px(c, '#c98a20', x - 1, y - 6, 3, 2);
+    px(c, '#ffcf4a', x - 3, y - 4, 7, 1);
+    px(c, '#ffcf4a', x - 4, y - 3, 9, 3);
+    c.shadowBlur = 0;
+    px(c, '#5a3410', x, y - 3, 1, 3);
+  }
+  A.LanternLoot = (c, t) => {
+    c.fillStyle = '#0d0820'; c.fillRect(0, 0, W, H);
+    for (let i = 0; i < 18; i++) px(c, i % 3 ? '#2b2450' : '#5a4c86', (i * 37 + 11) % 160, (i * 7) % 17, 1, 1);
+    const floors = [22, 50, 78, 106];
+    // ladders
+    [[38, 0], [124, 0], [76, 1], [20, 1], [116, 2], [48, 2]].forEach(([x, l]) => {
+      const y0 = floors[l], y1 = floors[l + 1];
+      glow(c, '#ff9f43', 2); px(c, '#b87a32', x - 4, y0, 1, y1 - y0); px(c, '#b87a32', x + 4, y0, 1, y1 - y0);
+      for (let y = y0 + 3; y < y1; y += 5) px(c, '#b87a32', x - 4, y, 9, 1);
+    });
+    // elevator
+    px(c, '#3b2d70', 98, 22, 1, 84); px(c, '#3b2d70', 106, 22, 1, 84);
+    const ey = 64 + Math.sin(t * 1.2) * 38;
+    glow(c, '#4ffcff', 5); px(c, '#4ffcff', 95, ey, 15, 2);
+    floors.forEach((y, i) => {
+      glow(c, i ? '#ff4fd8' : '#4ffcff', 4);
+      const col = i ? '#d94ac4' : '#4ffcff';
+      px(c, col, 0, y, 94, 2); px(c, col, 110, y, 50, 2);
+    });
+    lanternBag(c, 14, 49); lanternBag(c, 144, 77); lanternBag(c, 66, 105);
+
+    // patrolling guard
+    const gx = Math.round(140 - ((t * 13) % 110)), gy = 49;
+    glow(c, '#ff3d6a', 4);
+    px(c, '#ff4f7a', gx - 4, gy - 13, 8, 3);
+    px(c, '#ffd6c0', gx - 3, gy - 10, 6, 3);
+    px(c, '#ff3d6a', gx - 4, gy - 7, 8, 5);
+    noGlow(c); px(c, '#ff3d6a', gx - 4, gy - 2, 2, 2); px(c, '#ff3d6a', gx + 2, gy - 2, 2, 2);
+
+    // miner with headlamp
+    const phase = (t * 16) % 220, dir = phase < 110 ? 1 : -1;
+    const mx = Math.round(24 + (dir > 0 ? phase : 220 - phase) * 1.0), my = 77;
+    const beam = c.createLinearGradient(mx, my, mx + dir * 48, my);
+    beam.addColorStop(0, 'rgba(255,235,150,.38)'); beam.addColorStop(1, 'rgba(255,235,150,0)');
+    c.fillStyle = beam; poly(c, [[mx + dir * 4, my - 13], [mx + dir * 48, my - 24], [mx + dir * 48, my + 1]]); c.fill();
+    glow(c, '#ffcf4a', 4);
+    px(c, '#ffe14a', mx - 4, my - 15, 8, 3);
+    px(c, '#ffffff', mx + (dir > 0 ? 3 : -4), my - 14, 2, 2);
+    px(c, '#ffd6a8', mx - 3, my - 12, 6, 4);
+    px(c, '#ff4fd8', mx - 4, my - 8, 8, 5);
+    noGlow(c);
+    const step = Math.floor(t * 8) % 2;
+    px(c, '#4ffcff', mx - 3 - step, my - 3, 2, 3); px(c, '#4ffcff', mx + 1 + step, my - 3, 2, 3);
+    lanternBag(c, mx - dir * 8, my - 1);
+
+    // wheelbarrow on the surface
+    glow(c, '#ff8a3a', 3); c.fillStyle = '#ff8a3a';
+    poly(c, [[136, 15], [148, 15], [146, 20], [138, 20]]); c.fill();
+    noGlow(c); px(c, '#ddd', 144, 20, 2, 2);
+
+    c.font = 'bold 8px "Courier New", monospace'; c.textAlign = 'left'; c.fillStyle = '#ffcf4a'; c.fillText('1P 001500', 5, 12);
+    label(c, t, 'PUSH START', '#ffcf4a');
+  };
+
   window.ARCADE_ATTRACT = { W, H, draw: A };
 })();

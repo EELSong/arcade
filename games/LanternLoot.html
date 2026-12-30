@@ -1,0 +1,2605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>LANTERN LOOT</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#03020a;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;font-family:system-ui,-apple-system,sans-serif}
+  canvas{display:block;position:fixed;left:0;top:0;width:100%;height:100%}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+/* =====================================================================
+   LANTERN LOOT — an original neon mine-heist arcade game
+   Inspired by the 1982 arcade game Bagman (Valadon Automation / Stern).
+   All art drawn in code, all sound synthesized with Web Audio.
+   ===================================================================== */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// ---------------------------------------------------------------- constants
+const TILE = 16;
+const COLS = 42;
+const ROWS = 14;          // row 0 = surface, rows 1..13 mine, bottom of row 13 = bedrock
+const WORLD_W = COLS * TILE;   // 672
+const WORLD_H = ROWS * TILE;   // 224
+const HUD_H = 30;
+const LOG_W = WORLD_W;
+const LOG_H = HUD_H + WORLD_H + 4; // 258
+const STEP = 1 / 60;
+
+const SC = {
+  STEP: 10,            // each horizontal step (IGN, FAQ)
+  CART: 100,           // landing in a mine cart (FAQ)
+  STUN: 500,           // stunning a guard (FAQ)
+  BONUS_START: 5000,   // APPROXIMATION: starting bonus not documented in sources found
+  BONUS_TICK: 10,      // bonus counts down in tens
+  BONUS_PERIOD: 0.4,   // APPROXIMATION: countdown rate not documented
+  WARN: 400,           // music starts at 400 (FAQ)
+  EXTRA_SCORE: 30000,  // bonus life (dip switch default, MAME/KLOV)
+  DYN: 300, UP_POWER: 200, FOREMAN: 2000, ROCK: 100, LEVELBASE: 1000
+};
+
+// ---------------------------------------------------------------- maps (from ASchultz GameFAQs map, transcribed)
+const MAP_L1 = [
+  "..........................................",
+  "###H#######H#####H###|# .. ...|.. ...$.H #",
+  "###H##v####H#####H#v#|# ##H###|##H######H#",
+  "###H....$+.H... ....$|#H##H###|##H...$. H#",
+  "###H####### ###H#####|#H$#H###|########H##",
+  "# #H..... # ###H..$##|####H###|########H##",
+  "#H$H\\\\\\\\\\H# #########|..$..###|########H##",
+  "#H#H#####H# #########|########|....H###H##",
+  "#H#H#####H# .....+. .|... $...|####H###H##",
+  "#H#H.....H$ #######H##### ####|####_ ..H #",
+  "#H$H/////## ##   ##H....  ####|. +$ H###H#",
+  "###H. .+... $#..@*.H####H.v###|#v##H####H#",
+  "###H#v#####v#######H#v##H__...|.$..H.$..H#",
+  "#..H...............H....H.$###############",
+];
+const MAP_L2 = [
+  "..........................................",
+  "###H#######H#####H###|# $. ...|.$ .....H #",
+  "###H##v####H#####H#v#|# ##H###|##H######H#",
+  "###H....$+.H... .....|#H##H###|##H...$. H#",
+  "###H####### ###H#####|#H$#H###|########H##",
+  "# #H..... # ###H..$##|####H###|########H##",
+  "#H.H\\\\\\\\\\H# #########|.....###|########H##",
+  "#H#H#####H# #########|########|....H###H##",
+  "#H#H#####H# $....+. .|... $..$|####H###H##",
+  "#H#H.....H$ #######H##### ####|####_ ..H #",
+  "#H$H/////## ##   ##H....  ####|. +$ H###H#",
+  "###H. .+... $#..@*.H####H.v###|#v##H####H#",
+  "###H#v#####v#######H#v##H__...|.$..H.$..H#",
+  "#..H....$..........H....H.$###############",
+];
+// hand-tuned fixes to the transcription (see rules sheet)
+function fixMap(src) {
+  const m = src.map(r => r.padEnd(COLS, '#').slice(0, COLS).split(''));
+  // ladder column 3 continues down to the bottom floor (transcription drops its last cell)
+  if (m[12][3] === 'H') m[13][3] = 'H';
+  // APPROXIMATION: the transcription leaves the pocket with the pickaxe and bag at row 11 (cols 7..12)
+  // with no entrance; a short ladder up from the bottom corridor makes it reachable.
+  m[12][12] = 'H';
+  return m;
+}
+// Cart tracks, read from the FAQ map: upper handholds sit in the ceiling row (row 2) so those carts
+// run on row 3; lower handholds sit inside their corridor row (11 or 12).
+const TRACKS = [
+  { r: 3, a: 4, b: 10, handles: [6] },
+  { r: 3, a: 12, b: 20, handles: [19] },
+  { r: 11, a: 24, b: 29, handles: [26] },
+  { r: 11, a: 31, b: 33, handles: [32] },
+  { r: 12, a: 4, b: 10, handles: [5] },
+  { r: 12, a: 12, b: 18, handles: [11] },
+  { r: 12, a: 23, b: 29, handles: [21] },
+];
+
+// ---------------------------------------------------------------- utilities
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+let rng = mulberry32(1982);
+const rr = (a, b) => a + rng() * (b - a);
+const ri = (a, b) => Math.floor(rr(a, b + 1));
+
+// ---------------------------------------------------------------- storage
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } }
+};
+const HS_KEY = 'lanternLoot.hiScores.v1';
+const MEDAL_KEY = 'lanternLoot.medals.v1';
+const PREF_KEY = 'lanternLoot.prefs.v1';
+let hiScores = LS.get(HS_KEY, null);
+if (!Array.isArray(hiScores) || !hiScores.length) {
+  hiScores = [
+    { i: 'EEL', s: 18900, m: 'C' }, { i: 'ACE', s: 17900, m: 'C' }, { i: 'ORO', s: 16000, m: 'U' },
+    { i: 'NEO', s: 15100, m: 'C' }, { i: 'LUX', s: 14200, m: 'U' }, { i: 'GEM', s: 12000, m: 'C' },
+    { i: 'ZAP', s: 10000, m: 'U' }, { i: 'DIG', s: 8000, m: 'C' }, { i: 'ORE', s: 6000, m: 'U' }, { i: 'MIN', s: 4000, m: 'C' }
+  ];
+}
+let medals = LS.get(MEDAL_KEY, {});
+const prefs = LS.get(PREF_KEY, { muted: false });
+
+// ---------------------------------------------------------------- audio
+const AudioSys = {
+  ctx: null, master: null, musicGain: null, sfxGain: null, muted: !!prefs.muted,
+  musicMode: 'off', musicStep: 0, musicTimer: 0, warn: false, tempo: 0.16,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => { }); return; }
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    try {
+      this.ctx = new AC();
+      this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.8; this.master.connect(this.ctx.destination);
+      this.musicGain = this.ctx.createGain(); this.musicGain.gain.value = 0.32; this.musicGain.connect(this.master);
+      this.sfxGain = this.ctx.createGain(); this.sfxGain.gain.value = 0.9; this.sfxGain.connect(this.master);
+    } catch (e) { this.ctx = null; }
+  },
+  setMuted(m) { this.muted = m; prefs.muted = m; LS.set(PREF_KEY, prefs); if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.8, this.ctx.currentTime, 0.02); },
+  tone(freq, dur, type = 'square', vol = 0.2, slide = 0, dest = null, delay = 0) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime + delay;
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq + slide), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(dest || this.sfxGain); o.start(t); o.stop(t + dur + 0.05);
+  },
+  noise(dur, vol = 0.3, freq = 1200, delay = 0, type = 'lowpass') {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime + delay;
+    const n = Math.floor(this.ctx.sampleRate * dur);
+    const buf = this.ctx.createBuffer(1, n, this.ctx.sampleRate); const d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const f = this.ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq;
+    const g = this.ctx.createGain(); g.gain.value = vol;
+    src.connect(f); f.connect(g); g.connect(this.sfxGain); src.start(t);
+  },
+  sfx(name) {
+    if (!this.ctx || this.muted) return;
+    switch (name) {
+      case 'step': this.tone(180, 0.03, 'square', 0.025); break;
+      case 'pickup': this.tone(520, 0.07, 'square', 0.15, 200); this.tone(780, 0.08, 'square', 0.12, 0, null, 0.06); break;
+      case 'drop': this.tone(400, 0.08, 'square', 0.12, -200); break;
+      case 'deliver': [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.12, 'square', 0.18, 0, null, i * 0.07)); break;
+      case 'deliverUp': [523, 659, 784, 1046, 1318, 1568].forEach((f, i) => { this.tone(f, 0.14, 'square', 0.16, 0, null, i * 0.06); this.tone(f * 2, 0.1, 'triangle', 0.06, 0, null, i * 0.06); }); break;
+      case 'blue': [392, 523, 659, 784, 1046, 1318, 1568].forEach((f, i) => this.tone(f, 0.16, 'triangle', 0.2, 0, null, i * 0.08)); break;
+      case 'stun': this.tone(900, 0.25, 'sawtooth', 0.18, -700); this.noise(0.15, 0.2, 2500); break;
+      case 'bonk': this.tone(300, 0.18, 'triangle', 0.25, -220); break;
+      case 'pick': this.tone(700, 0.06, 'square', 0.12, 300); break;
+      case 'dig': this.noise(0.12, 0.25, 1800); this.tone(220, 0.1, 'square', 0.1, -80); break;
+      case 'wallbreak': this.noise(0.4, 0.4, 900); this.tone(120, 0.4, 'sawtooth', 0.2, -60); break;
+      case 'grab': this.tone(600, 0.1, 'triangle', 0.15, 300); break;
+      case 'cart': this.tone(200, 0.12, 'square', 0.15, 150); this.noise(0.1, 0.15, 3000, 0, 'highpass'); break;
+      case 'cartloop': this.noise(0.05, 0.06, 2500, 0, 'bandpass'); break;
+      case 'die': [600, 500, 420, 330, 250, 180, 120].forEach((f, i) => this.tone(f, 0.16, 'square', 0.18, -30, null, i * 0.12)); break;
+      case 'extra': [660, 880, 660, 880, 1320].forEach((f, i) => this.tone(f, 0.12, 'square', 0.18, 0, null, i * 0.1)); break;
+      case 'level': [523, 587, 659, 784, 880, 1046, 1318].forEach((f, i) => this.tone(f, 0.18, 'triangle', 0.2, 0, null, i * 0.11)); break;
+      case 'warn': this.tone(880, 0.08, 'square', 0.1); break;
+      case 'menu': this.tone(440, 0.06, 'square', 0.12, 100); break;
+      case 'start': [392, 523, 659, 784].forEach((f, i) => this.tone(f, 0.12, 'square', 0.18, 0, null, i * 0.09)); break;
+      case 'power': [440, 660, 880, 1100].forEach((f, i) => this.tone(f, 0.1, 'triangle', 0.18, 0, null, i * 0.06)); break;
+      case 'boom': this.noise(0.7, 0.6, 600); this.tone(90, 0.6, 'sawtooth', 0.35, -50); break;
+      case 'rumble': this.noise(0.6, 0.3, 300); break;
+      case 'rock': this.noise(0.12, 0.25, 700); break;
+      case 'medal': [784, 988, 1175, 1568].forEach((f, i) => this.tone(f, 0.15, 'triangle', 0.16, 0, null, i * 0.08)); break;
+      case 'foreman': this.tone(110, 0.5, 'sawtooth', 0.25, 40); this.tone(116, 0.5, 'sawtooth', 0.2, 40); break;
+      case 'pause': this.tone(500, 0.08, 'square', 0.12, -100); break;
+    }
+  },
+  // music sequencer
+  setMusic(mode, upgraded) { this.musicMode = mode; this.upgraded = upgraded; this.musicStep = 0; this.musicTimer = 0; },
+  updateMusic(dt) {
+    if (!this.ctx || this.musicMode === 'off') return;
+    this.musicTimer -= dt;
+    if (this.musicTimer > 0) return;
+    const up = this.upgraded;
+    this.tempo = this.musicMode === 'warn' ? 0.11 : (up ? 0.14 : 0.18);
+    this.musicTimer += this.tempo;
+    const s = this.musicStep++;
+    // original synthesized tunes (not copied from the arcade)
+    const bassC = [55, 55, 65.4, 55, 73.4, 65.4, 55, 49];
+    const bassW = [49, 46.2, 43.7, 41.2];
+    const leadC = [220, 0, 261.6, 329.6, 293.7, 0, 261.6, 246.9, 220, 0, 196, 220, 261.6, 293.7, 329.6, 0];
+    const leadU = [220, 261.6, 329.6, 440, 392, 329.6, 293.7, 329.6, 261.6, 329.6, 392, 523.3, 440, 392, 329.6, 246.9];
+    const leadW = [440, 415.3, 392, 370, 349.2, 370, 392, 415.3];
+    const mg = this.musicGain;
+    if (this.musicMode === 'warn') {
+      this.tone(leadW[s % leadW.length], 0.09, 'square', 0.12, 0, mg);
+      this.tone(bassW[Math.floor(s / 2) % bassW.length], 0.1, 'triangle', 0.2, 0, mg);
+    } else if (this.musicMode === 'play') {
+      const lead = up ? leadU : leadC;
+      const n = lead[s % lead.length];
+      if (n) this.tone(n, this.tempo * 0.9, up ? 'square' : 'triangle', up ? 0.07 : 0.09, 0, mg);
+      if (s % 2 === 0) this.tone(bassC[(s / 2) % bassC.length | 0], this.tempo * 1.6, 'triangle', 0.22, 0, mg);
+      if (up) {
+        if (s % 4 === 2) this.tone(leadU[(s + 5) % leadU.length] * 2, this.tempo * 0.5, 'sine', 0.04, 0, mg);
+        if (s % 8 === 0) this.noise(0.08, 0.05, 200, 0, 'lowpass');
+        if (s % 8 === 4) this.noise(0.04, 0.04, 6000, 0, 'highpass');
+      }
+    } else if (this.musicMode === 'title') {
+      const arp = [220, 277.2, 329.6, 440, 329.6, 277.2];
+      this.tone(arp[s % arp.length], 0.2, 'triangle', 0.08, 0, mg);
+      if (s % 6 === 0) this.tone(55, 0.6, 'sine', 0.2, 0, mg);
+    }
+  }
+};
+
+// ---------------------------------------------------------------- level parsing
+function parseLevel(src, levelNo) {
+  const m = fixMap(src);
+  const L = {
+    t: [], bags: [], picks: [], handles: [], soft: [], elev: [], tracks: [], thin: [],
+    blue: null
+  };
+  for (let r = 0; r < ROWS; r++) {
+    L.t.push([]);
+    for (let c = 0; c < COLS; c++) {
+      let ch = m[r][c];
+      let tile = '.';
+      if (ch === '#') tile = '#';
+      else if (ch === 'H') tile = 'H';
+      else if (ch === '|') tile = '|';
+      else if (ch === '\\') tile = '\\';
+      else if (ch === '/') tile = '/';
+      else if (ch === '_') tile = '_';
+      else if (ch === '*') { tile = '*'; L.soft.push({ c, r, hp: 4, max: 4 }); }
+      else if (ch === ' ') tile = ' ';
+      L.t[r].push(tile);
+      const cx = c * TILE + TILE / 2, fy = (r + 1) * TILE;
+      if (ch === '$') L.bags.push({ c, r, x: cx, y: fy, blue: false, state: 'ground', vy: 0, vx: 0, home: { c, r } });
+      if (ch === '@') { const b = { c, r, x: cx, y: fy, blue: true, state: 'ground', vy: 0, vx: 0, home: { c, r } }; L.bags.push(b); L.blue = b; }
+      if (ch === '+') L.picks.push({ c, r, x: cx, y: fy, state: 'ground', vy: 0, home: { c, r }, timer: 0 });
+      if (ch === 'v') { /* handholds placed from TRACKS */ }
+    }
+  }
+  // elevators: columns containing '|'
+  for (let c = 0; c < COLS; c++) {
+    let top = -1, bot = -1;
+    for (let r = 0; r < ROWS; r++) if (L.t[r][c] === '|') { if (top < 0) top = r; bot = r; }
+    if (top >= 0) {
+      // stops: rows where floor exists left or right at same row (platform beside shaft)
+      const stops = [0];
+      for (let r = top; r <= bot; r++) {
+        const sideFloor = (cc) => cc >= 0 && cc < COLS && L.t[r][cc] !== '#' && L.t[r][cc] !== ' ' && r + 1 < ROWS && (L.t[r + 1][cc] === '#' || L.t[r + 1][cc] === '_' || L.t[r][cc] === 'H');
+        const leftOpen = c > 0 && L.t[r][c - 1] !== '#' && (sideFloor(c - 1) || L.t[r][c - 1] === 'H');
+        const rightOpen = c < COLS - 1 && L.t[r][c + 1] !== '#' && (sideFloor(c + 1) || L.t[r][c + 1] === 'H');
+        if ((leftOpen || rightOpen) && r > 0) stops.push(r);
+      }
+      if (!stops.includes(bot)) stops.push(bot);
+      stops.sort((a, b) => a - b);
+      L.elev.push({ c, top, bot, stops, row: 0, y: TILE, dir: 1, wait: 0, riders: [] });
+    }
+  }
+  L.tracks = TRACKS.map(t => ({ r: t.r, a: t.a, b: t.b, handles: t.handles.slice() }));
+  for (const t of L.tracks) {
+    for (const hc of t.handles) { L.handles.push({ c: hc, r: t.r }); if (L.t[t.r - 1][hc] === 'v') L.t[t.r - 1][hc] = '#'; }
+    for (let c = t.a; c <= t.b; c++) if (L.t[t.r][c] === 'v') L.t[t.r][c] = '.';
+  }
+  return L;
+}
+
+// ---------------------------------------------------------------- game state
+const G = {
+  mode: 'title',          // title, play, dying, levelclear, bonus, gameover, initials, scores, howto, medals
+  paused: false,
+  variant: 'classic',     // classic | upgraded
+  players: 1,             // 1, 2 (alternating)
+  coop: false,
+  menuIdx: 0,
+  time: 0,
+  level: null,
+  levelNo: 1,
+  pl: [],                 // player slots
+  cur: 0,
+  actors: [],             // active miners
+  guards: [],
+  carts: [],
+  bags: [],
+  picks: [],
+  barrow: null,
+  bonus: SC.BONUS_START,
+  bonusT: 0,
+  cam: 0,
+  shake: 0,
+  slowmo: 0,
+  particles: [],
+  popups: [],
+  msg: null,
+  msgT: 0,
+  stateT: 0,
+  rocks: [],
+  powers: [],
+  foreman: null,
+  combo: 0,
+  comboT: 0,
+  hi: 0,
+  initials: null,
+  newMedals: [],
+  flash: 0,
+  stats: {},
+  attract: 0,
+  bonusStage: null,
+  deliveredThisLevel: 0,
+  totalBags: 0,
+  tick: 0,
+};
+
+function hiTop() { return hiScores.length ? hiScores[0].s : 0; }
+G.hi = Math.max(hiTop(), 0);
+
+function tileAt(c, r) {
+  const L = G.level;
+  if (c < 0 || c >= COLS) return '#';
+  if (r < 0) return ' ';
+  if (r >= ROWS) return '#';
+  return L.t[r][c];
+}
+const isSolidTile = (t) => t === '#' || t === '*';
+function isLadder(c, r) { return tileAt(c, r) === 'H'; }
+function isShaft(c, r) { return tileAt(c, r) === '|'; }
+// a cell can be stood in if the cell below is solid/thin/slope or the cell is a ladder or below is ladder?
+function floorBelow(c, r) {
+  const b = tileAt(c, r + 1);
+  return b === '#' || b === '_' || b === '*' || b === '\\' || b === '/' || b === 'H';
+}
+function slopeAt(c, r) { const t = tileAt(c, r); return (t === '\\' || t === '/') ? t : null; }
+
+// ---------------------------------------------------------------- miners
+function makeMiner(slot, idx) {
+  return {
+    slot, idx, x: 0, y: 0, c: 0, r: 0, dir: 1, face: 1,
+    st: 'walk',          // walk, climb, fall, hang, cart, elev, dead
+    carry: null,         // bag object
+    pick: null,          // pick object
+    barrow: false,
+    anim: 0, stepAcc: 0,
+    fallFrom: 0,
+    hang: null,
+    cart: null,
+    elev: null,
+    alive: true,
+    invuln: 0,
+    vy: 0,
+    climbDir: 0,
+    color: idx === 0 ? '#ff4fd8' : '#4ffcff',
+    powers: { boots: 0, magnet: 0, gold: 0, dyn: 0 },
+    wantAction: false,
+    exitLock: 0,
+    dead: false,
+    lastStepX: 0,
+  };
+}
+
+function minerCell(p) { return { c: Math.floor(p.x / TILE), r: Math.floor((p.y - 1) / TILE) }; }
+
+function placeMiner(p, c, r) {
+  p.c = c; p.r = r; p.x = c * TILE + TILE / 2; p.y = (r + 1) * TILE; p.st = 'walk'; p.vy = 0; p.cart = null; p.elev = null; p.hang = null;
+}
+
+// ---------------------------------------------------------------- level setup
+function buildLevel(levelNo, keepBags) {
+  const src = levelNo === 1 ? MAP_L1 : MAP_L2;
+  G.level = parseLevel(src, levelNo);
+  const L = G.level;
+  G.bags = L.bags.map(b => Object.assign({}, b, { home: Object.assign({}, b.home) }));
+  G.picks = L.picks.map(p => Object.assign({}, p, { home: Object.assign({}, p.home) }));
+  G.totalBags = G.bags.length;
+  G.deliveredThisLevel = 0;
+  // carts
+  G.carts = L.tracks.map((t, i) => ({
+    track: t, x: (t.a + 1) * TILE + TILE / 2, y: (t.r + 1) * TILE, dir: i % 2 ? -1 : 1, rider: null, speed: 70 + Math.min(30, levelNo * 4), wait: 0, w: 14
+  }));
+  // wheelbarrow on surface
+  G.barrow = { x: 7 * TILE + TILE / 2, y: TILE, bags: 0, held: null, vx: 0 };
+  // guards
+  G.guards = [];
+  const starts = levelNo === 1 ? [[13, 13], [24, 13]] : [[13, 13], [24, 13], [36, 3]];
+  const nG = levelNo >= 3 ? 3 : 2;
+  for (let i = 0; i < nG; i++) {
+    const s = starts[i];
+    G.guards.push(makeGuard(s[0], s[1], i));
+  }
+  G.foreman = null;
+  if (G.variant === 'upgraded' && levelNo % 3 === 0) {
+    G.foreman = makeGuard(30, 13, 9); G.foreman.foreman = true; G.foreman.hp = 3; G.guards.push(G.foreman);
+  }
+  G.rocks = []; G.powers = []; G.particles = []; G.popups = [];
+  G.bonus = SC.BONUS_START; G.bonusT = 0;
+  G.combo = 0; G.comboT = 0;
+  G.rockTimer = rr(9, 14); G.powerTimer = rr(10, 16);
+  for (const e of L.elev) { e.row = 0; e.y = TILE; e.dir = 1; e.wait = 0.5; }
+}
+
+function makeGuard(c, r, i) {
+  return {
+    x: c * TILE + TILE / 2, y: (r + 1) * TILE, c, r, dir: -1, st: 'walk', stun: 0, vy: 0,
+    think: 0, target: null, i, anim: 0, foreman: false, hp: 1, hitBy: null, fallFrom: 0, speed: 0, wander: 0, col: i === 9 ? '#ffb020' : (i % 2 ? '#ff3b5c' : '#ff7a3b'),
+    stunScore: false, elev: null, stuck: 0
+  };
+}
+
+function resetPositionsAfterDeath() {
+  // player starts at surface, screen 1 (approximation of start spot)
+  for (const p of G.actors) {
+    if (p.dead) continue;
+  }
+}
+
+function startLife(p) {
+  placeMiner(p, 2, 0);
+  p.carry = null; p.pick = null; p.barrow = false; p.alive = true; p.invuln = 2.0; p.dead = false;
+  p.powers = { boots: 0, magnet: 0, gold: 0, dyn: 0 };
+}
+
+function newGame(variant, players, coop) {
+  G.variant = variant; G.players = players; G.coop = !!coop;
+  G.levelNo = 1;
+  G.pl = [];
+  const n = players === 2 ? 2 : 1;
+  for (let i = 0; i < n; i++) {
+    G.pl.push({ idx: i, score: 0, lives: 3, out: false, extraGiven: false, delivered: 0, stuns: 0, bestCombo: 0 });
+  }
+  G.cur = 0;
+  G.stats = { delivered: 0, stuns: 0, deaths: 0 };
+  buildLevel(1);
+  G.actors = [];
+  if (G.coop) {
+    for (let i = 0; i < n; i++) { const m = makeMiner(G.pl[i], i); startLife(m); if (i === 1) placeMiner(m, 4, 0); G.actors.push(m); }
+  } else {
+    const m = makeMiner(G.pl[0], 0); startLife(m); G.actors.push(m);
+  }
+  G.mode = 'play'; G.paused = false; G.stateT = 0;
+  G.cam = 0;
+  G.newMedals = [];
+  AudioSys.setMusic('play', G.variant === 'upgraded');
+  AudioSys.sfx('start');
+  showMsg(G.variant === 'upgraded' ? 'UPGRADED MODE' : 'CLASSIC MODE', 1.6);
+}
+
+function showMsg(s, t) { G.msg = s; G.msgT = t; }
+
+function addScore(slot, n) {
+  slot.score += n;
+  if (slot.score > G.hi) G.hi = slot.score;
+  if (!slot.extraGiven && slot.score >= SC.EXTRA_SCORE) { slot.extraGiven = true; slot.lives++; AudioSys.sfx('extra'); popup(null, 'EXTRA MINER!', '#7dff9a'); }
+}
+function popup(p, text, color, x, y) {
+  if (p) { x = p.x; y = p.y - 18; }
+  G.popups.push({ x: x == null ? WORLD_W / 2 : x, y: y == null ? 60 : y, text, color: color || '#fff', t: 1.4 });
+}
+function burst(x, y, color, n = 10, spd = 60) {
+  for (let i = 0; i < n; i++) {
+    const a = rr(0, Math.PI * 2), s = rr(spd * 0.3, spd);
+    G.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 20, t: rr(0.4, 0.9), color, size: rr(1, 2.6), grav: 120 });
+  }
+}
+
+// ---------------------------------------------------------------- input
+const keys = {};
+const touch = { l: false, r: false, u: false, d: false, a: false, l2: false, r2: false, u2: false, d2: false, a2: false };
+const pressed = { action: [false, false], start: false, pause: false, any: false, menuU: false, menuD: false, menuL: false, menuR: false };
+const held = { left: [false, false], right: [false, false], up: [false, false], down: [false, false], action: [false, false] };
+const prevHeldAction = [false, false];
+
+const pads = { prevBtn: {}, prevDir: {}, seen: false };
+
+function pollGamepads() {
+  const out = [];
+  let gps = [];
+  try { gps = navigator.getGamepads ? navigator.getGamepads() : []; } catch (e) { gps = []; }
+  for (const gp of gps) {
+    if (!gp) continue;
+    const ax = gp.axes || [];
+    const b = gp.buttons || [];
+    const val = (i) => b[i] ? (typeof b[i] === 'object' ? b[i].pressed || b[i].value > 0.5 : b[i] > 0.5) : false;
+    const dz = 0.4;
+    out.push({
+      index: gp.index,
+      left: val(14) || ax[0] < -dz, right: val(15) || ax[0] > dz, up: val(12) || ax[1] < -dz, down: val(13) || ax[1] > dz,
+      action: val(0) || val(2) || val(1) || val(3) || val(5) || val(7),
+      start: val(9), pause: val(8) || val(9),
+      any: b.some((x, i) => (typeof x === 'object' ? x.pressed : x > 0.5))
+    });
+  }
+  return out;
+}
+
+function gatherInput() {
+  for (let i = 0; i < 2; i++) { held.left[i] = false; held.right[i] = false; held.up[i] = false; held.down[i] = false; held.action[i] = false; }
+  const K = keys;
+  const two = G.coop && G.mode !== 'title';
+  // keyboard player 1: arrows (+WASD when not co-op)
+  let p1 = { left: K.ArrowLeft, right: K.ArrowRight, up: K.ArrowUp, down: K.ArrowDown, action: K.Space || K.KeyZ || K.ControlLeft || K.ControlRight || K.KeyJ };
+  if (!two) { p1.left = p1.left || K.KeyA; p1.right = p1.right || K.KeyD; p1.up = p1.up || K.KeyW; p1.down = p1.down || K.KeyS; p1.action = p1.action || K.KeyF; }
+  let p2 = { left: K.KeyA, right: K.KeyD, up: K.KeyW, down: K.KeyS, action: K.KeyF || K.ShiftLeft || K.KeyG };
+  // touch
+  p1.left = p1.left || touch.l; p1.right = p1.right || touch.r; p1.up = p1.up || touch.u; p1.down = p1.down || touch.d; p1.action = p1.action || touch.a;
+  if (two) { p2.left = p2.left || touch.l2; p2.right = p2.right || touch.r2; p2.up = p2.up || touch.u2; p2.down = p2.down || touch.d2; p2.action = p2.action || touch.a2; }
+  else { p1.left = p1.left || touch.l2; p1.right = p1.right || touch.r2; p1.up = p1.up || touch.u2; p1.down = p1.down || touch.d2; p1.action = p1.action || touch.a2; }
+  // gamepads
+  const gpl = pollGamepads();
+  const gpEdge = { start: false, action: false, up: false, down: false, left: false, right: false, pause: false };
+  gpl.forEach((gp, gi) => {
+    const id = gp.index;
+    const pv = pads.prevBtn[id] || {};
+    for (const k of ['start', 'action', 'up', 'down', 'left', 'right', 'pause']) if (gp[k] && !pv[k]) gpEdge[k] = true;
+    pads.prevBtn[id] = { start: gp.start, action: gp.action, up: gp.up, down: gp.down, left: gp.left, right: gp.right, pause: gp.pause };
+    let target;
+    if (G.players === 1 || !two && G.players !== 2) target = p1; // 1-player: every gamepad drives P1
+    else if (two) target = gi === 0 ? p1 : p2;
+    else target = p1; // alternating 2P: all pads drive the current player
+    target.left = target.left || gp.left; target.right = target.right || gp.right; target.up = target.up || gp.up; target.down = target.down || gp.down; target.action = target.action || gp.action;
+  });
+  const set = (i, s) => { held.left[i] = !!s.left; held.right[i] = !!s.right; held.up[i] = !!s.up; held.down[i] = !!s.down; held.action[i] = !!s.action; };
+  set(0, p1); set(1, two ? p2 : p1);
+  for (let i = 0; i < 2; i++) { pressed.action[i] = held.action[i] && !prevHeldAction[i]; prevHeldAction[i] = held.action[i]; }
+  G.gpEdge = gpEdge;
+}
+
+// ---------------------------------------------------------------- geometry helpers
+function supportBelow(c, r) {
+  // can an actor stand in cell (c,r)?
+  const t = tileAt(c, r);
+  if (isSolidTile(t)) return false;
+  if (t === 'H') return true;
+  if (floorBelow(c, r)) return true;
+  if (t === '\\' || t === '/') return true;
+  return false;
+}
+function slopeY(c, r, x) {
+  // feet y for slope cell
+  const t = tileAt(c, r);
+  const fx = clamp((x - c * TILE) / TILE, 0, 1);
+  if (t === '\\') return r * TILE + fx * TILE;       // down to right: top at left edge
+  if (t === '/') return (r + 1) * TILE - fx * TILE;  // up to right
+  return (r + 1) * TILE;
+}
+function cellOpen(c, r) { const t = tileAt(c, r); return !isSolidTile(t); }
+
+function elevatorAt(c, r, y) {
+  // elevator platform in column c whose top is near y
+  for (const e of G.level.elev) if (e.c === c && Math.abs(e.y - y) < 3) return e;
+  return null;
+}
+function elevatorUnder(c, y) {
+  for (const e of G.level.elev) if (e.c === c && e.y >= y - 2 && e.y <= y + 6) return e;
+  return null;
+}
+
+// ---------------------------------------------------------------- miner physics & actions
+const WALK = 62;        // px/s
+const CLIMB = 46;
+const FALL = 150;
+
+function minerSpeed(p) {
+  let s = WALK;
+  if (p.carry) s *= p.carry.blue ? 0.34 : 0.5;   // yellow bag halves speed (KLOV); blue "twice as heavy" -> approximated
+  if (p.powers.boots > 0) s *= 1.45;
+  return s;
+}
+function surfaceRow(p) { return p.r === 0; }
+
+function dropCarried(p, opts = {}) {
+  if (p.carry) {
+    const b = p.carry; p.carry = null;
+    b.state = 'fall'; b.vy = 0; b.vx = 0;
+    // bags are dropped behind the miner (FAQ)
+    let bx = p.x - p.face * 10;
+    if (opts.atFeet) bx = p.x;
+    b.x = clamp(bx, 6, WORLD_W - 6); b.y = p.y;
+    b.c = Math.floor(b.x / TILE); b.r = Math.floor((b.y - 1) / TILE);
+    if (isSolidTile(tileAt(b.c, b.r))) { b.x = p.x; b.c = Math.floor(b.x / TILE); }
+    b.droppedBy = p; b.dropT = 0.25;
+    AudioSys.sfx('drop');
+    return b;
+  }
+  if (p.pick) {
+    const k = p.pick; p.pick = null;
+    k.state = 'ground'; k.x = p.x - p.face * 8; k.y = p.y; k.c = Math.floor(k.x / TILE); k.r = p.r;
+    if (isSolidTile(tileAt(k.c, k.r))) { k.x = p.x; k.c = p.c; }
+    AudioSys.sfx('drop');
+    return k;
+  }
+  return null;
+}
+
+function nearBarrow(p) {
+  const b = G.barrow;
+  if (p.r !== 0) return false;
+  if (b.held && b.held !== p) return false;
+  return Math.abs(p.x - b.x) < 15;
+}
+
+function doAction(p) {
+  if (!p.alive || p.st === 'dead') return;
+  // hanging from a ceiling beam: release (drop into cart if one is below)
+  if (p.st === 'hang') {
+    const cart = cartUnder(p.x, p.hang.r);
+    p.st = 'fall'; p.vy = 0; p.fallFrom = p.y; p.hang = null;
+    if (cart) { boardCart(p, cart); }
+    return;
+  }
+  if (p.st === 'cart') {
+    // action while in cart under a handhold grabs the beam (FAQ: grab handles to get out)
+    const h = handleAbove(p.x, p.cart.track.r);
+    if (h) { leaveCartToHang(p, h); }
+    return;
+  }
+  // in upgraded mode, dynamite in pocket: action with nothing else? handled below by priority
+  // wheelbarrow deposit
+  if (p.carry && nearBarrow(p)) { deliverBag(p); return; }
+  // drop carried item
+  if (p.carry || p.pick) {
+    if (p.barrow) return;
+    dropCarried(p); return;
+  }
+  if (p.barrow) {
+    // release wheelbarrow unless over a ladder or elevator (FAQ)
+    const c = Math.floor(G.barrow.x / TILE);
+    if (tileAt(c, 1) === 'H' || tileAt(c, 1) === '|') { popup(p, 'CAN\'T DROP HERE', '#ffcc55'); return; }
+    p.barrow = false; G.barrow.held = null; AudioSys.sfx('drop'); return;
+  }
+  // grab ceiling beam
+  if ((p.st === 'walk') && p.r > 0) {
+    const h = G.level.handles.find(h => h.r === p.r && Math.abs((h.c * TILE + TILE / 2) - p.x) < 7);
+    if (h) { p.st = 'hang'; p.hang = h; p.x = h.c * TILE + TILE / 2; AudioSys.sfx('grab'); return; }
+  }
+  // pick up wheelbarrow
+  if (nearBarrow(p) && !G.barrow.held) { p.barrow = true; G.barrow.held = p; AudioSys.sfx('pickup'); return; }
+  // pick up bag (or pickaxe, whichever is closer)
+  let bag = G.bags.find(b => (b.state === 'ground' || b.state === 'slide') && Math.abs(b.x - p.x) < 10 && Math.abs(b.y - p.y) < 9);
+  const pkNear = G.picks.find(k => k.state === 'ground' && Math.abs(k.x - p.x) < 10 && Math.abs(k.y - p.y) < 9);
+  if (bag && pkNear && Math.abs(pkNear.x - p.x) < Math.abs(bag.x - p.x)) bag = null;
+  if (bag && p.st !== 'fall') { bag.state = 'carried'; bag.carrier = p; p.carry = bag; AudioSys.sfx('pickup'); burst(bag.x, bag.y - 6, '#ffd84a', 6, 40); return; }
+  // pick up pickaxe
+  const pk = G.picks.find(k => k.state === 'ground' && Math.abs(k.x - p.x) < 10 && Math.abs(k.y - p.y) < 9);
+  if (pk && p.st !== 'fall') { pk.state = 'held'; pk.holder = p; p.pick = pk; pk.timer = pk.gold ? 30 : 12; AudioSys.sfx('pick'); return; }
+  // upgraded: use dynamite
+  if (G.variant === 'upgraded' && p.powers.dyn > 0) { useDynamite(p); return; }
+  // dig soft wall with... nothing
+}
+
+function handleAbove(x, r) {
+  return G.level.handles.find(h => h.r === r && Math.abs(h.c * TILE + TILE / 2 - x) < 8);
+}
+function cartUnder(x, r) {
+  return G.carts.find(ct => ct.track.r === r && Math.abs(ct.x - x) < 9);
+}
+function boardCart(p, cart) {
+  p.st = 'cart'; p.cart = cart; cart.rider = p; p.x = cart.x; p.y = cart.y - 2; p.r = cart.track.r;
+  addScore(p.slot, SC.CART); popup(p, '100', '#9ffcff'); AudioSys.sfx('cart');
+  if (G.variant === 'upgraded') p.slot.cartRides = (p.slot.cartRides || 0) + 1;
+}
+function leaveCartToHang(p, h) {
+  const cart = p.cart; cart.rider = null; p.cart = null;
+  p.st = 'hang'; p.hang = h; p.x = h.c * TILE + TILE / 2; p.y = (h.r + 1) * TILE; AudioSys.sfx('grab');
+}
+
+function deliverBag(p) {
+  const b = p.carry; p.carry = null;
+  b.state = 'delivered';
+  G.barrow.bags++;
+  G.deliveredThisLevel++;
+  p.slot.delivered++;
+  let pts = Math.max(0, Math.round(G.bonus));
+  if (b.blue) pts *= 2;
+  let mult = 1;
+  if (G.variant === 'upgraded') {
+    if (G.comboT > 0) G.combo = Math.min(5, G.combo + 1); else G.combo = 1;
+    G.comboT = 14;
+    mult = G.combo;
+    p.slot.bestCombo = Math.max(p.slot.bestCombo || 0, G.combo);
+  }
+  pts *= mult;
+  addScore(p.slot, pts);
+  popup(null, '+' + pts + (mult > 1 ? '  x' + mult : ''), b.blue ? '#6fb8ff' : '#ffe066', G.barrow.x, G.barrow.y - 22);
+  burst(G.barrow.x, G.barrow.y - 8, b.blue ? '#6fb8ff' : '#ffd84a', b.blue ? 26 : 16, 90);
+  AudioSys.sfx(b.blue ? 'blue' : (G.variant === 'upgraded' ? 'deliverUp' : 'deliver'));
+  if (G.variant === 'upgraded') { G.shake = Math.max(G.shake, 4); if (mult >= 3) G.slowmo = 0.5; }
+  G.bonus = SC.BONUS_START; G.bonusT = 0;
+  checkLevelClear();
+}
+
+function checkLevelClear() {
+  const left = G.bags.filter(b => b.state !== 'delivered').length;
+  if (left === 0 && G.mode === 'play') {
+    G.mode = 'levelclear'; G.stateT = 0;
+    AudioSys.sfx('level'); AudioSys.setMusic('off');
+    // extra miner for completing a level (FAQ)
+    const slots = G.coop ? G.pl : [G.actors[0].slot];
+    for (const s of slots) if (!s.out) s.lives++;
+    // remaining bonus awarded (FAQ: points as you walk off after completing a level) -- approximated
+    const s0 = G.actors[0].slot;
+    addScore(s0, Math.max(0, Math.round(G.bonus)) + SC.LEVELBASE * G.levelNo);
+    if (G.variant === 'upgraded') awardMedal('prospector');
+  }
+}
+
+function killMiner(p, why) {
+  if (!p.alive || p.invuln > 0 && why !== 'bonus') return;
+  p.alive = false; p.st = 'dead'; p.deadT = 0;
+  p.slot.lives--;
+  G.stats.deaths++;
+  // bag carried disappears (FAQ/IGN)
+  if (p.carry) { p.carry.state = 'gone'; p.carry = null; }
+  if (p.pick) { p.pick.state = 'ground'; p.pick = null; }
+  if (p.barrow) { p.barrow = false; G.barrow.held = null; }
+  if (p.cart) { p.cart.rider = null; p.cart = null; }
+  p.elev = null;
+  p.why = why;
+  AudioSys.sfx('die');
+  burst(p.x, p.y - 8, '#ff4f6f', 18, 80);
+  if (G.variant === 'upgraded') G.shake = 8;
+  G.combo = 0; G.comboT = 0;
+}
+
+function updateMiner(p, dt, inp) {
+  if (!p.alive) { p.deadT = (p.deadT || 0) + dt; return; }
+  if (p.invuln > 0) p.invuln -= dt;
+  for (const k in p.powers) if (k !== 'dyn' && p.powers[k] > 0) p.powers[k] -= dt;
+  const L = inp.left, R = inp.right, U = inp.up, D = inp.down;
+  p.anim += dt * 8;
+  const pc = minerCell(p); p.c = pc.c; p.r = pc.r;
+
+  if (p.st === 'hang') {
+    p.y = (p.hang.r + 1) * TILE;
+    // hanging: can pick up/drop? keep simple
+    return;
+  }
+  if (p.st === 'cart') {
+    const ct = p.cart;
+    p.x = ct.x; p.y = ct.y - 2; p.r = ct.track.r;
+    // jump out with joystick (manual). Exit near the ends when the cart bounces (FAQ) -- approximated: exit allowed in outer 2 tiles
+    const nearEnd = p.x < (ct.track.a + 2) * TILE || p.x > (ct.track.b - 1) * TILE;
+    if ((L || R) && p.exitLock <= 0) {
+      const wantDir = L ? -1 : 1;
+      if (nearEnd || G.variant === 'upgraded') {
+        ct.rider = null; p.cart = null; p.st = 'walk';
+        p.x += wantDir * 12; p.face = wantDir;
+        p.y = (ct.track.r + 1) * TILE;
+      } else if (wantDir === ct.dir && ct.wait <= 0) {
+        // jumping off in the direction of travel too early is lethal (FAQ)
+        killMiner(p, 'cart');
+      }
+    }
+    if (p.exitLock > 0) p.exitLock -= dt;
+    return;
+  }
+  if (p.st === 'fall') {
+    p.vy += 420 * dt;
+    p.y += p.vy * dt;
+    // horizontal drift small
+    if (L) p.x -= 20 * dt; if (R) p.x += 20 * dt;
+    p.x = clamp(p.x, 6, WORLD_W - 6);
+    const c = Math.floor(p.x / TILE);
+    // landing on elevator?
+    for (const e of G.level.elev) {
+      if (e.c === c && p.y >= e.y - 1 && p.y - p.vy * dt <= e.y + 2 && e.y > p.fallFrom - 2) { landOnElev(p, e); return; }
+    }
+    // landing in cart?
+    const ct = G.carts.find(ct => Math.abs(ct.x - p.x) < 9 && p.y >= ct.y - 2 && p.y - p.vy * dt <= ct.y + 3 && ct.track.r === Math.floor((p.y - 1) / TILE));
+    if (ct && !ct.rider) { boardCart(p, ct); return; }
+    const r = Math.floor((p.y - 1) / TILE);
+    const t = tileAt(c, r);
+    if (t === 'H') { p.st = 'climb'; p.y = (r + 1) * TILE; return; }
+    const fy = (r + 1) * TILE;
+    if (p.y >= fy && (supportBelow(c, r) || isSolidTile(tileAt(c, r)))) {
+      if (isSolidTile(t)) { p.y -= p.vy * dt; return; }
+      p.y = (t === '\\' || t === '/') ? slopeY(c, r, p.x) : fy;
+      const drop = p.y - p.fallFrom;
+      p.st = 'walk'; p.vy = 0;
+      if (drop > TILE * 2.2) { killMiner(p, 'fall'); }
+      return;
+    }
+    if (p.y > ROWS * TILE) { killMiner(p, 'fall'); }
+    return;
+  }
+
+  // elevator riding
+  if (p.st === 'elev') {
+    const e = p.elev;
+    p.y = e.y;
+    const c = Math.floor(p.x / TILE);
+    const r = Math.floor((e.y - 1) / TILE + 0.01);
+    // step off left/right when a platform is beside the elevator
+    if (L || R) {
+      const d = L ? -1 : 1;
+      const nc = e.c + d;
+      if (Math.abs(e.y - (Math.round(e.y / TILE)) * TILE) < 2.5) {
+        const rr2 = Math.round(e.y / TILE) - 1;
+        if (cellOpen(nc, rr2) && (supportBelow(nc, rr2) || tileAt(nc, rr2) === 'H')) {
+          p.st = tileAt(nc, rr2) === 'H' ? 'climb' : 'walk'; p.elev = null; p.x = nc * TILE + TILE / 2; p.y = (rr2 + 1) * TILE; p.face = d;
+          return;
+        }
+      }
+    }
+    if (U || D) { /* stay */ }
+    // if elevator at top and player presses up? top is surface row 0
+    if (e.y <= TILE + 0.5 && U) { }
+    return;
+  }
+
+  // climbing
+  const onLadder = tileAt(p.c, p.r) === 'H' || (tileAt(p.c, p.r + 1) === 'H' && Math.abs(p.y - (p.r + 1) * TILE) < 1 && false);
+  if (p.st === 'climb' || (onLadder && (U || D))) {
+    if (p.st !== 'climb' && onLadder) { p.st = 'climb'; p.x = p.c * TILE + TILE / 2; }
+    updateClimb(p, dt, inp);
+    return;
+  }
+
+  // walking
+  let dx = 0;
+  if (L) dx -= 1; if (R) dx += 1;
+  if (dx !== 0) {
+    p.face = dx;
+    const sp = minerSpeed(p) * (p.barrow ? 1 : 1);
+    const nx = p.x + dx * sp * dt;
+    const leadX = nx + dx * 6;
+    const lc = Math.floor(leadX / TILE);
+    const r = Math.floor((p.y - 1) / TILE);
+    let blocked = false;
+    if (lc < 0 || lc >= COLS) blocked = true;
+    else if (isSolidTile(tileAt(lc, r))) blocked = true;
+    // slope walls: entering a slope cell from the side is fine
+    if (!blocked) {
+      const ox = p.x;
+      p.x = nx;
+      p.stepAcc += Math.abs(nx - ox);
+      if (p.stepAcc >= 7) { p.stepAcc = 0; addScore(p.slot, SC.STEP); if (rng() < 0.5) AudioSys.sfx('step'); }
+      if (p.barrow) { G.barrow.x = p.x + p.face * 11; G.barrow.x = clamp(G.barrow.x, 8, WORLD_W - 8); }
+    } else {
+      // nudge to edge
+    }
+    p.anim += dt * 4;
+  }
+  // slope following
+  {
+    const c = Math.floor(p.x / TILE);
+    let r = Math.floor((p.y - 1) / TILE);
+    const t = tileAt(c, r);
+    if (t === '\\' || t === '/') { p.y = slopeY(c, r, p.x); }
+    else if (tileAt(c, r + 1) === '\\' || tileAt(c, r + 1) === '/') {
+      // walking onto slope from top? handled by cell
+    }
+  }
+  // vertical input: ladder or elevator
+  if (U || D) {
+    const c = Math.floor(p.x / TILE);
+    const r = Math.floor((p.y - 1) / TILE);
+    if (D && r < ROWS - 1) {
+      let lc = -1;
+      for (const cc of [c, c - 1, c + 1]) if (tileAt(cc, r + 1) === 'H' && Math.abs(p.x - (cc * TILE + TILE / 2)) < 9) { lc = cc; break; }
+      if (lc >= 0) { p.st = 'climb'; p.x = lc * TILE + TILE / 2; p.y += 2; return; }
+    }
+    if (U && r > 0 && tileAt(c, r) !== 'H' && Math.abs(p.x - (c * TILE + TILE / 2)) < 8 && tileAt(c, r - 1) === 'H') {
+      p.st = 'climb'; p.x = c * TILE + TILE / 2; p.y -= 2; return;
+    }
+    if ((U || D) && tileAt(c, r) === 'H' && Math.abs(p.x - (c * TILE + TILE / 2)) < 7) {
+      if (U && r === 0) { }
+      p.st = 'climb'; p.x = c * TILE + TILE / 2; return;
+    }
+    if (U && r === 0 && tileAt(c, 1) === 'H' && false) { }
+    // elevator: standing at shaft column
+    for (const e of G.level.elev) {
+      if (Math.abs(p.x - (e.c * TILE + TILE / 2)) < 7 && Math.abs(e.y - p.y) < 3 && (tileAt(c, r) === '|' || r === 0)) {
+        p.st = 'elev'; p.elev = e; p.x = e.c * TILE + TILE / 2; p.y = e.y; return;
+      }
+    }
+    // also enter elevator from surface if shaft below and elevator at top
+    if (r === 0) {
+      for (const e of G.level.elev) {
+        if (Math.abs(p.x - (e.c * TILE + TILE / 2)) < 7 && Math.abs(e.y - p.y) < 3) { p.st = 'elev'; p.elev = e; p.x = e.c * TILE + TILE / 2; return; }
+      }
+    }
+  }
+  // walk off edge -> fall, unless ladder below or elevator
+  {
+    const c = Math.floor(p.x / TILE);
+    const r = Math.floor((p.y - 1) / TILE);
+    const t = tileAt(c, r);
+    if (t !== 'H' && t !== '\\' && t !== '/' && !floorBelow(c, r)) {
+      const e = elevatorUnder(c, p.y);
+      if (t === '|' && e) { p.st = 'elev'; p.elev = e; p.y = e.y; return; }
+      if (tileAt(c, r) === '|' || !supportBelow(c, r)) {
+        // check elevator at this level
+        let onE = null;
+        for (const el of G.level.elev) if (el.c === c && Math.abs(el.y - p.y) < 3) onE = el;
+        if (onE) { p.st = 'elev'; p.elev = onE; p.y = onE.y; return; }
+        p.st = 'fall'; p.vy = 0; p.fallFrom = p.y;
+      }
+    }
+  }
+  // pickaxe swing vs guards
+  if (p.pick) swingCheck(p);
+  // magnet
+  if (p.powers.magnet > 0) {
+    for (const b of G.bags) if ((b.state === 'ground') && Math.abs(b.x - p.x) < 70 && Math.abs(b.y - p.y) < 20) {
+      b.x += Math.sign(p.x - b.x) * 40 * dt;
+    }
+  }
+}
+
+function landOnElev(p, e) { p.st = 'elev'; p.elev = e; p.y = e.y; p.vy = 0; p.x = e.c * TILE + TILE / 2; }
+
+function updateClimb(p, dt, inp) {
+  const U = inp.up, D = inp.down, L = inp.left, R = inp.right;
+  const c = Math.floor(p.x / TILE);
+  p.x = c * TILE + TILE / 2;
+  let dy = 0;
+  if (U) dy -= 1; if (D) dy += 1;
+  const sp = CLIMB * (p.carry ? 0.6 : 1); // climbing ~40% slower with bag (FAQ)
+  if (dy !== 0) {
+    const ny = p.y + dy * sp * dt;
+    const rCur = Math.floor((p.y - 1) / TILE);
+    if (dy < 0) {
+      // up: allowed if current cell ladder or cell above ladder; reaching surface
+      const headR = Math.floor((ny - TILE + 1) / TILE);
+      if (ny <= TILE + 1.0 && (rCur === 0 || tileAt(c, rCur) === 'H')) { p.y = TILE; p.st = 'walk'; return; }
+      if (tileAt(c, rCur) === 'H' || tileAt(c, rCur - 1) === 'H') { p.y = ny; }
+    } else {
+      const belowR = Math.floor((ny - 1) / TILE);
+      const footNext = Math.floor((ny + 1) / TILE);
+      if (tileAt(c, rCur) === 'H' || tileAt(c, belowR) === 'H') {
+        p.y = ny;
+        const r2 = Math.floor((p.y - 1) / TILE);
+        if (tileAt(c, r2) !== 'H' && floorBelow(c, r2)) { p.y = (r2 + 1) * TILE; p.st = 'walk'; }
+        if (p.y > ROWS * TILE) { p.y = ROWS * TILE; p.st = 'walk'; }
+      } else {
+        // bottom of ladder: step off onto floor
+        if (floorBelow(c, rCur)) { p.y = (rCur + 1) * TILE; p.st = 'walk'; }
+        else { p.st = 'fall'; p.vy = 0; p.fallFrom = p.y; }
+      }
+    }
+    p.anim += dt * 3;
+  }
+  // leave ladder horizontally if a floor is beside
+  if ((L || R) && dy === 0) {
+    const d = L ? -1 : 1;
+    const r = Math.floor((p.y - 1) / TILE);
+    const aligned = Math.abs(p.y - (r + 1) * TILE) < 3;
+    const nc = c + d;
+    if (aligned && cellOpen(nc, r) && (supportBelow(nc, r) || tileAt(nc, r) === 'H' || tileAt(nc, r) === '\\' || tileAt(nc, r) === '/')) {
+      p.x += d * 3; p.face = d;
+      const t = tileAt(nc, r);
+      p.st = t === 'H' ? 'climb' : 'walk';
+      if (t === '\\' || t === '/') p.y = slopeY(nc, r, p.x);
+    } else if (aligned && cellOpen(nc, r) && !supportBelow(nc, r)) {
+      // stepping into open air from ladder
+      p.x += d * 4; p.face = d; p.st = 'fall'; p.vy = 0; p.fallFrom = p.y;
+    }
+  }
+  // if not on ladder anymore and supported
+  const r = Math.floor((p.y - 1) / TILE);
+  if (p.st === 'climb' && tileAt(c, r) !== 'H' && tileAt(c, r + 1) !== 'H' && floorBelow(c, r) && Math.abs(p.y - (r + 1) * TILE) < 1.5) p.st = 'walk';
+  if (p.st === 'climb' && p.y <= TILE) { p.y = TILE; p.st = 'walk'; }
+}
+
+function swingCheck(p) {
+  const k = p.pick;
+  // pick lasts only while walking (FAQ): timer handled in update
+  for (const g of G.guards) {
+    if (g.stun > 0 || g.st === 'fall') continue;
+    const dx = g.x - p.x, dy = g.y - p.y;
+    if (Math.abs(dy) < 10 && Math.abs(dx) < 17 && Math.sign(dx || p.face) === p.face) {
+      stunGuard(g, p, 'pick');
+    }
+  }
+  // dig soft wall
+  const fc = Math.floor((p.x + p.face * 11) / TILE);
+  const r = Math.floor((p.y - 1) / TILE);
+  if (tileAt(fc, r) === '*') {
+    p.digT = (p.digT || 0) + STEP;
+    if (p.digT > 0.35) {
+      p.digT = 0;
+      const sw = G.level.soft.find(s => s.c === fc && s.r === r);
+      if (sw) {
+        sw.hp--; AudioSys.sfx('dig'); burst(fc * TILE + 8, r * TILE + 8, '#c8a06a', 6, 50);
+        if (sw.hp <= 0) { G.level.t[r][fc] = '.'; AudioSys.sfx('wallbreak'); burst(fc * TILE + 8, r * TILE + 8, '#ffcc77', 20, 80); popup(null, 'WALL BREACHED', '#ffcc77', fc * TILE + 8, r * TILE - 4); }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- guards
+function guardSpeed() {
+  // guards speed up as score rises (FAQ 4-2-2), relative to player walk
+  const s = Math.max(...G.pl.map(p => p.score));
+  let f;
+  if (s < 10000) f = 0.42; else if (s < 20000) f = 0.5; else if (s < 30000) f = 0.64; else if (s < 40000) f = 0.78; else f = 0.95;
+  if (G.levelNo >= 2) f = Math.min(1.0, f * 1.25); // level 2+ guards faster (IGN: twice as fast -- approximated curve)
+  return WALK * f;
+}
+function stunGuard(g, by, how) {
+  if (g.stun > 0) return;
+  if (g.foreman) {
+    g.hp--;
+    if (g.hp > 0) { g.hurt = 0.4; AudioSys.sfx('bonk'); burst(g.x, g.y - 10, '#ffb020', 10, 60); popup(null, 'FOREMAN ' + g.hp, '#ffb020', g.x, g.y - 24); g.x += Math.sign(g.x - (by ? by.x : g.x)) * 10; return; }
+    addScore(by ? by.slot : G.pl[0], SC.FOREMAN); popup(null, '+' + SC.FOREMAN + ' FOREMAN DOWN', '#ffb020', g.x, g.y - 24);
+    awardMedal('foreman');
+  }
+  const s = Math.max(...G.pl.map(p => p.score));
+  g.stun = clamp(6 - s / 12000, 2.5, 6);
+  g.st = 'stunfall'; g.vy = 0; g.hitBy = by;
+  g.how = how;
+  if (by && !g.foreman) { addScore(by.slot, SC.STUN); popup(null, '500', '#ff9ad5', g.x, g.y - 22); by.slot.stuns++; }
+  else if (by) by.slot.stuns++;
+  AudioSys.sfx(how === 'pick' ? 'stun' : 'bonk');
+  burst(g.x, g.y - 10, '#ffffff', 8, 60);
+  if (G.variant === 'upgraded') { G.shake = Math.max(G.shake, 5); G.slowmo = Math.max(G.slowmo, 0.35); }
+  if (by && by.slot.stuns >= 5) awardMedal('guardbuster');
+}
+
+function guardCanStand(c, r) { return cellOpen(c, r) && (supportBelow(c, r) || tileAt(c, r) === 'H' || tileAt(c, r) === '|'); }
+
+function updateGuard(g, dt) {
+  g.anim += dt * 7;
+  if (g.hurt > 0) g.hurt -= dt;
+  const c = Math.floor(g.x / TILE), r = Math.floor((g.y - 1) / TILE);
+  g.c = c; g.r = r;
+  if (g.st === 'stunfall') {
+    g.vy += 380 * dt; g.y += g.vy * dt;
+    const rr2 = Math.floor((g.y - 1) / TILE);
+    if (g.y >= (rr2 + 1) * TILE && (floorBelow(c, rr2) || tileAt(c, rr2 + 1) === 'H' && false)) {
+      if (floorBelow(c, rr2)) { g.y = (rr2 + 1) * TILE; g.st = 'stunned'; }
+    }
+    if (g.y > ROWS * TILE) { g.y = ROWS * TILE; g.st = 'stunned'; }
+    return;
+  }
+  if (g.stun > 0) {
+    g.stun -= dt;
+    if (g.stun <= 0) { g.st = 'walk'; if (g.foreman) g.hp = 3; }
+    return;
+  }
+  // choose target miner
+  const targets = G.actors.filter(p => p.alive);
+  if (!targets.length) return;
+  let tgt = targets[0];
+  for (const p of targets) if (Math.abs(p.x - g.x) + Math.abs(p.y - g.y) < Math.abs(tgt.x - g.x) + Math.abs(tgt.y - g.y)) tgt = p;
+  // flee if target holds pickaxe
+  const flee = targets.some(p => p.pick && Math.abs(p.x - g.x) < 120 && Math.abs(p.y - g.y) < 60);
+  g.think -= dt;
+  if (g.think <= 0) {
+    g.think = 0.35;
+    g.plan = planGuard(g, tgt, flee);
+  }
+  let sp = guardSpeed() * (g.foreman ? 0.9 : 1);
+  const plan = g.plan || { dx: 0, dy: 0 };
+  if (g.st === 'fall') {
+    g.vy += 380 * dt; g.y += g.vy * dt;
+    const r2 = Math.floor((g.y - 1) / TILE);
+    if (tileAt(c, r2) === 'H') { g.st = 'walk'; g.y = (r2 + 1) * TILE; }
+    else if (g.y >= (r2 + 1) * TILE && floorBelow(c, r2)) { g.y = (r2 + 1) * TILE; g.st = 'walk'; }
+    if (g.y >= ROWS * TILE) { g.y = ROWS * TILE; g.st = 'walk'; }
+    return;
+  }
+  if (plan.dy !== 0 && (tileAt(c, r) === 'H' || tileAt(c, r + (plan.dy > 0 ? 1 : -1)) === 'H' || tileAt(c, r) === '|')) {
+    // climb
+    const ladderHere = tileAt(c, r) === 'H' || tileAt(c, r + 1) === 'H' && plan.dy > 0 || tileAt(c, r - 1) === 'H' && plan.dy < 0;
+    if (ladderHere || tileAt(c, r) === '|') {
+      g.x = c * TILE + TILE / 2;
+      g.y += plan.dy * sp * 0.8 * dt;
+      if (g.y < TILE) g.y = TILE;
+      const r2 = Math.floor((g.y - 1) / TILE);
+      if (plan.dy > 0 && tileAt(c, r2) !== 'H' && floorBelow(c, r2) && Math.abs(g.y - (r2 + 1) * TILE) < 2) { g.y = (r2 + 1) * TILE; }
+      g.climbing = true;
+      return;
+    }
+  }
+  g.climbing = false;
+  if (plan.dx !== 0) {
+    const nx = g.x + plan.dx * sp * dt;
+    const lc = Math.floor((nx + plan.dx * 6) / TILE);
+    const r2 = Math.floor((g.y - 1) / TILE);
+    if (lc >= 0 && lc < COLS && !isSolidTile(tileAt(lc, r2))) {
+      g.x = nx; g.dir = plan.dx;
+      const t = tileAt(lc, r2);
+      if (t === '\\' || t === '/') g.y = slopeY(lc, r2, g.x);
+    }
+    // fall if no support
+    const cc = Math.floor(g.x / TILE);
+    const rr3 = Math.floor((g.y - 1) / TILE);
+    const t = tileAt(cc, rr3);
+    if (t !== 'H' && t !== '\\' && t !== '/' && !floorBelow(cc, rr3) && t !== '|') { g.st = 'fall'; g.vy = 0; }
+    if (t === '|') {
+      let onE = null; for (const e of G.level.elev) if (e.c === cc && Math.abs(e.y - g.y) < 3) onE = e;
+      if (!onE) { g.st = 'fall'; g.vy = 0; }
+    }
+  } else if (tileAt(c, r) === '|' ) {
+    for (const e of G.level.elev) if (e.c === c && Math.abs(e.y - g.y) < 2) { g.y = e.y; }
+  }
+  // slope
+  {
+    const cc = Math.floor(g.x / TILE), rr3 = Math.floor((g.y - 1) / TILE);
+    const t = tileAt(cc, rr3);
+    if (t === '\\' || t === '/') g.y = slopeY(cc, rr3, g.x);
+  }
+}
+
+// simple greedy planner with ladder awareness
+function planGuard(g, tgt, flee) {
+  const c = Math.floor(g.x / TILE), r = Math.floor((g.y - 1) / TILE);
+  const tc = Math.floor(tgt.x / TILE), tr = Math.floor((tgt.y - 1) / TILE);
+  let dx = 0, dy = 0;
+  const sgn = (v) => v > 0 ? 1 : v < 0 ? -1 : 0;
+  const horiz = sgn(tc - c), vert = sgn(tr - r);
+  const onLadder = tileAt(c, r) === 'H';
+  const ladderBelow = tileAt(c, r + 1) === 'H';
+  const ladderAbove = tileAt(c, r - 1) === 'H' || (r === 0 ? false : false);
+  if (flee) {
+    dx = -horiz || (g.dir || 1);
+    if (onLadder && rng() < 0.3) dy = rng() < 0.5 ? 1 : -1;
+    return { dx, dy };
+  }
+  if (r === tr || Math.abs(tgt.y - g.y) < 6) {
+    dx = horiz;
+    if (dx === 0) dx = 0;
+    // obstacle ahead? try ladder
+    const nc = c + dx;
+    if (dx !== 0 && (isSolidTile(tileAt(nc, r)) || (!supportBelow(nc, r) && tileAt(nc, r) !== 'H' && tileAt(nc, r) !== '|' && tileAt(nc, r) !== '\\' && tileAt(nc, r) !== '/' && rng() < 0.5))) {
+      if (onLadder) dy = vert || 1;
+    }
+    if (onLadder && vert !== 0 && rng() < 0.5) { dy = vert; dx = 0; }
+    return { dx, dy };
+  }
+  // different row: find ladder in direction or climb current
+  if (onLadder || (vert > 0 && ladderBelow) || (vert < 0 && r > 0 && tileAt(c, r - 1) === 'H' && false)) {
+    if (vert > 0 && (onLadder || ladderBelow)) return { dx: 0, dy: 1 };
+    if (vert < 0 && (onLadder || tileAt(c, r) === 'H')) return { dx: 0, dy: -1 };
+  }
+  if (vert < 0 && tileAt(c, r) === 'H') return { dx: 0, dy: -1 };
+  // look for nearest ladder column that connects toward target
+  let best = null, bd = 1e9;
+  for (let cc = 0; cc < COLS; cc++) {
+    let ok = false;
+    if (vert > 0) { for (let rr2 = r; rr2 <= Math.min(ROWS - 1, r + 6); rr2++) if (tileAt(cc, rr2) === 'H' && (rr2 > r || tileAt(cc, r) === 'H')) { ok = true; break; } if (tileAt(cc, r + 1) === 'H') ok = true; }
+    else { for (let rr2 = r; rr2 >= Math.max(0, r - 6); rr2--) if (tileAt(cc, rr2) === 'H') { ok = true; break; } }
+    if (!ok) continue;
+    // must be reachable horizontally on this row roughly
+    const d = Math.abs(cc - c) + Math.abs(cc - tc) * 0.5;
+    if (d < bd) { bd = d; best = cc; }
+  }
+  // elevators as vertical transport
+  for (const e of G.level.elev) {
+    const d = Math.abs(e.c - c) + Math.abs(e.c - tc) * 0.5 + 2;
+    if (d < bd) { bd = d; best = e.c; }
+  }
+  if (best != null && best !== c) {
+    dx = sgn(best - c);
+    return { dx, dy: 0 };
+  }
+  if (best === c) {
+    if (vert > 0 && (tileAt(c, r + 1) === 'H' || tileAt(c, r) === 'H')) return { dx: 0, dy: 1 };
+    if (vert < 0 && tileAt(c, r) === 'H') return { dx: 0, dy: -1 };
+    if (tileAt(c, r) === '|') return { dx: 0, dy: vert };
+  }
+  dx = horiz || (rng() < 0.5 ? 1 : -1);
+  return { dx, dy: 0 };
+}
+
+// ---------------------------------------------------------------- bags, picks, carts, elevators
+function updateBags(dt) {
+  for (const b of G.bags) {
+    if (b.state === 'carried') { const p = b.carrier; b.x = p.x - p.face * 1; b.y = p.y - 11; continue; }
+    if (b.state === 'delivered' || b.state === 'gone') continue;
+    if (b.dropT > 0) b.dropT -= dt;
+    const c = Math.floor(b.x / TILE);
+    let r = Math.floor((b.y - 1) / TILE);
+    const t = tileAt(c, r);
+    if (b.state === 'slide' || ((t === '\\' || t === '/') && b.state === 'ground')) {
+      const dir = t === '\\' ? 1 : t === '/' ? -1 : b.slideDir || 0;
+      if (dir) {
+        b.state = 'slide'; b.slideDir = dir;
+        b.x += dir * 45 * dt;
+        const cc = Math.floor(b.x / TILE), rr2 = Math.floor((b.y - 1) / TILE);
+        const tt = tileAt(cc, rr2);
+        if (tt === '\\' || tt === '/') b.y = slopeY(cc, rr2, b.x);
+        else { b.state = 'fall'; b.vy = 0; }
+        // stun guards in path
+        hitGuardsWithBag(b);
+        continue;
+      }
+    }
+    // falling
+    const supported = floorBelow(c, r) || t === 'H' && false;
+    if (!supported || b.state === 'fall') {
+      if (supported && b.y >= (r + 1) * TILE - 0.5) { b.state = 'ground'; b.y = (r + 1) * TILE; continue; }
+      b.state = 'fall';
+      b.vy = Math.min(200, (b.vy || 0) + 400 * dt);
+      b.y += b.vy * dt;
+      const r2 = Math.floor((b.y - 1) / TILE);
+      const cc = Math.floor(b.x / TILE);
+      if (floorBelow(cc, r2) && b.y >= (r2 + 1) * TILE) {
+        b.y = (r2 + 1) * TILE; b.state = 'ground'; b.vy = 0;
+        const tt = tileAt(cc, r2); if (tt === '\\' || tt === '/') b.y = slopeY(cc, r2, b.x);
+      }
+      if (b.y > ROWS * TILE) { b.y = ROWS * TILE; b.state = 'ground'; }
+      hitGuardsWithBag(b);
+    }
+  }
+}
+function hitGuardsWithBag(b) {
+  if (b.dropT !== undefined && b.dropT <= 0 && b.state !== 'slide') return;
+  for (const g of G.guards) {
+    if (g.stun > 0) continue;
+    if (Math.abs(g.x - b.x) < 9 && b.y > g.y - 22 && b.y < g.y + 2) {
+      stunGuard(g, b.droppedBy, 'bag');
+    }
+  }
+}
+function updatePicks(dt) {
+  for (const k of G.picks) {
+    if (k.state === 'held') {
+      const p = k.holder;
+      k.x = p.x + p.face * 7; k.y = p.y - 4;
+      // timer only runs while not on ladder, cart, elevator (FAQ)
+      if (p.st === 'walk' || p.st === 'fall') k.timer -= dt * (p.powers.gold > 0 ? 0.4 : 1);
+      if (k.timer <= 0) { k.state = 'gone'; p.pick = null; respawnPick(k); }
+      continue;
+    }
+    if (k.state === 'respawn') { k.rt -= dt; if (k.rt <= 0) { k.state = 'ground'; k.x = k.home.c * TILE + 8; k.y = (k.home.r + 1) * TILE; } continue; }
+    if (k.state === 'gone') continue;
+    // fall if unsupported
+    const c = Math.floor(k.x / TILE), r = Math.floor((k.y - 1) / TILE);
+    if (!floorBelow(c, r) && tileAt(c, r) !== 'H') { k.y += 120 * dt; if (k.y > ROWS * TILE) k.y = ROWS * TILE; }
+  }
+}
+function respawnPick(k) { k.state = 'respawn'; k.rt = 6; }
+
+function updateCarts(dt) {
+  for (const ct of G.carts) {
+    const t = ct.track;
+    const left = t.a * TILE + 7, right = (t.b + 1) * TILE - 7;
+    if (ct.wait > 0) { ct.wait -= dt; }
+    else {
+      ct.x += ct.dir * ct.speed * dt;
+      if (ct.x >= right) { ct.x = right; ct.dir = -1; ct.wait = 0.8; }
+      if (ct.x <= left) { ct.x = left; ct.dir = 1; ct.wait = 0.8; }
+    }
+    if (ct.rider) { ct.rider.x = ct.x; }
+    // kill miners on track
+    for (const p of G.actors) {
+      if (!p.alive || p.invuln > 0) continue;
+      if (p.st === 'cart' || p.st === 'hang') continue;
+      if (Math.abs(p.x - ct.x) < 10 && Math.abs(p.y - ct.y) < 8 && p.r === t.r) killMiner(p, 'cart');
+    }
+  }
+}
+
+function updateElevators(dt) {
+  for (const e of G.level.elev) {
+    if (e.wait > 0) { e.wait -= dt; continue; }
+    const spd = e.dir > 0 ? 34 : 70; // down express, up slower (FAQ)
+    e.y += e.dir * spd * dt;
+    const topY = TILE, botY = (e.bot + 1) * TILE;
+    if (e.dir < 0 && e.y <= topY) { e.y = topY; e.dir = 1; e.wait = 1.2; }
+    if (e.dir > 0 && e.y >= botY) { e.y = botY; e.dir = -1; e.wait = 1.2; }
+    if (e.dir < 0) {
+      // stop at floors going up
+      for (const s of e.stops) {
+        const sy = (s + 1) * TILE;
+        if (s !== 0 && Math.abs(e.y - sy) < 1.0 && e.lastStop !== s) { e.y = sy; e.wait = 1.0; e.lastStop = s; }
+      }
+    } else e.lastStop = -1;
+    // riders follow
+    for (const p of G.actors) if (p.st === 'elev' && p.elev === e && p.alive) { p.y = e.y; }
+    for (const g of G.guards) if (Math.floor(g.x / TILE) === e.c && Math.abs(g.y - e.y) < 2 && g.stun <= 0) { g.y = e.y; }
+    // descending elevator crushes miners standing in shaft below? If miner in shaft not riding and elevator overlaps
+    for (const p of G.actors) {
+      if (!p.alive || p.invuln > 0) continue;
+      if (p.st === 'elev' && p.elev === e) continue;
+      const c = Math.floor(p.x / TILE);
+      if (c !== e.c) continue;
+      if (e.dir > 0 && p.y > e.y && p.y - e.y < 12 && p.st !== 'hang') { /* approaching */ }
+      if (Math.abs(p.y - e.y) < 6 && !(p.st === 'elev')) {
+        if (e.dir > 0 && p.st !== 'walk' || e.dir > 0) killMiner(p, 'elevator');
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- upgraded extras
+const MEDALS = {
+  prospector: 'PROSPECTOR — clear a mine',
+  guardbuster: 'GUARD BUSTER — stun 5 guards',
+  combo: 'GOLD RUSH — x4 delivery combo',
+  blue: 'BLUE MOON — deliver the blue bag',
+  foreman: 'FOREMAN\'S DOWNFALL — beat the foreman',
+  dynamite: 'FIRE IN THE HOLE — dynamite 2 guards at once',
+  deep: 'DEEP DIGGER — reach level 4',
+  cart: 'CART MASTER — ride 5 mine carts',
+};
+function awardMedal(id) {
+  if (G.variant !== 'upgraded') return;
+  if (medals[id]) return;
+  medals[id] = true; LS.set(MEDAL_KEY, medals);
+  G.newMedals.push(id);
+  popup(null, 'MEDAL: ' + MEDALS[id].split(' — ')[0], '#ffd84a', WORLD_W / 2, 70);
+  AudioSys.sfx('medal');
+}
+function useDynamite(p) {
+  p.powers.dyn--;
+  AudioSys.sfx('boom'); G.shake = 12; G.flash = 0.3;
+  burst(p.x, p.y - 8, '#ff9a3b', 40, 140);
+  let n = 0;
+  for (const g of G.guards) if (g.stun <= 0 && Math.abs(g.x - p.x) < 90 && Math.abs(g.y - p.y) < 70) { if (g.foreman) g.hp = 1; stunGuard(g, p, 'dynamite'); n++; }
+  for (const r of G.rocks) if (Math.abs(r.x - p.x) < 90) r.dead = true;
+  if (n >= 2) awardMedal('dynamite');
+}
+function spawnPower() {
+  const kinds = ['dyn', 'gold', 'boots', 'magnet'];
+  const kind = kinds[ri(0, kinds.length - 1)];
+  // random open floor cell
+  for (let tries = 0; tries < 60; tries++) {
+    const c = ri(1, COLS - 2), r = ri(1, ROWS - 1);
+    const t = tileAt(c, r);
+    if ((t === '.' ) && floorBelow(c, r)) { G.powers.push({ kind, x: c * TILE + 8, y: (r + 1) * TILE, t: 18 }); return; }
+  }
+}
+function updatePowers(dt) {
+  G.powerTimer -= dt;
+  if (G.powerTimer <= 0) { G.powerTimer = rr(14, 22); if (G.powers.length < 2) spawnPower(); }
+  for (const pw of G.powers) {
+    pw.t -= dt;
+    for (const p of G.actors) {
+      if (!p.alive) continue;
+      if (Math.abs(p.x - pw.x) < 10 && Math.abs(p.y - pw.y) < 10) {
+        pw.t = -1; AudioSys.sfx('power'); burst(pw.x, pw.y - 6, '#7dffea', 14, 70);
+        if (pw.kind === 'dyn') { p.powers.dyn++; popup(p, 'DYNAMITE! (ACT)', '#ff9a3b'); }
+        if (pw.kind === 'gold') { p.powers.gold = 25; popup(p, 'GOLDEN PICK', '#ffd84a'); if (p.pick) p.pick.timer += 15; }
+        if (pw.kind === 'boots') { p.powers.boots = 14; popup(p, 'SPEED BOOTS', '#7dff9a'); }
+        if (pw.kind === 'magnet') { p.powers.magnet = 14; popup(p, 'BAG MAGNET', '#ff6fe0'); }
+      }
+    }
+  }
+  G.powers = G.powers.filter(pw => pw.t > 0);
+}
+function updateRocks(dt) {
+  G.rockTimer -= dt;
+  if (G.rockTimer <= 0 && G.levelNo >= 1) {
+    G.rockTimer = rr(8, 14);
+    const p = G.actors.find(a => a.alive);
+    if (p) {
+      const c = clamp(Math.floor(p.x / TILE) + ri(-3, 3), 1, COLS - 2);
+      // find ceiling: a cell below a solid, in mine
+      for (let r = Math.max(1, p.r - 3); r < ROWS - 1; r++) {
+        if (tileAt(c, r) !== '#' && tileAt(c, r - 1) === '#') { G.rocks.push({ x: c * TILE + 8, y: r * TILE + 2, vy: 0, warn: 1.1, c }); AudioSys.sfx('rumble'); break; }
+      }
+    }
+  }
+  for (const rk of G.rocks) {
+    if (rk.dead) continue;
+    if (rk.warn > 0) { rk.warn -= dt; continue; }
+    rk.vy += 300 * dt; rk.y += rk.vy * dt;
+    const c = Math.floor(rk.x / TILE), r = Math.floor(rk.y / TILE);
+    for (const p of G.actors) if (p.alive && p.invuln <= 0 && Math.abs(p.x - rk.x) < 8 && rk.y > p.y - 14 && rk.y < p.y + 2 && p.st !== 'cart') killMiner(p, 'rock');
+    for (const g of G.guards) if (g.stun <= 0 && Math.abs(g.x - rk.x) < 8 && rk.y > g.y - 14 && rk.y < g.y + 2) { stunGuard(g, null, 'rock'); }
+    if (isSolidTile(tileAt(c, r)) || r >= ROWS || floorBelow(c, r - 1) && rk.y > r * TILE - 2 && tileAt(c, r) !== ' ') {
+      if (floorBelow(c, Math.floor((rk.y - 1) / TILE)) || isSolidTile(tileAt(c, r))) { rk.dead = true; AudioSys.sfx('rock'); burst(rk.x, rk.y, '#b0a090', 8, 50); G.shake = Math.max(G.shake, 3); }
+    }
+  }
+  G.rocks = G.rocks.filter(r => !r.dead);
+}
+
+// ---------------------------------------------------------------- flow
+function respawnAfterDeath() {
+  // reset wheelbarrow to middle (FAQ), picks replaced (FAQ), bags carried vanish
+  G.barrow.held = null; G.barrow.x = 21 * TILE;
+  for (const k of G.picks) { if (k.state !== 'held') { k.state = 'ground'; k.x = k.home.c * TILE + 8; k.y = (k.home.r + 1) * TILE; } }
+  G.bonus = SC.BONUS_START; G.bonusT = 0;
+  G.rocks = [];
+}
+function nextTurnOrRespawn() {
+  const deadActors = G.actors.filter(p => !p.alive);
+  if (G.coop) {
+    let anyAlive = G.actors.some(p => p.alive);
+    for (const p of deadActors) {
+      if (p.slot.lives > 0) { startLife(p); p.dead = false; }
+      else { p.slot.out = true; p.gone = true; }
+    }
+    G.actors = G.actors.filter(p => !p.gone);
+    respawnAfterDeath();
+    if (!G.actors.length) { endGame(); return; }
+    G.mode = 'play';
+    return;
+  }
+  const p = G.actors[0];
+  const slot = p.slot;
+  if (G.players === 2) {
+    const other = G.pl[1 - slot.idx];
+    if (slot.lives <= 0) slot.out = true;
+    if (G.pl.every(s => s.out)) { endGame(); return; }
+    let next = slot;
+    if (!other.out) next = other;
+    G.cur = next.idx;
+    const m = makeMiner(next, next.idx); startLife(m); G.actors = [m];
+    respawnAfterDeath();
+    if (next !== slot) showMsg('PLAYER ' + (next.idx + 1), 1.5);
+    G.mode = 'play';
+    return;
+  }
+  if (slot.lives <= 0) { slot.out = true; endGame(); return; }
+  startLife(p); respawnAfterDeath(); G.mode = 'play';
+}
+
+function endGame() {
+  G.mode = 'gameover'; G.stateT = 0;
+  AudioSys.setMusic('off');
+  // high score qualification
+  const best = G.pl.slice().sort((a, b) => b.score - a.score)[0];
+  const qualifies = hiScores.length < 10 || best.score > hiScores[hiScores.length - 1].s;
+  G.pendingScore = qualifies && best.score > 0 ? best : null;
+}
+
+function qualifiesAny() {
+  return G.pl.some(s => s.score > 0 && (hiScores.length < 10 || s.score > hiScores[hiScores.length - 1].s));
+}
+
+function startInitials() {
+  const cands = G.pl.filter(s => s.score > 0 && (hiScores.length < 10 || s.score > hiScores[hiScores.length - 1].s)).sort((a, b) => b.score - a.score);
+  if (!cands.length) { G.mode = 'scores'; G.stateT = 0; return; }
+  G.initials = { queue: cands, slot: cands[0], letters: [0, 0, 0], pos: 0, done: [] };
+  G.mode = 'initials'; G.stateT = 0;
+}
+const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ .';
+function commitInitials() {
+  const I = G.initials;
+  const name = I.letters.map(i => LETTERS[i]).join('').trim() || 'AAA';
+  hiScores.push({ i: name, s: I.slot.score, m: G.variant === 'upgraded' ? 'U' : 'C' });
+  hiScores.sort((a, b) => b.s - a.s); hiScores = hiScores.slice(0, 10);
+  LS.set(HS_KEY, hiScores);
+  I.queue.shift();
+  if (I.queue.length) { I.slot = I.queue[0]; I.letters = [0, 0, 0]; I.pos = 0; }
+  else { G.mode = 'scores'; G.stateT = 0; G.initials = null; }
+}
+
+function advanceLevel() {
+  G.levelNo++;
+  if (G.levelNo >= 4) for (const s of G.pl) if (!s.out) awardMedal('deep');
+  buildLevel(G.levelNo);
+  for (const p of G.actors) { startLife(p); }
+  if (G.coop && G.actors[1]) placeMiner(G.actors[1], 4, 0);
+  if (!G.coop && G.players === 2) {
+    // continue with current player
+  }
+  G.mode = 'play';
+  AudioSys.setMusic('play', G.variant === 'upgraded');
+  showMsg('LEVEL ' + G.levelNo, 1.6);
+}
+
+// bonus cart stage (upgraded)
+function startBonusStage() {
+  G.mode = 'bonus'; G.stateT = 0;
+  G.bonusStage = { t: 16, x: 30, lane: 1, items: [], dist: 0, score: 0, spawn: 0, hit: 0, speed: 120 };
+}
+function updateBonusStage(dt) {
+  const B = G.bonusStage;
+  B.t -= dt; B.dist += B.speed * dt;
+  const inp = inputFor(0);
+  if (inp.upP) B.lane = Math.max(0, B.lane - 1);
+  if (inp.downP) B.lane = Math.min(2, B.lane + 1);
+  B.spawn -= dt;
+  if (B.spawn <= 0) {
+    B.spawn = rr(0.35, 0.7);
+    const lane = ri(0, 2);
+    B.items.push({ lane, x: LOG_W + 20, type: rng() < 0.72 ? 'gold' : 'rock' });
+  }
+  if (B.hit > 0) B.hit -= dt;
+  for (const it of B.items) {
+    it.x -= B.speed * dt;
+    if (!it.got && Math.abs(it.x - B.x) < 12 && it.lane === B.lane) {
+      it.got = true;
+      if (it.type === 'gold') { B.score += 100; AudioSys.sfx('pickup'); burst(it.x, 90 + it.lane * 40, '#ffd84a', 6, 50); }
+      else if (B.hit <= 0) { B.hit = 1; B.score = Math.max(0, B.score - 200); AudioSys.sfx('rock'); G.shake = 6; }
+    }
+  }
+  B.items = B.items.filter(it => it.x > -20 && !it.got);
+  if (B.t <= 0) {
+    addScore(G.actors[0].slot, B.score);
+    advanceLevel();
+  }
+}
+
+// ---------------------------------------------------------------- per-frame update
+const prevDir = [{ up: false, down: false }, { up: false, down: false }];
+function inputFor(i) {
+  const up = held.up[i], down = held.down[i];
+  const o = { left: held.left[i], right: held.right[i], up, down, upP: up && !prevDir[i].up, downP: down && !prevDir[i].down, actionP: pressed.action[i] };
+  prevDir[i] = { up, down };
+  return o;
+}
+
+function updatePlay(dt) {
+  G.tick++;
+  // bonus timer
+  G.bonusT += dt;
+  if (G.bonusT >= SC.BONUS_PERIOD) {
+    G.bonusT -= SC.BONUS_PERIOD;
+    G.bonus -= SC.BONUS_TICK;
+    if (G.bonus <= SC.WARN && G.bonus > 0 && (G.bonus % 50 === 0)) AudioSys.sfx('warn');
+    if (G.bonus <= 0) {
+      G.bonus = 0;
+      for (const p of G.actors) if (p.alive) { p.invuln = 0; killMiner(p, 'bonus'); }
+    }
+  }
+  const warn = G.bonus <= SC.WARN;
+  const wantMusic = warn ? 'warn' : 'play';
+  if (AudioSys.musicMode !== wantMusic) AudioSys.setMusic(wantMusic, G.variant === 'upgraded');
+
+  if (G.comboT > 0) { G.comboT -= dt; if (G.comboT <= 0) G.combo = 0; }
+
+  for (let i = 0; i < G.actors.length; i++) {
+    const p = G.actors[i];
+    const inp = inputFor(G.coop ? i : 0);
+    if (inp.actionP) doAction(p);
+    updateMiner(p, dt, inp);
+    const pc2 = minerCell(p); p.c = pc2.c; p.r = pc2.r;
+  }
+  for (const g of G.guards) updateGuard(g, dt);
+  updateBags(dt);
+  updatePicks(dt);
+  updateCarts(dt);
+  updateElevators(dt);
+  if (G.variant === 'upgraded') { updatePowers(dt); updateRocks(dt); }
+
+  // guard contact
+  for (const p of G.actors) {
+    if (!p.alive || p.invuln > 0) continue;
+    if (p.st === 'cart' || p.st === 'hang') continue; // immune in cart (FAQ)
+    for (const g of G.guards) {
+      if (g.stun > 0) {
+        continue;
+      }
+      if (Math.abs(g.x - p.x) < 9 && Math.abs(g.y - p.y) < 11) {
+        if (p.pick && g.st !== 'fall') { stunGuard(g, p, 'pick'); continue; }
+        killMiner(p, 'guard');
+      }
+      // guard falling onto miner is lethal (FAQ)
+      if (g.st === 'stunfall' && Math.abs(g.x - p.x) < 8 && g.y > p.y - 14 && g.y < p.y - 2 && g.vy > 40) { /* stunned falling guards don't kill */ }
+    }
+  }
+  // wheelbarrow bonks guards climbing up ladders (FAQ)
+  for (const g of G.guards) {
+    if (g.stun > 0) continue;
+    if (g.r === 1 && tileAt(g.c, 1) === 'H' && g.y < 2 * TILE + 4 && Math.abs(g.x - G.barrow.x) < 10) {
+      stunGuard(g, G.barrow.held || G.actors[0], 'barrow');
+      g.y = 3 * TILE; g.st = 'stunfall';
+    }
+  }
+
+  // camera
+  const focus = G.actors.find(p => p.alive) || G.actors[0];
+  if (focus) {
+    let fx = focus.x;
+    if (G.coop && G.actors.length > 1) { const xs = G.actors.filter(p => p.alive).map(p => p.x); if (xs.length) fx = xs.reduce((a, b) => a + b, 0) / xs.length; }
+    const target = clamp(fx - VIEW_W / 2, 0, Math.max(0, WORLD_W - VIEW_W));
+    G.cam = lerp(G.cam, target, 1 - Math.pow(0.001, dt));
+  }
+
+  // deaths
+  if (G.actors.length && G.actors.every(p => !p.alive) || (!G.coop && G.actors.some(p => !p.alive))) {
+    if (G.mode === 'play') { G.mode = 'dying'; G.stateT = 0; }
+  } else if (G.coop && G.actors.some(p => !p.alive)) {
+    for (const p of G.actors) if (!p.alive && p.deadT > 1.8 && !p.handled) {
+      p.handled = true;
+      if (p.slot.lives > 0) { startLife(p); p.handled = false; }
+      else { p.slot.out = true; }
+    }
+    G.actors = G.actors.filter(p => p.alive || p.slot.lives > 0);
+  }
+
+  // medals
+  if (G.variant === 'upgraded') {
+    if ((G.actors[0].slot.cartRides || 0) >= 5) awardMedal('cart');
+    if (G.combo >= 4) awardMedal('combo');
+    if (G.barrow.bags > 0 && G.bags.some(b => b.blue && b.state === 'delivered')) awardMedal('blue');
+  }
+}
+
+function updateEffects(dt) {
+  for (const q of G.particles) { q.t -= dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vy += (q.grav || 0) * dt; }
+  G.particles = G.particles.filter(q => q.t > 0);
+  for (const q of G.popups) { q.t -= dt; q.y -= 14 * dt; }
+  G.popups = G.popups.filter(q => q.t > 0);
+  if (G.msgT > 0) G.msgT -= dt;
+  if (G.shake > 0) G.shake = Math.max(0, G.shake - dt * 18);
+  if (G.slowmo > 0) G.slowmo -= dt;
+  if (G.flash > 0) G.flash -= dt;
+  // ambient sparkles
+  if (rng() < 0.3) {
+    const b = G.bags.filter(b => b.state === 'ground');
+    if (b.length) { const q = b[ri(0, b.length - 1)]; G.particles.push({ x: q.x + rr(-4, 4), y: q.y - rr(2, 8), vx: 0, vy: -6, t: 0.5, color: q.blue ? '#9fd0ff' : '#fff3a0', size: 1.2, grav: 0, spark: true }); }
+  }
+}
+
+// ---------------------------------------------------------------- menus
+const MENU = [
+  { id: 'variant', label: 'MODE' },
+  { id: 'players', label: 'PLAYERS' },
+  { id: 'start', label: 'START' },
+  { id: 'scores', label: 'HIGH SCORES' },
+  { id: 'howto', label: 'HOW TO PLAY' },
+  { id: 'medals', label: 'MEDALS' },
+];
+function menuItems() { return G.variant === 'upgraded' ? MENU : MENU.filter(m => m.id !== 'medals'); }
+
+const edge = { up: false, down: false, left: false, right: false, action: false, enter: false };
+const prevMenu = { up: false, down: false, left: false, right: false, act: false };
+
+function menuEdges() {
+  const gp = G.gpEdge || {};
+  const up = held.up[0] || held.up[1], down = held.down[0] || held.down[1], left = held.left[0] || held.left[1], right = held.right[0] || held.right[1];
+  const act = held.action[0] || held.action[1] || keys.Enter;
+  const e = {
+    up: (up && !prevMenu.up) || keysEdge('ArrowUp') || keysEdge('KeyW'),
+    down: (down && !prevMenu.down) || keysEdge('ArrowDown') || keysEdge('KeyS'),
+    left: (left && !prevMenu.left) || keysEdge('ArrowLeft') || keysEdge('KeyA'),
+    right: (right && !prevMenu.right) || keysEdge('ArrowRight') || keysEdge('KeyD'),
+    action: (act && !prevMenu.act) || keysEdge('Enter') || keysEdge('Space'),
+  };
+  prevMenu.up = up; prevMenu.down = down; prevMenu.left = left; prevMenu.right = right; prevMenu.act = act;
+  keyEdgeClear();
+  return e;
+}
+const keyEdges = {};
+function keysEdge(k) { return !!keyEdges[k]; }
+function keysEdgeConsume() { }
+function keyEdgeClear() { for (const k in keyEdges) keyEdges[k] = false; }
+
+function updateMenu(dt) {
+  const e = menuEdges();
+  G.stateT += dt;
+  if (G.mode === 'title') {
+    const items = menuItems();
+    if (G.menuIdx >= items.length) G.menuIdx = 0;
+    if (e.up) { G.menuIdx = (G.menuIdx + items.length - 1) % items.length; AudioSys.sfx('menu'); }
+    if (e.down) { G.menuIdx = (G.menuIdx + 1) % items.length; AudioSys.sfx('menu'); }
+    const it = items[G.menuIdx];
+    const change = (d) => {
+      if (it.id === 'variant') { G.variant = G.variant === 'classic' ? 'upgraded' : 'classic'; if (G.variant === 'classic') G.coop = false; AudioSys.sfx('menu'); }
+      if (it.id === 'players') {
+        const opts = G.variant === 'upgraded' ? ['1', '2', 'coop'] : ['1', '2'];
+        let cur = G.coop ? 'coop' : String(G.players);
+        let i = opts.indexOf(cur); i = (i + d + opts.length) % opts.length;
+        G.coop = opts[i] === 'coop'; G.players = opts[i] === '1' ? 1 : 2;
+        AudioSys.sfx('menu');
+      }
+    };
+    if (e.left) change(-1);
+    if (e.right) change(1);
+    if (e.action) {
+      if (it.id === 'variant' || it.id === 'players') change(1);
+      else if (it.id === 'start') { newGame(G.variant, G.players, G.coop); }
+      else if (it.id === 'scores') { G.mode = 'scores'; G.stateT = 0; AudioSys.sfx('menu'); }
+      else if (it.id === 'howto') { G.mode = 'howto'; G.stateT = 0; AudioSys.sfx('menu'); }
+      else if (it.id === 'medals') { G.mode = 'medals'; G.stateT = 0; AudioSys.sfx('menu'); }
+    }
+    if (AudioSys.musicMode !== 'title') AudioSys.setMusic('title', G.variant === 'upgraded');
+  } else if (G.mode === 'scores' || G.mode === 'howto' || G.mode === 'medals') {
+    if ((e.action || e.left || e.right) && G.stateT > 0.3) { G.mode = 'title'; G.stateT = 0; }
+  } else if (G.mode === 'gameover') {
+    if (G.stateT > 1.0 && (e.action || G.stateT > 6)) {
+      if (qualifiesAny()) startInitials(); else { G.mode = 'scores'; G.stateT = 0; }
+    }
+  } else if (G.mode === 'initials') {
+    const I = G.initials;
+    if (e.up) { I.letters[I.pos] = (I.letters[I.pos] + 1) % LETTERS.length; AudioSys.sfx('menu'); }
+    if (e.down) { I.letters[I.pos] = (I.letters[I.pos] + LETTERS.length - 1) % LETTERS.length; AudioSys.sfx('menu'); }
+    if (e.left) I.pos = Math.max(0, I.pos - 1);
+    if (e.right) I.pos = Math.min(2, I.pos + 1);
+    if (e.action && G.stateT > 0.3) { if (I.pos < 2) I.pos++; else commitInitials(); }
+    if (G.stateT > 40) commitInitials();
+  }
+}
+
+function update(dt) {
+  gatherInput();
+  if (G.paused) { return; }
+  if (G.mode === 'play') {
+    let sdt = dt;
+    if (G.slowmo > 0) sdt = dt * 0.35;
+    updatePlay(sdt);
+    updateEffects(dt);
+  } else if (G.mode === 'dying') {
+    G.stateT += dt;
+    for (const p of G.actors) if (!p.alive) p.deadT = (p.deadT || 0) + dt;
+    updateEffects(dt);
+    if (G.stateT > 2.4) nextTurnOrRespawn();
+    menuEdges();
+  } else if (G.mode === 'levelclear') {
+    G.stateT += dt;
+    updateEffects(dt);
+    const e = menuEdges();
+    if (G.stateT > 3.5 || (G.stateT > 0.8 && e.action)) {
+      if (G.variant === 'upgraded') startBonusStage(); else advanceLevel();
+    }
+  } else if (G.mode === 'bonus') {
+    updateBonusStage(dt);
+    updateEffects(dt);
+    menuEdges();
+  } else {
+    updateMenu(dt);
+    updateEffects(dt);
+  }
+  AudioSys.updateMusic(dt);
+}
+
+// ---------------------------------------------------------------- rendering
+let VIEW_W = WORLD_W;
+let layout = { scale: 1, ox: 0, oy: 0, touch: false, portrait: false, ctrlH: 0, sideW: 0 };
+const DPR = () => Math.min(window.devicePixelRatio || 1, 3);
+const isTouchDevice = () => ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+
+function resize() {
+  const dpr = DPR();
+  const W = window.innerWidth, H = window.innerHeight;
+  canvas.width = Math.floor(W * dpr); canvas.height = Math.floor(H * dpr);
+  const cs = getComputedStyle(document.documentElement);
+  const sat = parseFloat(cs.getPropertyValue('--sat')) || 0;
+  layout.touch = isTouchDevice();
+  layout.portrait = H >= W;
+  layout.W = W; layout.H = H;
+  let availW = W, availH = H, ox = 0, oy = 0;
+  layout.ctrlH = 0; layout.sideW = 0;
+  if (layout.touch) {
+    if (layout.portrait) { layout.ctrlH = Math.min(230, Math.max(170, H * 0.27)); availH = H - layout.ctrlH; }
+    else { layout.sideW = Math.min(250, Math.max(170, W * 0.22)); availW = W - layout.sideW * 2; ox = layout.sideW; }
+  }
+  // choose view width: show whole mine if scale stays readable, otherwise scroll
+  const scaleFull = Math.min(availW / LOG_W, availH / LOG_H);
+  const oneScreenW = 15 * TILE;
+  if (scaleFull * TILE >= 13 || availW / availH > 2.2) {
+    VIEW_W = WORLD_W;
+  } else {
+    VIEW_W = Math.max(oneScreenW, Math.min(WORLD_W, availW / Math.max(1, availH / LOG_H) ));
+    VIEW_W = Math.round(VIEW_W);
+  }
+  const s = Math.min(availW / VIEW_W, availH / LOG_H);
+  layout.scale = s;
+  layout.ox = ox + (availW - VIEW_W * s) / 2;
+  layout.oy = (availH - LOG_H * s) / 2;
+  layout.dpr = dpr;
+  buildTouchButtons();
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 200));
+
+function sx(x) { return x - (VIEW_W < WORLD_W ? G.cam : 0); }
+
+function glow(color, blur) { ctx.shadowColor = color; ctx.shadowBlur = blur; }
+function noGlow() { ctx.shadowBlur = 0; }
+
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, LOG_H);
+  g.addColorStop(0, '#07061a'); g.addColorStop(0.2, '#0b0820'); g.addColorStop(1, '#120a1e');
+  ctx.fillStyle = g; ctx.fillRect(-10, -10, LOG_W + 20, LOG_H + 20);
+  // stars on surface sky
+  ctx.fillStyle = 'rgba(180,200,255,0.5)';
+  for (let i = 0; i < 40; i++) { const x = (i * 97) % LOG_W, y = (i * 53) % (HUD_H + 8); ctx.fillRect(x, y, 1, 1); }
+}
+
+function drawLevel() {
+  const L = G.level;
+  if (!L) return;
+  const camx = VIEW_W < WORLD_W ? G.cam : 0;
+  const y0 = HUD_H;
+  // rock background
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = c * TILE - camx, y = y0 + r * TILE;
+      if (x < -TILE || x > VIEW_W + TILE) continue;
+      const t = L.t[r][c];
+      if (t === '#') {
+        ctx.fillStyle = (r === 0) ? '#000' : '#1a1230';
+        if (r > 0) {
+          ctx.fillStyle = '#191130'; ctx.fillRect(x, y, TILE, TILE);
+          ctx.fillStyle = '#221740'; ctx.fillRect(x + 1, y + 1, TILE - 2, 3);
+          ctx.strokeStyle = 'rgba(120,80,200,0.18)'; ctx.strokeRect(x + 0.5, y + 0.5, TILE - 1, TILE - 1);
+        }
+      } else if (r > 0) {
+        ctx.fillStyle = '#070512'; ctx.fillRect(x, y, TILE, TILE);
+      }
+    }
+  }
+  // surface ground line
+  ctx.fillStyle = '#1d1436'; ctx.fillRect(-camx, y0 + TILE - 3, WORLD_W, 3);
+  glow('#39f0ff', 8); ctx.fillStyle = '#39f0ff'; ctx.fillRect(-camx, y0 + TILE - 3, WORLD_W, 1.2); noGlow();
+  // features
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = c * TILE - camx, y = y0 + r * TILE;
+      if (x < -TILE || x > VIEW_W + TILE) continue;
+      const t = L.t[r][c];
+      if (t === 'H') {
+        glow('#ffb13b', 6);
+        ctx.strokeStyle = '#ffb13b'; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(x + 4, y); ctx.lineTo(x + 4, y + TILE); ctx.moveTo(x + 12, y); ctx.lineTo(x + 12, y + TILE); ctx.stroke();
+        ctx.lineWidth = 1.2;
+        for (let k = 3; k < TILE; k += 5) { ctx.beginPath(); ctx.moveTo(x + 4, y + k); ctx.lineTo(x + 12, y + k); ctx.stroke(); }
+        noGlow();
+      } else if (t === '|') {
+        ctx.strokeStyle = 'rgba(160,170,220,0.35)'; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(x + 2, y); ctx.lineTo(x + 2, y + TILE); ctx.moveTo(x + 14, y); ctx.lineTo(x + 14, y + TILE); ctx.stroke();
+      } else if (t === '\\' || t === '/') {
+        glow('#ff5fd0', 6);
+        ctx.strokeStyle = '#ff5fd0'; ctx.lineWidth = 2;
+        ctx.beginPath();
+        if (t === '\\') { ctx.moveTo(x, y); ctx.lineTo(x + TILE, y + TILE); } else { ctx.moveTo(x, y + TILE); ctx.lineTo(x + TILE, y); }
+        ctx.stroke(); noGlow();
+      } else if (t === '*') {
+        const sw = L.soft.find(s => s.c === c && s.r === r);
+        ctx.fillStyle = '#6b4a2a'; ctx.fillRect(x, y, TILE, TILE);
+        ctx.strokeStyle = '#c89a5a'; ctx.lineWidth = 1;
+        const cracks = sw ? sw.max - sw.hp : 0;
+        for (let k = 0; k < 2 + cracks * 2; k++) { ctx.beginPath(); ctx.moveTo(x + 2 + k * 3, y + 2); ctx.lineTo(x + 6 + k * 2, y + 14); ctx.stroke(); }
+      } else if (t === '_') {
+        ctx.fillStyle = '#2a1d4a'; ctx.fillRect(x, y + TILE - 3, TILE, 3);
+      }
+      // floor neon edge: open cell with solid below
+      if (t !== '#' && r + 1 < ROWS && (L.t[r + 1][c] === '#' || L.t[r + 1][c] === '_') && r > 0) {
+        ctx.fillStyle = 'rgba(150,90,255,0.75)'; ctx.fillRect(x, y + TILE - 1.5, TILE, 1.5);
+      }
+    }
+  }
+  // bedrock
+  ctx.fillStyle = '#191130'; ctx.fillRect(-camx, y0 + ROWS * TILE, WORLD_W, 4);
+  // handles
+  for (const h of L.handles) {
+    const x = h.c * TILE - camx, y = y0 + h.r * TILE;
+    glow('#7dffea', 6); ctx.strokeStyle = '#7dffea'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(x + 8, y); ctx.lineTo(x + 8, y + 4); ctx.arc(x + 8, y + 6, 2.2, -Math.PI / 2, Math.PI * 1.2); ctx.stroke(); noGlow();
+  }
+  // rails on cart tracks
+  for (const t of L.tracks) {
+    const x1 = t.a * TILE - camx, x2 = (t.b + 1) * TILE - camx, y = y0 + (t.r + 1) * TILE - 1;
+    ctx.strokeStyle = 'rgba(200,220,255,0.55)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x1, y); ctx.lineTo(x2, y); ctx.stroke();
+  }
+  // elevators
+  for (const e of L.elev) {
+    const x = e.c * TILE - camx, y = y0 + e.y;
+    glow('#ffe066', 8);
+    ctx.fillStyle = '#3a2d10'; ctx.fillRect(x + 1, y - 2, TILE - 2, 3);
+    ctx.fillStyle = '#ffe066'; ctx.fillRect(x + 1, y - 2, TILE - 2, 1);
+    noGlow();
+    ctx.strokeStyle = 'rgba(255,224,102,0.5)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x + 3, y0 + TILE); ctx.lineTo(x + 3, y - 2); ctx.moveTo(x + 13, y0 + TILE); ctx.lineTo(x + 13, y - 2); ctx.stroke();
+  }
+}
+
+function drawBag(b, camx) {
+  if (b.state === 'delivered' || b.state === 'gone') return;
+  const x = b.x - camx, y = HUD_H + b.y;
+  const col = b.blue ? '#4fa8ff' : '#ffd23f';
+  glow(col, 8);
+  ctx.fillStyle = col;
+  ctx.beginPath(); ctx.moveTo(x - 5, y); ctx.lineTo(x + 5, y); ctx.lineTo(x + 4, y - 7); ctx.lineTo(x - 4, y - 7); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fff6c0'; ctx.fillRect(x - 3, y - 9, 6, 2.5);
+  noGlow();
+  ctx.fillStyle = b.blue ? '#0a2a55' : '#7a4b00';
+  ctx.font = 'bold 6px monospace'; ctx.textAlign = 'center'; ctx.fillText('$', x, y - 1.5);
+}
+function drawPick(k, camx) {
+  if (k.state === 'gone' || k.state === 'respawn') return;
+  const x = k.x - camx, y = HUD_H + k.y;
+  const col = k.gold ? '#ffe066' : '#cfd8ff';
+  glow(k.gold ? '#ffe066' : '#9fb4ff', 6);
+  ctx.strokeStyle = '#a0703a'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(x - 4, y); ctx.lineTo(x + 3, y - 8); ctx.stroke();
+  ctx.strokeStyle = col; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x - 1, y - 10); ctx.quadraticCurveTo(x + 4, y - 9, x + 7, y - 5); ctx.stroke();
+  noGlow();
+}
+function drawBarrow(camx) {
+  const b = G.barrow;
+  const x = b.x - camx, y = HUD_H + b.y;
+  glow('#ff7a3b', 7);
+  ctx.fillStyle = '#ff7a3b';
+  ctx.beginPath(); ctx.moveTo(x - 9, y - 9); ctx.lineTo(x + 8, y - 9); ctx.lineTo(x + 6, y - 3); ctx.lineTo(x - 7, y - 3); ctx.closePath(); ctx.fill();
+  noGlow();
+  ctx.strokeStyle = '#ffb38a'; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.moveTo(x - 9, y - 8); ctx.lineTo(x - 14, y - 10); ctx.stroke();
+  ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(x - 3, y - 1.5, 2.2, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#ddd'; ctx.lineWidth = 0.8; ctx.beginPath(); ctx.arc(x - 3, y - 1.5, 2.2, 0, Math.PI * 2); ctx.stroke();
+  const n = Math.min(6, b.bags);
+  for (let i = 0; i < n; i++) { ctx.fillStyle = '#ffd23f'; ctx.fillRect(x - 7 + (i % 3) * 4.5, y - 12 - Math.floor(i / 3) * 3.5, 4, 3.5); }
+}
+function drawCart(ct, camx) {
+  const x = ct.x - camx, y = HUD_H + ct.y;
+  glow('#9aa7ff', 5);
+  ctx.fillStyle = '#4b4f7a'; ctx.fillRect(x - 7, y - 8, 14, 7);
+  ctx.strokeStyle = '#b9c4ff'; ctx.lineWidth = 1; ctx.strokeRect(x - 7, y - 8, 14, 7);
+  noGlow();
+  ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(x - 4, y, 1.8, 0, 7); ctx.arc(x + 4, y, 1.8, 0, 7); ctx.fill();
+  ctx.fillStyle = '#889'; ctx.fillRect(x - 5, y - 6, 10, 1);
+}
+function drawMiner(p, camx) {
+  const x = p.x - camx, y = HUD_H + p.y;
+  if (!p.alive) {
+    const t = Math.min(1, (p.deadT || 0) / 1.2);
+    ctx.save(); ctx.translate(x, y); ctx.rotate(t * Math.PI / 2 * p.face);
+    ctx.globalAlpha = 1 - t * 0.5;
+  }
+  if (p.invuln > 0 && Math.floor(p.invuln * 10) % 2 === 0 && p.alive) ctx.globalAlpha = 0.45;
+  const col = p.color;
+  const walk = Math.sin(p.anim * 1.5) * (p.st === 'walk' ? 2 : 0);
+  // legs
+  ctx.strokeStyle = '#1b1b3a'; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.moveTo(x - 2, y - 6); ctx.lineTo(x - 2 - walk, y); ctx.moveTo(x + 2, y - 6); ctx.lineTo(x + 2 + walk, y); ctx.stroke();
+  // body with stripes (original character: neon jumpsuit)
+  glow(col, 8);
+  ctx.fillStyle = col; ctx.fillRect(x - 4, y - 13, 8, 8);
+  noGlow();
+  ctx.fillStyle = 'rgba(10,5,30,0.75)'; ctx.fillRect(x - 4, y - 11.5, 8, 1.4); ctx.fillRect(x - 4, y - 8.5, 8, 1.4);
+  // arms
+  ctx.strokeStyle = col; ctx.lineWidth = 2;
+  ctx.beginPath();
+  if (p.st === 'hang') { ctx.moveTo(x - 3, y - 12); ctx.lineTo(x - 3, y - 19); ctx.moveTo(x + 3, y - 12); ctx.lineTo(x + 3, y - 19); }
+  else if (p.carry) { ctx.moveTo(x, y - 11); ctx.lineTo(x - p.face * 2, y - 17); }
+  else if (p.pick) { ctx.moveTo(x, y - 11); ctx.lineTo(x + p.face * 7, y - 12); }
+  else if (p.barrow) { ctx.moveTo(x, y - 11); ctx.lineTo(x + p.face * 8, y - 9); }
+  else { ctx.moveTo(x - 4, y - 12); ctx.lineTo(x - 5, y - 7 + walk); ctx.moveTo(x + 4, y - 12); ctx.lineTo(x + 5, y - 7 - walk); }
+  ctx.stroke();
+  // head + helmet with lamp
+  ctx.fillStyle = '#f1c9a0'; ctx.beginPath(); ctx.arc(x, y - 16, 3.2, 0, Math.PI * 2); ctx.fill();
+  glow('#ffe066', 6);
+  ctx.fillStyle = p.idx === 0 ? '#ffe066' : '#7dffea';
+  ctx.beginPath(); ctx.arc(x, y - 17, 3.6, Math.PI, 0); ctx.fill(); ctx.fillRect(x - 4.4, y - 17.3, 8.8, 1.2);
+  noGlow();
+  ctx.fillStyle = '#fff'; ctx.fillRect(x + p.face * 2.6 - 0.8, y - 17.8, 1.6, 1.6);
+  // carried bag on shoulder
+  if (p.carry) {
+    const b = p.carry; const col2 = b.blue ? '#4fa8ff' : '#ffd23f';
+    glow(col2, 8); ctx.fillStyle = col2; ctx.fillRect(x - 4, y - 24, 8, 6); noGlow();
+  }
+  if (p.powers.boots > 0) { ctx.fillStyle = '#7dff9a'; ctx.fillRect(x - 4, y - 2, 3, 2); ctx.fillRect(x + 1, y - 2, 3, 2); }
+  if (p.powers.dyn > 0) { ctx.fillStyle = '#ff4f4f'; ctx.fillRect(x - p.face * 6 - 1.5, y - 12, 3, 5); }
+  ctx.globalAlpha = 1;
+  if (!p.alive) ctx.restore();
+}
+function drawGuard(g, camx) {
+  const x = g.x - camx, y = HUD_H + g.y;
+  const big = g.foreman ? 1.35 : 1;
+  ctx.save(); ctx.translate(x, y); ctx.scale(big, big);
+  const stunned = g.stun > 0;
+  if (stunned) { ctx.rotate(Math.PI / 2); ctx.translate(-6, 4); }
+  const col = g.hurt > 0 ? '#ffffff' : g.col;
+  const walk = Math.sin(g.anim * 1.5) * 2;
+  ctx.strokeStyle = '#15152a'; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.moveTo(-2, -6); ctx.lineTo(-2 - walk, 0); ctx.moveTo(2, -6); ctx.lineTo(2 + walk, 0); ctx.stroke();
+  glow(col, 8); ctx.fillStyle = col; ctx.fillRect(-4.5, -13, 9, 8); noGlow();
+  ctx.fillStyle = '#f1c9a0'; ctx.beginPath(); ctx.arc(0, -16, 3.2, 0, 7); ctx.fill();
+  // helmet / cap
+  ctx.fillStyle = g.foreman ? '#ffe066' : '#2b2b55'; ctx.fillRect(-4.5, -19.5, 9, 2.5); ctx.fillRect(-5.5, -17.5, 11, 1);
+  // eyes
+  ctx.fillStyle = stunned ? '#fff' : '#ffefef'; ctx.fillRect(g.dir * 1.2, -16.8, 1.4, 1.4);
+  if (stunned) { ctx.fillStyle = '#ffe066'; ctx.font = '6px monospace'; ctx.fillText('*', -2 + Math.sin(G.time * 8) * 3, -22); }
+  if (g.foreman && !stunned) { ctx.fillStyle = '#fff'; ctx.font = 'bold 5px monospace'; ctx.fillText('F', -1.5, -21); }
+  ctx.restore();
+}
+function drawPower(pw, camx) {
+  const x = pw.x - camx, y = HUD_H + pw.y - 6 + Math.sin(G.time * 4) * 1.5;
+  const cols = { dyn: '#ff4f4f', gold: '#ffe066', boots: '#7dff9a', magnet: '#ff6fe0' };
+  const lab = { dyn: 'D', gold: 'P', boots: 'S', magnet: 'M' };
+  if (pw.t < 4 && Math.floor(pw.t * 6) % 2 === 0) return;
+  glow(cols[pw.kind], 10);
+  ctx.fillStyle = cols[pw.kind]; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();
+  noGlow();
+  ctx.fillStyle = '#10081e'; ctx.font = 'bold 7px monospace'; ctx.textAlign = 'center'; ctx.fillText(lab[pw.kind], x, y + 2.5);
+}
+function drawRock(rk, camx) {
+  const x = rk.x - camx;
+  if (rk.warn > 0) {
+    ctx.fillStyle = Math.floor(rk.warn * 8) % 2 ? '#ff4040' : '#ffaaaa';
+    ctx.beginPath(); ctx.moveTo(x - 4, HUD_H + rk.y - 2); ctx.lineTo(x + 4, HUD_H + rk.y - 2); ctx.lineTo(x, HUD_H + rk.y + 4); ctx.fill();
+    return;
+  }
+  const y = HUD_H + rk.y;
+  ctx.fillStyle = '#9a8a7a'; ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#d8c8b8'; ctx.lineWidth = 0.8; ctx.stroke();
+}
+
+function drawHUD() {
+  ctx.fillStyle = 'rgba(4,2,14,0.85)'; ctx.fillRect(0, 0, VIEW_W, HUD_H - 2);
+  ctx.textBaseline = 'alphabetic';
+  const p = G.actors[0];
+  ctx.font = 'bold 9px monospace'; ctx.textAlign = 'left';
+  const s0 = G.pl[0] || { score: 0, lives: 3 };
+  glow('#ff4fd8', 6); ctx.fillStyle = '#ff8fe6'; ctx.fillText('1P ' + String(s0.score).padStart(6, '0'), 6, 12); noGlow();
+  ctx.fillStyle = '#9ffcff'; ctx.fillText('HI ' + String(Math.max(G.hi, hiTop())).padStart(6, '0'), VIEW_W / 2 - 30, 12);
+  if (G.pl[1]) { ctx.textAlign = 'right'; glow('#4ffcff', 6); ctx.fillStyle = '#9ffcff'; ctx.fillText('2P ' + String(G.pl[1].score).padStart(6, '0'), VIEW_W - 6, 12); noGlow(); }
+  // bonus
+  const bcol = G.bonus <= SC.WARN ? (Math.floor(G.time * 6) % 2 ? '#ff4040' : '#ffaaaa') : '#ffe066';
+  ctx.textAlign = 'center'; glow(bcol, 6); ctx.fillStyle = bcol; ctx.font = 'bold 10px monospace';
+  ctx.fillText('BONUS ' + String(Math.max(0, Math.round(G.bonus))).padStart(4, '0'), VIEW_W / 2, 25); noGlow();
+  // lives
+  ctx.textAlign = 'left'; ctx.font = '8px monospace'; ctx.fillStyle = '#ffd23f';
+  let lx = 6;
+  for (let i = 0; i < Math.min(6, s0.lives); i++) { ctx.fillStyle = '#ffe066'; ctx.fillRect(lx, 19, 5, 5); lx += 7; }
+  ctx.fillStyle = '#aab'; ctx.fillText('L' + G.levelNo + (G.variant === 'upgraded' ? ' U' : ''), lx + 4, 25);
+  if (G.pl[1]) {
+    ctx.textAlign = 'right'; let rx = VIEW_W - 6;
+    for (let i = 0; i < Math.min(6, G.pl[1].lives); i++) { ctx.fillStyle = '#7dffea'; ctx.fillRect(rx - 5, 19, 5, 5); rx -= 7; }
+  }
+  if (G.variant === 'upgraded' && G.combo > 1) {
+    ctx.textAlign = 'center'; ctx.fillStyle = '#ff9a3b'; ctx.font = 'bold 9px monospace';
+    ctx.fillText('COMBO x' + G.combo, VIEW_W / 2 + 80, 25);
+  }
+  if (AudioSys.muted) { ctx.textAlign = 'right'; ctx.fillStyle = '#889'; ctx.font = '8px monospace'; ctx.fillText('MUTED', VIEW_W - (G.pl[1] ? 60 : 6), 25); }
+}
+
+function drawLighting(camx) {
+  if (G.variant !== 'upgraded') return;
+  const w = VIEW_W, h = LOG_H;
+  if (!lightCanvas) { lightCanvas = document.createElement('canvas'); }
+  if (lightCanvas.width !== Math.ceil(w) || lightCanvas.height !== Math.ceil(h)) { lightCanvas.width = Math.ceil(w); lightCanvas.height = Math.ceil(h); }
+  const lc = lightCanvas.getContext('2d');
+  lc.globalCompositeOperation = 'source-over';
+  lc.clearRect(0, 0, w, h);
+  lc.fillStyle = 'rgba(0,0,8,0.74)';
+  lc.fillRect(0, 0, w, h);
+  // surface stays lit
+  lc.globalCompositeOperation = 'destination-out';
+  const surf = lc.createLinearGradient(0, HUD_H, 0, HUD_H + TILE + 10);
+  surf.addColorStop(0, 'rgba(0,0,0,1)'); surf.addColorStop(1, 'rgba(0,0,0,0)');
+  lc.fillStyle = surf; lc.fillRect(0, 0, w, HUD_H + TILE + 10);
+  for (const p of G.actors) {
+    if (!p.alive && p.deadT > 1) continue;
+    const px = p.x - camx, py = HUD_H + p.y - 16;
+    // ambient around miner
+    const amb = lc.createRadialGradient(px, py + 8, 4, px, py + 8, 46);
+    amb.addColorStop(0, 'rgba(0,0,0,1)'); amb.addColorStop(1, 'rgba(0,0,0,0)');
+    lc.fillStyle = amb; lc.beginPath(); lc.arc(px, py + 8, 62, 0, 7); lc.fill();
+    // beam cone
+    const ang = p.face >= 0 ? 0 : Math.PI;
+    const beam = lc.createRadialGradient(px, py, 2, px, py, 120);
+    beam.addColorStop(0, 'rgba(0,0,0,1)'); beam.addColorStop(1, 'rgba(0,0,0,0)');
+    lc.fillStyle = beam;
+    lc.beginPath(); lc.moveTo(px, py); lc.arc(px, py, 150, ang - 0.48, ang + 0.48); lc.closePath(); lc.fill();
+  }
+  // bags glow faintly
+  for (const b of G.bags) {
+    if (b.state === 'delivered' || b.state === 'gone') continue;
+    const bx = b.x - camx, by = HUD_H + b.y - 4;
+    const gg = lc.createRadialGradient(bx, by, 1, bx, by, 16);
+    gg.addColorStop(0, 'rgba(0,0,0,0.7)'); gg.addColorStop(1, 'rgba(0,0,0,0)');
+    lc.fillStyle = gg; lc.beginPath(); lc.arc(bx, by, 16, 0, 7); lc.fill();
+  }
+  ctx.drawImage(lightCanvas, 0, 0);
+  // warm beam tint
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  for (const p of G.actors) {
+    if (!p.alive) continue;
+    const px = p.x - camx, py = HUD_H + p.y - 16;
+    const ang = p.face >= 0 ? 0 : Math.PI;
+    const beam = ctx.createRadialGradient(px, py, 2, px, py, 110);
+    beam.addColorStop(0, 'rgba(255,230,150,0.20)'); beam.addColorStop(1, 'rgba(255,230,150,0)');
+    ctx.fillStyle = beam; ctx.beginPath(); ctx.moveTo(px, py); ctx.arc(px, py, 110, ang - 0.4, ang + 0.4); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+let lightCanvas = null;
+
+function drawParticles(camx) {
+  for (const q of G.particles) {
+    ctx.globalAlpha = clamp(q.t * 1.6, 0, 1);
+    ctx.fillStyle = q.color;
+    if (q.spark) { glow(q.color, 6); ctx.fillRect(q.x - camx - 0.5, HUD_H + q.y - 2, 1.5, 4); ctx.fillRect(q.x - camx - 2, HUD_H + q.y - 0.5, 4, 1.5); noGlow(); }
+    else ctx.fillRect(q.x - camx - q.size / 2, HUD_H + q.y - q.size / 2, q.size, q.size);
+  }
+  ctx.globalAlpha = 1;
+  ctx.font = 'bold 8px monospace'; ctx.textAlign = 'center';
+  for (const q of G.popups) {
+    ctx.globalAlpha = clamp(q.t, 0, 1);
+    glow(q.color, 6); ctx.fillStyle = q.color; ctx.fillText(q.text, q.x - camx, HUD_H + q.y); noGlow();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function panel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(6,4,20,0.88)'; ctx.fillRect(x, y, w, h);
+  glow('#ff4fd8', 10); ctx.strokeStyle = '#ff4fd8'; ctx.lineWidth = 1.5; ctx.strokeRect(x, y, w, h); noGlow();
+}
+
+function drawTitle() {
+  const W = VIEW_W;
+  drawMineBackdrop();
+  ctx.textAlign = 'center';
+  const t = G.time;
+  glow('#ffd23f', 18 + Math.sin(t * 3) * 6);
+  ctx.fillStyle = '#ffe066'; ctx.font = 'bold 40px monospace';
+  ctx.fillText('LANTERN LOOT', W / 2, 62);
+  noGlow();
+  ctx.fillStyle = '#9ffcff'; ctx.font = '9px monospace';
+  ctx.fillText('A NEON MINE-HEIST ARCADE GAME', W / 2, 78);
+  ctx.fillStyle = '#8a86b8'; ctx.font = '8px monospace';
+  ctx.fillText('Inspired by the 1982 arcade game Bagman', W / 2, 90);
+  const items = menuItems();
+  const bx = W / 2 - 120, by = 104;
+  panel(bx, by, 240, items.length * 18 + 12);
+  items.forEach((it, i) => {
+    const y = by + 20 + i * 18;
+    const sel = i === G.menuIdx;
+    ctx.font = (sel ? 'bold ' : '') + '12px monospace';
+    ctx.textAlign = 'left';
+    let val = '';
+    if (it.id === 'variant') val = G.variant === 'classic' ? '< CLASSIC >' : '< UPGRADED >';
+    if (it.id === 'players') val = G.coop ? '< 2P CO-OP >' : (G.players === 2 ? '< 2 PLAYERS >' : '< 1 PLAYER >');
+    ctx.fillStyle = sel ? '#ffe066' : '#c8c4f0';
+    if (sel) { glow('#ffe066', 8); }
+    ctx.fillText((sel ? '> ' : '  ') + it.label, bx + 14, y);
+    ctx.textAlign = 'right'; ctx.fillText(val, bx + 226, y);
+    noGlow();
+  });
+  ctx.textAlign = 'center'; ctx.fillStyle = '#8a86b8'; ctx.font = '8px monospace';
+  ctx.fillText('ARROWS / D-PAD: CHOOSE    SPACE / ACTION: SELECT    M: MUTE', W / 2, by + items.length * 18 + 26);
+  ctx.fillText('HIGH SCORE ' + String(Math.max(G.hi, hiTop())).padStart(6, '0'), W / 2, by + items.length * 18 + 38);
+  drawTouchMenuHints();
+}
+function drawMineBackdrop() {
+  // decorative silhouette
+  ctx.fillStyle = '#0a0718'; ctx.fillRect(0, 0, VIEW_W, LOG_H);
+  for (let i = 0; i < 60; i++) { ctx.fillStyle = 'rgba(160,180,255,' + (0.2 + (i % 5) * 0.1) + ')'; ctx.fillRect((i * 131) % VIEW_W, (i * 71) % LOG_H, 1.2, 1.2); }
+}
+
+function drawScores() {
+  drawMineBackdrop();
+  ctx.textAlign = 'center'; glow('#ffe066', 12); ctx.fillStyle = '#ffe066'; ctx.font = 'bold 22px monospace'; ctx.fillText('HIGH SCORES', VIEW_W / 2, 40); noGlow();
+  ctx.font = '12px monospace';
+  hiScores.forEach((h, i) => {
+    const y = 66 + i * 16;
+    ctx.fillStyle = i === 0 ? '#ff9a3b' : '#d8d4ff';
+    ctx.textAlign = 'left'; ctx.fillText(String(i + 1).padStart(2, ' ') + '.', VIEW_W / 2 - 90, y);
+    ctx.fillText(h.i, VIEW_W / 2 - 55, y);
+    ctx.textAlign = 'right'; ctx.fillText(String(h.s).padStart(7, ' '), VIEW_W / 2 + 50, y);
+    ctx.textAlign = 'left'; ctx.fillStyle = h.m === 'U' ? '#ff6fe0' : '#7dffea'; ctx.fillText(h.m === 'U' ? 'UPG' : 'CLS', VIEW_W / 2 + 60, y);
+  });
+  ctx.textAlign = 'center'; ctx.fillStyle = '#8a86b8'; ctx.font = '8px monospace'; ctx.fillText('PRESS ACTION TO RETURN', VIEW_W / 2, 240);
+}
+function drawInitials() {
+  drawMineBackdrop();
+  const I = G.initials;
+  ctx.textAlign = 'center'; glow('#ffe066', 12); ctx.fillStyle = '#ffe066'; ctx.font = 'bold 20px monospace';
+  ctx.fillText('NEW HIGH SCORE!', VIEW_W / 2, 60); noGlow();
+  ctx.fillStyle = '#9ffcff'; ctx.font = '12px monospace';
+  ctx.fillText((G.pl.length > 1 ? 'PLAYER ' + (I.slot.idx + 1) + '  ' : '') + String(I.slot.score).padStart(6, '0'), VIEW_W / 2, 84);
+  ctx.fillStyle = '#c8c4f0'; ctx.fillText('ENTER YOUR INITIALS', VIEW_W / 2, 110);
+  for (let i = 0; i < 3; i++) {
+    const x = VIEW_W / 2 - 40 + i * 40;
+    const sel = i === I.pos;
+    ctx.font = 'bold 30px monospace';
+    ctx.fillStyle = sel ? '#ffe066' : '#ffffff';
+    if (sel && Math.floor(G.time * 4) % 2 === 0) glow('#ffe066', 10);
+    ctx.fillText(LETTERS[I.letters[i]], x, 160); noGlow();
+    ctx.fillStyle = sel ? '#ff4fd8' : '#555'; ctx.fillRect(x - 12, 168, 24, 2);
+  }
+  ctx.fillStyle = '#8a86b8'; ctx.font = '8px monospace';
+  ctx.fillText('UP/DOWN: LETTER   LEFT/RIGHT: MOVE   ACTION: CONFIRM', VIEW_W / 2, 200);
+}
+function drawGameOver() {
+  drawScene();
+  panel(VIEW_W / 2 - 110, 80, 220, 80);
+  ctx.textAlign = 'center'; glow('#ff4fd8', 12); ctx.fillStyle = '#ff8fe6'; ctx.font = 'bold 24px monospace'; ctx.fillText('GAME OVER', VIEW_W / 2, 115); noGlow();
+  ctx.fillStyle = '#c8c4f0'; ctx.font = '10px monospace';
+  G.pl.forEach((s, i) => ctx.fillText((G.pl.length > 1 ? 'P' + (i + 1) + ' ' : 'SCORE ') + String(s.score).padStart(6, '0'), VIEW_W / 2, 134 + i * 13));
+}
+function drawHowto() {
+  drawMineBackdrop();
+  ctx.textAlign = 'center'; glow('#ffe066', 10); ctx.fillStyle = '#ffe066'; ctx.font = 'bold 18px monospace'; ctx.fillText('HOW TO PLAY', VIEW_W / 2, 30); noGlow();
+  const lines = [
+    'Carry money bags up to the wheelbarrow on the surface.',
+    'Each bag scores the BONUS showing. If BONUS hits 0 you lose a life.',
+    'ACTION: pick up / drop bags, pickaxe, wheelbarrow; grab beams.',
+    'Drop a bag on a guard on your ladder, or hit him with a pickaxe.',
+    'Guards flee from a pickaxe. Pickaxes wear out while you walk.',
+    'Dig the cracked wall 4 times with a pickaxe for the BLUE bag (x2).',
+    'Grab a ceiling beam, then drop into a mine cart to ride it.',
+    'Elevators drop fast and rise with stops. Push the wheelbarrow',
+    'over a ladder to bonk guards climbing up. Bags slow you down.',
+    '',
+    'KEYS: ARROWS/WASD move   SPACE/Z/CTRL action   P/ESC pause   M mute',
+    'CO-OP: P1 arrows+SPACE, P2 WASD+F.  Gamepads supported.',
+    'UPGRADED: combos, power-ups, dynamite, falling rocks, foreman,',
+    'headlamp darkness, cart bonus stage, medals.',
+  ];
+  ctx.font = '8.5px monospace'; ctx.fillStyle = '#d8d4ff';
+  lines.forEach((l, i) => ctx.fillText(l, VIEW_W / 2, 50 + i * 13));
+  ctx.fillStyle = '#8a86b8'; ctx.fillText('PRESS ACTION TO RETURN', VIEW_W / 2, 246);
+}
+function drawMedals() {
+  drawMineBackdrop();
+  ctx.textAlign = 'center'; glow('#ffe066', 10); ctx.fillStyle = '#ffe066'; ctx.font = 'bold 18px monospace'; ctx.fillText('MEDALS (UPGRADED)', VIEW_W / 2, 36); noGlow();
+  const ids = Object.keys(MEDALS);
+  ctx.font = '10px monospace';
+  ids.forEach((id, i) => {
+    const got = !!medals[id];
+    ctx.fillStyle = got ? '#ffe066' : '#555';
+    ctx.fillText((got ? '* ' : '- ') + MEDALS[id], VIEW_W / 2, 66 + i * 18);
+  });
+  ctx.fillStyle = '#8a86b8'; ctx.font = '8px monospace'; ctx.fillText('PRESS ACTION TO RETURN', VIEW_W / 2, 240);
+}
+function drawLevelClear() {
+  drawScene();
+  panel(VIEW_W / 2 - 120, 80, 240, 70);
+  ctx.textAlign = 'center'; glow('#7dff9a', 12); ctx.fillStyle = '#7dff9a'; ctx.font = 'bold 20px monospace'; ctx.fillText('MINE CLEARED!', VIEW_W / 2, 110); noGlow();
+  ctx.fillStyle = '#c8c4f0'; ctx.font = '10px monospace'; ctx.fillText('EXTRA MINER AWARDED', VIEW_W / 2, 130);
+}
+function drawBonusStage() {
+  const B = G.bonusStage;
+  drawMineBackdrop();
+  ctx.textAlign = 'center'; glow('#ffe066', 10); ctx.fillStyle = '#ffe066;'.slice(0, 7); ctx.font = 'bold 16px monospace'; ctx.fillText('MINE CART BONUS RUN', VIEW_W / 2, 30); noGlow();
+  ctx.fillStyle = '#9ffcff'; ctx.font = '10px monospace'; ctx.fillText('TIME ' + Math.ceil(B.t) + '    BONUS ' + B.score, VIEW_W / 2, 48);
+  for (let l = 0; l < 3; l++) {
+    const y = 90 + l * 40;
+    ctx.strokeStyle = 'rgba(200,220,255,0.4)'; ctx.beginPath(); ctx.moveTo(0, y + 8); ctx.lineTo(VIEW_W, y + 8); ctx.stroke();
+  }
+  // cart
+  const cy = 90 + B.lane * 40;
+  ctx.save(); ctx.translate(B.x, cy);
+  if (B.hit > 0 && Math.floor(B.hit * 10) % 2) ctx.globalAlpha = 0.4;
+  drawCart({ x: B.x + (VIEW_W < WORLD_W ? G.cam : 0), y: cy - HUD_H }, VIEW_W < WORLD_W ? G.cam : 0);
+  ctx.restore();
+  for (const it of B.items) {
+    const y = 90 + it.lane * 40;
+    if (it.type === 'gold') { glow('#ffd23f', 8); ctx.fillStyle = '#ffd23f'; ctx.fillRect(it.x - 4, y - 6, 8, 7); noGlow(); }
+    else { ctx.fillStyle = '#9a8a7a'; ctx.beginPath(); ctx.arc(it.x, y - 3, 5, 0, 7); ctx.fill(); }
+  }
+  drawParticles(VIEW_W < WORLD_W ? G.cam : 0);
+  ctx.fillStyle = '#8a86b8'; ctx.font = '8px monospace'; ctx.fillText('UP/DOWN TO CHANGE TRACKS - GRAB GOLD, DODGE ROCKS', VIEW_W / 2, 230);
+}
+function drawPaused() {
+  ctx.fillStyle = 'rgba(0,0,10,0.6)'; ctx.fillRect(0, 0, VIEW_W, LOG_H);
+  panel(VIEW_W / 2 - 90, 90, 180, 60);
+  ctx.textAlign = 'center'; glow('#9ffcff', 12); ctx.fillStyle = '#9ffcff'; ctx.font = 'bold 22px monospace'; ctx.fillText('PAUSED', VIEW_W / 2, 120); noGlow();
+  ctx.fillStyle = '#c8c4f0'; ctx.font = '8px monospace'; ctx.fillText('P / ESC / ENTER / TAP TO RESUME', VIEW_W / 2, 140);
+}
+
+function drawScene() {
+  const camx = VIEW_W < WORLD_W ? G.cam : 0;
+  drawBackground();
+  ctx.save();
+  if (G.shake > 0) ctx.translate(rr(-G.shake, G.shake) * 0.5, rr(-G.shake, G.shake) * 0.5);
+  drawLevel();
+  for (const b of G.bags) drawBag(b, camx);
+  for (const k of G.picks) drawPick(k, camx);
+  for (const pw of G.powers) drawPower(pw, camx);
+  for (const ct of G.carts) drawCart(ct, camx);
+  drawBarrow(camx);
+  for (const g of G.guards) drawGuard(g, camx);
+  for (const rk of G.rocks) drawRock(rk, camx);
+  for (const p of G.actors) drawMiner(p, camx);
+  drawParticles(camx);
+  drawLighting(camx);
+  ctx.restore();
+  drawHUD();
+  if (G.msgT > 0 && G.msg) {
+    ctx.textAlign = 'center'; glow('#ffe066', 12); ctx.fillStyle = '#ffe066'; ctx.font = 'bold 18px monospace';
+    ctx.globalAlpha = clamp(G.msgT, 0, 1); ctx.fillText(G.msg, VIEW_W / 2, 120); ctx.globalAlpha = 1; noGlow();
+  }
+  if (G.mode === 'dying') {
+    const p = G.actors.find(a => !a.alive);
+    if (p && G.players === 2 && !G.coop) { }
+  }
+  if (G.flash > 0) { ctx.fillStyle = 'rgba(255,220,160,' + G.flash + ')'; ctx.fillRect(0, 0, VIEW_W, LOG_H); }
+}
+
+function render() {
+  const dpr = layout.dpr || 1;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#03020a'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(dpr * layout.scale, 0, 0, dpr * layout.scale, dpr * layout.ox, dpr * layout.oy);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, VIEW_W, LOG_H); ctx.clip();
+  switch (G.mode) {
+    case 'title': drawTitle(); break;
+    case 'scores': drawScores(); break;
+    case 'initials': drawInitials(); break;
+    case 'howto': drawHowto(); break;
+    case 'medals': drawMedals(); break;
+    case 'gameover': drawGameOver(); break;
+    case 'levelclear': drawLevelClear(); break;
+    case 'bonus': drawBonusStage(); break;
+    default: drawScene();
+  }
+  if (G.paused) drawPaused();
+  ctx.restore();
+  if (layout.touch) drawTouchControls();
+}
+
+// ---------------------------------------------------------------- touch controls
+let touchButtons = [];
+const touchIds = {}; // touch identifier -> button id
+function safeInsets() {
+  const cs = getComputedStyle(document.body);
+  return {
+    b: parseFloat(cs.getPropertyValue('--sab')) || 0,
+    l: parseFloat(cs.getPropertyValue('--sal')) || 0,
+    r: parseFloat(cs.getPropertyValue('--sar')) || 0,
+    t: parseFloat(cs.getPropertyValue('--sat')) || 0,
+  };
+}
+function buildTouchButtons() {
+  touchButtons = [];
+  if (!layout.touch) return;
+  const W = layout.W, H = layout.H;
+  const si = safeInsets();
+  const coop = G.coop && (G.mode === 'play' || G.mode === 'dying' || G.mode === 'levelclear' || G.mode === 'bonus' || G.paused);
+  const addPad = (cx, cy, R, prefix, label) => {
+    // d-pad as 4 directional zones plus drawn cross; hit zones are rectangles
+    const s = R;
+    touchButtons.push({ id: prefix + 'u', kind: 'dir', x: cx - s * 0.5, y: cy - s * 1.5, w: s, h: s, label: '▲', cx, cy, R });
+    touchButtons.push({ id: prefix + 'd', kind: 'dir', x: cx - s * 0.5, y: cy + s * 0.5, w: s, h: s, label: '▼' });
+    touchButtons.push({ id: prefix + 'l', kind: 'dir', x: cx - s * 1.5, y: cy - s * 0.5, w: s, h: s, label: '◀' });
+    touchButtons.push({ id: prefix + 'r', kind: 'dir', x: cx + s * 0.5, y: cy - s * 0.5, w: s, h: s, label: '▶' });
+    touchButtons.push({ id: prefix + 'pad', kind: 'pad', cx, cy, R: s * 1.6, prefix });
+  };
+  if (layout.portrait) {
+    const top = H - layout.ctrlH;
+    const R = Math.min(46, layout.ctrlH / 4.2);
+    const cy = top + layout.ctrlH / 2 + 4;
+    if (coop) {
+      addPad(si.l + R * 1.8 + 8, cy, R * 0.8, '', 'P1');
+      addPad(W - si.r - R * 1.8 - 8, cy, R * 0.8, '2', 'P2');
+      touchButtons.push({ id: 'a', kind: 'act', cx: W / 2 - 34, cy: cy + 10, R: 30, label: 'ACT' });
+      touchButtons.push({ id: 'a2', kind: 'act', cx: W / 2 + 34, cy: cy + 10, R: 30, label: 'ACT2' });
+    } else {
+      addPad(si.l + R * 1.9 + 10, cy, R, '', '');
+      const ar = Math.min(58, layout.ctrlH * 0.3);
+      touchButtons.push({ id: 'a', kind: 'act', cx: W - si.r - ar - 18, cy: cy, R: ar, label: 'ACTION' });
+    }
+    touchButtons.push({ id: 'pause', kind: 'small', cx: W / 2 - 30, cy: top + 18, R: 16, label: 'II' });
+    touchButtons.push({ id: 'mute', kind: 'small', cx: W / 2 + 30, cy: top + 18, R: 16, label: 'M' });
+  } else {
+    const R = Math.min(44, layout.sideW / 4.4);
+    const cy = H - si.b - R * 1.9 - 14;
+    if (coop) {
+      addPad(si.l + layout.sideW / 2, cy - 30, R * 0.85, '', 'P1');
+      touchButtons.push({ id: 'a', kind: 'act', cx: si.l + layout.sideW / 2, cy: si.t + 50, R: 34, label: 'ACT' });
+      addPad(W - si.r - layout.sideW / 2, cy - 30, R * 0.85, '2', 'P2');
+      touchButtons.push({ id: 'a2', kind: 'act', cx: W - si.r - layout.sideW / 2, cy: si.t + 50, R: 34, label: 'ACT2' });
+    } else {
+      addPad(si.l + layout.sideW / 2, cy, R, '', '');
+      const ar = Math.min(56, layout.sideW * 0.3);
+      touchButtons.push({ id: 'a', kind: 'act', cx: W - si.r - layout.sideW / 2, cy: cy, R: ar, label: 'ACTION' });
+    }
+    touchButtons.push({ id: 'pause', kind: 'small', cx: W - si.r - layout.sideW / 2 - 24, cy: si.t + 22, R: 16, label: 'II' });
+    touchButtons.push({ id: 'mute', kind: 'small', cx: W - si.r - layout.sideW / 2 + 24, cy: si.t + 22, R: 16, label: 'M' });
+  }
+}
+function drawTouchControls() {
+  ctx.setTransform(layout.dpr, 0, 0, layout.dpr, 0, 0);
+  // backdrop for control areas
+  ctx.fillStyle = '#05030f';
+  if (layout.portrait) ctx.fillRect(0, layout.H - layout.ctrlH, layout.W, layout.ctrlH);
+  else { ctx.fillRect(0, 0, layout.sideW, layout.H); ctx.fillRect(layout.W - layout.sideW, 0, layout.sideW, layout.H); }
+  const inPlay = G.mode === 'play' || G.mode === 'dying' || G.mode === 'levelclear' || G.mode === 'bonus' || G.mode === 'gameover';
+  const pads = touchButtons.filter(b => b.kind === 'pad');
+  if (inPlay || G.paused || G.mode === 'initials' || G.mode === 'title' || true) {
+    for (const pd of pads) {
+      const R = pd.R, cx = pd.cx, cy = pd.cy, s = R / 1.6;
+      ctx.save();
+      ctx.globalAlpha = 0.9;
+      glow('#4ffcff', 10);
+      ctx.fillStyle = 'rgba(20,30,60,0.85)';
+      ctx.strokeStyle = '#4ffcff'; ctx.lineWidth = 2;
+      // cross shape
+      ctx.beginPath();
+      const a = s * 0.5, b = s * 1.5;
+      ctx.moveTo(cx - a, cy - b); ctx.lineTo(cx + a, cy - b); ctx.lineTo(cx + a, cy - a); ctx.lineTo(cx + b, cy - a);
+      ctx.lineTo(cx + b, cy + a); ctx.lineTo(cx + a, cy + a); ctx.lineTo(cx + a, cy + b); ctx.lineTo(cx - a, cy + b);
+      ctx.lineTo(cx - a, cy + a); ctx.lineTo(cx - b, cy + a); ctx.lineTo(cx - b, cy - a); ctx.lineTo(cx - a, cy - a); ctx.closePath();
+      ctx.fill(); ctx.stroke(); noGlow();
+      const pre = pd.prefix;
+      const on = (k) => touch[pre + k];
+      ctx.fillStyle = '#bffcff'; ctx.font = 'bold ' + Math.round(s * 0.7) + 'px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const arrows = [['u', 0, -1, '▲'], ['d', 0, 1, '▼'], ['l', -1, 0, '◀'], ['r', 1, 0, '▶']];
+      for (const [k, dx, dy, ch] of arrows) {
+        if (on(k)) { ctx.fillStyle = 'rgba(79,252,255,0.45)'; ctx.beginPath(); ctx.arc(cx + dx * s, cy + dy * s, s * 0.48, 0, 7); ctx.fill(); }
+        ctx.fillStyle = '#dffcff'; ctx.fillText(ch, cx + dx * s, cy + dy * s + 1);
+      }
+      if (pre === '2' || (G.coop && pre === '')) { ctx.fillStyle = pre === '2' ? '#7dffea' : '#ff8fe6'; ctx.font = 'bold 11px monospace'; ctx.fillText(pre === '2' ? 'P2' : 'P1', cx, cy - b - 10); }
+      ctx.restore();
+    }
+    for (const b of touchButtons) {
+      if (b.kind === 'act') {
+        const on = touch[b.id];
+        ctx.save();
+        glow('#ff4fd8', on ? 22 : 12);
+        ctx.fillStyle = on ? 'rgba(255,79,216,0.75)' : 'rgba(80,20,70,0.85)';
+        ctx.strokeStyle = '#ff4fd8'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(b.cx, b.cy, b.R, 0, 7); ctx.fill(); ctx.stroke(); noGlow();
+        ctx.fillStyle = '#fff'; ctx.font = 'bold ' + Math.round(b.R * 0.32) + 'px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(b.label, b.cx, b.cy);
+        ctx.restore();
+      } else if (b.kind === 'small') {
+        ctx.save();
+        ctx.strokeStyle = '#9aa'; ctx.lineWidth = 1.5; ctx.fillStyle = 'rgba(30,30,50,0.8)';
+        ctx.beginPath(); ctx.arc(b.cx, b.cy, b.R, 0, 7); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#dde'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(b.id === 'mute' ? (AudioSys.muted ? '×' : '♪') : 'II', b.cx, b.cy);
+        ctx.restore();
+      }
+    }
+  }
+  ctx.textBaseline = 'alphabetic';
+}
+function drawTouchMenuHints() { }
+
+function touchPoint(t) { return { x: t.clientX, y: t.clientY }; }
+function hitButton(x, y) {
+  // priority: act, small, dir
+  for (const b of touchButtons) {
+    if (b.kind === 'act' || b.kind === 'small') { if (Math.hypot(x - b.cx, y - b.cy) <= b.R * 1.15) return b; }
+  }
+  for (const b of touchButtons) {
+    if (b.kind === 'dir' && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b;
+  }
+  for (const pd of touchButtons) {
+    if (pd.kind === 'pad' && Math.hypot(x - pd.cx, y - pd.cy) <= pd.R * 1.1) {
+      const dx = x - pd.cx, dy = y - pd.cy;
+      if (Math.abs(dx) > Math.abs(dy)) return { id: pd.prefix + (dx < 0 ? 'l' : 'r'), kind: 'dir', pad: pd };
+      return { id: pd.prefix + (dy < 0 ? 'u' : 'd'), kind: 'dir', pad: pd };
+    }
+  }
+  return null;
+}
+function setTouch(id, on) {
+  if (id in touch) touch[id] = on;
+}
+function recomputeTouches() {
+  for (const k in touch) touch[k] = false;
+  for (const tid in touchIds) { const b = touchIds[tid]; if (b && b.kind === 'dir') setTouch(b.id, true); if (b && b.kind === 'act') setTouch(b.id, true); }
+}
+function logicalFromClient(x, y) {
+  return { x: (x - layout.ox) / layout.scale, y: (y - layout.oy) / layout.scale };
+}
+function menuTap(x, y) {
+  const p = logicalFromClient(x, y);
+  if (G.mode === 'title') {
+    const items = menuItems();
+    const bx = VIEW_W / 2 - 120, by = 104;
+    for (let i = 0; i < items.length; i++) {
+      const iy = by + 20 + i * 18;
+      if (p.x >= bx && p.x <= bx + 240 && p.y >= iy - 13 && p.y <= iy + 5) {
+        AudioSys.init();
+        if (G.menuIdx === i) {
+          const it = items[i];
+          if (it.id === 'start') newGame(G.variant, G.players, G.coop);
+          else if (it.id === 'scores') { G.mode = 'scores'; G.stateT = 0; }
+          else if (it.id === 'howto') { G.mode = 'howto'; G.stateT = 0; }
+          else if (it.id === 'medals') { G.mode = 'medals'; G.stateT = 0; }
+          else if (it.id === 'variant') { G.variant = G.variant === 'classic' ? 'upgraded' : 'classic'; if (G.variant === 'classic') G.coop = false; }
+          else if (it.id === 'players') {
+            const opts = G.variant === 'upgraded' ? ['1', '2', 'coop'] : ['1', '2'];
+            let cur = G.coop ? 'coop' : String(G.players);
+            let k = (opts.indexOf(cur) + 1) % opts.length;
+            G.coop = opts[k] === 'coop'; G.players = opts[k] === '1' ? 1 : 2;
+          }
+        } else G.menuIdx = i;
+        AudioSys.sfx('menu');
+        buildTouchButtons();
+        return;
+      }
+    }
+  } else if ((G.mode === 'scores' || G.mode === 'howto' || G.mode === 'medals') && G.stateT > 0.3) { G.mode = 'title'; G.stateT = 0; }
+  else if (G.mode === 'gameover' && G.stateT > 1) { if (qualifiesAny()) startInitials(); else { G.mode = 'scores'; G.stateT = 0; } }
+}
+
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault(); AudioSys.init();
+  if (!layout.touch) { layout.touch = true; resize(); }
+  for (const t of e.changedTouches) {
+    if (G.paused) { resumeGame(); continue; }
+    const b = hitButton(t.clientX, t.clientY);
+    if (b) {
+      touchIds[t.identifier] = b;
+      if (b.kind === 'small') { if (b.id === 'pause') togglePause(); else AudioSys.setMuted(!AudioSys.muted); }
+    } else {
+      touchIds[t.identifier] = { kind: 'screen' };
+      menuTap(t.clientX, t.clientY);
+    }
+  }
+  recomputeTouches();
+}, { passive: false });
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    const prev = touchIds[t.identifier];
+    if (!prev || prev.kind === 'screen' || prev.kind === 'small' || prev.kind === 'act') continue;
+    const b = hitButton(t.clientX, t.clientY);
+    if (b && b.kind === 'dir') touchIds[t.identifier] = b;
+    else if (!b) { /* keep? slide off releases */ touchIds[t.identifier] = { kind: 'none' }; }
+  }
+  recomputeTouches();
+}, { passive: false });
+function touchEnd(e) {
+  e.preventDefault();
+  for (const t of e.changedTouches) delete touchIds[t.identifier];
+  recomputeTouches();
+}
+canvas.addEventListener('touchend', touchEnd, { passive: false });
+canvas.addEventListener('touchcancel', touchEnd, { passive: false });
+
+canvas.addEventListener('mousedown', (e) => {
+  AudioSys.init();
+  if (G.paused) { resumeGame(); return; }
+  if (layout.touch) {
+    const b = hitButton(e.clientX, e.clientY);
+    if (b) { mouseBtn = b; if (b.kind === 'dir' || b.kind === 'act') setTouch(b.id, true); if (b.kind === 'small') { if (b.id === 'pause') togglePause(); else AudioSys.setMuted(!AudioSys.muted); } return; }
+  }
+  menuTap(e.clientX, e.clientY);
+});
+let mouseBtn = null;
+window.addEventListener('mouseup', () => { if (mouseBtn) { if (mouseBtn.kind !== 'small') setTouch(mouseBtn.id, false); mouseBtn = null; } });
+
+// ---------------------------------------------------------------- keyboard
+function togglePause() {
+  if (G.mode !== 'play' && G.mode !== 'bonus' && G.mode !== 'dying' && G.mode !== 'levelclear') return;
+  G.paused = !G.paused; AudioSys.sfx('pause');
+  if (AudioSys.master && AudioSys.ctx) AudioSys.master.gain.setTargetAtTime((AudioSys.muted || G.paused) ? 0 : 0.8, AudioSys.ctx.currentTime, 0.02);
+}
+function resumeGame() {
+  if (!G.paused) return;
+  G.paused = false;
+  if (AudioSys.master && AudioSys.ctx) AudioSys.master.gain.setTargetAtTime(AudioSys.muted ? 0 : 0.8, AudioSys.ctx.currentTime, 0.02);
+}
+window.addEventListener('keydown', (e) => {
+  AudioSys.init();
+  const c = e.code;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(c)) e.preventDefault();
+  if (!keys[c]) keyEdges[c] = true;
+  keys[c] = true;
+  if (e.repeat) return;
+  if (c === 'KeyM') { AudioSys.setMuted(!AudioSys.muted); return; }
+  if (G.paused) {
+    if (c === 'KeyP' || c === 'Escape' || c === 'Enter') resumeGame();
+    return;
+  }
+  if (c === 'KeyP' || c === 'Escape') { togglePause(); return; }
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && (G.mode === 'play' || G.mode === 'bonus' || G.mode === 'dying' || G.mode === 'levelclear') && !G.paused) togglePause();
+});
+
+// ---------------------------------------------------------------- main loop
+let last = performance.now(), acc = 0, fpsCount = 0, fpsTime = 0;
+G.fps = 60;
+function frame(now) {
+  let dt = (now - last) / 1000; last = now;
+  if (dt > 0.1) dt = 0.1;
+  acc += dt;
+  let n = 0;
+  while (acc >= STEP && n < 5) { update(STEP); acc -= STEP; n++; }
+  if (n === 5) acc = 0;
+  G.time += dt;
+  fpsCount++; fpsTime += dt; if (fpsTime >= 1) { G.fps = fpsCount / fpsTime; fpsCount = 0; fpsTime = 0; }
+  // rebuild touch layout if coop state changed
+  const wantCoop = G.coop && G.mode !== 'title' ? 1 : 0;
+  if (layout.touch && layout.coopFlag !== wantCoop) { layout.coopFlag = wantCoop; buildTouchButtons(); }
+  render();
+  requestAnimationFrame(frame);
+}
+resize();
+requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- test API
+window.LL = {
+  G, keys, touch, SC, AudioSys, hiScores: () => hiScores, medals: () => medals,
+  step(n = 1) { for (let i = 0; i < n; i++) update(STEP); },
+  newGame, placeMiner, doAction, killMiner, stunGuard, tileAt, buildLevel, layout: () => layout, buttons: () => touchButtons,
+  setView(w) { VIEW_W = w; },
+  get VIEW_W() { return VIEW_W; },
+  deliverBag, checkLevelClear, advanceLevel,
+};
+</script>
+</body>
+</html>

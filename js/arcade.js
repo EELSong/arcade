@@ -243,6 +243,7 @@
     const dpad = $('#dpad'); if (dpad) dpad.hidden = g.touchPad === false;
     abtns.innerHTML = '';
     document.body.classList.toggle('owntouch', g.touchPad === false);
+    document.body.classList.toggle('hidesysctl', !!g.hideSystemControls);
     const aim = g.touchAim ? $('#aim') : null;
     if (aim) { aim.hidden = false; document.body.classList.add('touchaim'); } else { $('#aim').hidden = true; document.body.classList.remove('touchaim'); }
     (g.touch || (g.touchAim ? [] : [['FIRE', 'Space', 'big']])).slice().reverse().forEach(([label, code, size]) => {

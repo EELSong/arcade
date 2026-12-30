@@ -466,3 +466,18 @@ body.owntouch #dpad[hidden] { display: none; }
   background-position: 0 0, 2cqw 1cqw, 1cqw 2cqw, 0 0;
   background-repeat: repeat, repeat, repeat, no-repeat;
 }
+
+/* LANTERN LOOT draws its own pause control as well as its own d-pad and action button */
+body.hidesysctl .sbtns { display: none; }
+
+.art-lantern::before, .art-lantern::after {
+  background-color: #0d0820;
+  background-image:
+    linear-gradient(90deg, transparent 30%, rgba(255,159,67,.55) 30% 34%, transparent 34% 66%, rgba(255,159,67,.55) 66% 70%, transparent 70%),
+    linear-gradient(0deg, var(--c2) 0 .3cqw, transparent .3cqw),
+    linear-gradient(0deg, transparent 45%, rgba(255,159,67,.32) 45% 50%, transparent 50%),
+    radial-gradient(circle at 50% 25%, var(--c) 0 .45cqw, transparent .75cqw);
+  background-size: 7cqw 9cqw, 100% 9cqw, 7cqw 3cqw, 9cqw 9cqw;
+  background-position: 0 0, 0 0, 0 0, 3cqw 2cqw;
+  opacity: 1;
+}
